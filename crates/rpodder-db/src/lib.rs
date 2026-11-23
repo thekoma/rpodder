@@ -433,6 +433,7 @@ const MIGRATIONS: &[Migration] = migrations![
     "015_cache_entries",
     "016_up_next",
     "017_sso_subject",
+    "018_app_passwords",
 ];
 
 /// Database backend, determined from the connection URL.

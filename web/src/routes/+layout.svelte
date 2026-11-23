@@ -36,7 +36,7 @@
   ];
 
   let path = $derived(page.url.pathname);
-  let authPage = $derived(['/login', '/register', '/reset-password'].includes(path));
+  let authPage = $derived(['/login', '/login/flow', '/register', '/reset-password'].includes(path));
   let hasPlayer = $derived(auth.loggedIn && !!player.episode);
 
   // Bring back the episode of the last session after a page reload (paused; once per page load).

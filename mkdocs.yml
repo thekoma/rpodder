@@ -93,6 +93,7 @@ nav:
     - Devices: api/devices.md
     - Settings: api/settings.md
     - Directory & Search: api/directory.md
+    - Nextcloud: api/nextcloud.md
     - Admin API: api/admin.md
   - Architecture:
     - Overview: architecture/overview.md
