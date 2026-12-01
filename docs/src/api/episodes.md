@@ -150,7 +150,8 @@ Returns `404` for an unknown podcast or episode, and for a private-looking feed 
   "analysed_duration_ms": 150000,
   "algo_version": 1,
   "segments": [
-    {"id": "0193a5c2-7e4f-7a31-9c1d-2b5e8f0a1c44", "start_ms": 800, "end_ms": 12000, "kind": "intro", "confidence": 0.88}
+    {"id": "0193a5c2-7e4f-7a31-9c1d-2b5e8f0a1c44", "start_ms": 800, "end_ms": 12000, "kind": "intro", "confidence": 0.88,
+     "reported_by_me": false, "suppressed": false}
   ]
 }
 ```
@@ -161,7 +162,7 @@ Returns `404` for an unknown podcast or episode, and for a private-looking feed 
 | `reason` | A short code for `failed` and `unsupported`, otherwise `null` |
 | `analysed_duration_ms` | Duration of the file that was analysed, or `null`. Compare it with the duration of the copy you play: if it differs by more than a couple of seconds, the positions don't apply |
 | `algo_version` | Version of the analysis method that produced the segments, or `null` |
-| `segments` | Always returned, whatever the status. `kind` is `intro`, `outro`, `ad` or `unknown`; `confidence` is between 0 and 1 |
+| `segments` | Always returned, whatever the status. `kind` is `intro`, `outro`, `ad` or `unknown`; `confidence` is between 0 and 1. `reported_by_me` is `true` when you reported the segment as wrong; `suppressed` is `true` when 2 users or an admin reported it, and then no client should skip it (see [Reporting a segment](#reporting-a-segment)) |
 
 **Statuses**:
 
@@ -173,7 +174,25 @@ Returns `404` for an unknown podcast or episode, and for a private-looking feed 
 | `learning` | Analysed, but the podcast has fewer than 3 analysed episodes, so no segments are derived yet |
 | `done` | Analysed. `segments` may still be empty |
 | `failed` | Analysis failed, with a `reason` such as `network`, `timeout`, `http_403`, `too_large`, `too_long`, `decode_error` or `forbidden_address` |
-| `unsupported` | Can't be analysed, with a `reason`: `not_audio`, `unsupported_format`, `unsupported_codec`, `empty_audio` or `not_subscribed` (nobody on this server subscribes to the podcast) |
+| `unsupported` | Can't be analysed, with a `reason`: `not_audio`, `unsupported_format`, `unsupported_codec`, `empty_audio`, `not_subscribed` (nobody on this server subscribes to the podcast) or `not_in_feed` (the episode is known only from a client's episode action, not from the podcast's feed) |
+
+### Reporting a segment
+
+```
+POST /api/2/me/segments/report
+DELETE /api/2/me/segments/report
+```
+
+Body: `{"segment_id": "<id from /me/segments>"}`. Requires authentication. `POST` reports the segment as wrongly marked and `DELETE` withdraws your report; both are idempotent. `DELETE` only removes your own report, so it answers `200` even for a segment you can no longer see.
+
+A segment you reported comes back with `reported_by_me: true` and is left out of your chapters mirror. A segment reported by 2 users, or by an admin, is `suppressed` for everyone. Reports stay with the segment when a re-analysis finds it again (same kind, both edges within a second) and disappear with it otherwise. They are deleted with your account, and other users never learn who reported.
+
+| Case | Response |
+|------|----------|
+| Report recorded | `200` `{"reported": true}` |
+| Report withdrawn (or there was none) | `200` `{"reported": false}` |
+| Body is not JSON, or `segment_id` is not a UUID | `400` |
+| `POST` only: audio analysis is disabled, the segment is unknown, or it belongs to a private-looking feed you don't subscribe to | `404` |
 
 ### `has_segments` in the episode list
 
@@ -186,9 +205,10 @@ Returns `404` for an unknown podcast or episode, and for a private-looking feed 
 - `start` is the segment start in whole seconds rounded down and `end` the end rounded up;
 - `label` is `Intro`, `Outro` or `Ad`, and `advertisement` is `true` for ads;
 - the user's own chapters come first, then the mirrored ones ordered by start;
-- the `since` parameter keeps working: only segments created after it are included.
+- the `since` parameter keeps working: only segments created after it are included. A `since` read only adds chapters: a segment that is later reported, suppressed or dropped by a re-analysis disappears on the next read without `since`;
+- segments you reported and suppressed segments are left out.
 
-If a client writes back what it read, the `POST` does not create chapters: an `add` identical to a mirrored segment is ignored. Paths, parameters, response shapes and status codes are unchanged.
+If a client writes back what it read, the `POST` does not create chapters: an `add` identical to a segment of the episode is ignored, even one that is no longer mirrored because it was reported. Paths, parameters, response shapes and status codes are unchanged.
 
 ## Deduplication
 

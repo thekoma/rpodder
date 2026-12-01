@@ -58,6 +58,12 @@ export function summary(segs: Segment[]): string {
   return `${joined} marked`;
 }
 
+/** The note on a popover row: why a segment will not be skipped, or '' when it will be. */
+export function skipNote(seg: Segment, willSkip: boolean): string {
+  if (seg.suppressed || seg.reported_by_me) return 'Not skipped (reported)';
+  return willSkip ? '' : 'Not skipped';
+}
+
 function failureTitle(reason: string | null): string {
   if (reason === 'not_subscribed') return 'Subscribe to analyse this podcast';
   if (reason === 'not_audio' || reason === 'unsupported_format' || reason === 'unsupported_codec') {

@@ -60,8 +60,8 @@ fn header(out: &mut String, name: &str, kind: &str, help: &str) {
 }
 
 /// Append the analysis metrics: gauges from `stats` (current job and segment
-/// counts) and the process counters.
-pub fn render(out: &mut String, stats: &AnalysisStats) {
+/// counts) and `reports` (segment reports), and the process counters.
+pub fn render(out: &mut String, stats: &AnalysisStats, reports: i64) {
     header(
         out,
         "rpodder_analysis_jobs",
@@ -91,6 +91,13 @@ pub fn render(out: &mut String, stats: &AnalysisStats) {
     ] {
         let _ = writeln!(out, "rpodder_segments{{kind=\"{kind}\"}} {n}");
     }
+    header(
+        out,
+        "rpodder_segment_reports",
+        "gauge",
+        "Reports of wrongly marked segments (one per user and segment)",
+    );
+    let _ = writeln!(out, "rpodder_segment_reports {reports}");
 
     header(
         out,
@@ -163,12 +170,13 @@ mod tests {
             ..Default::default()
         };
         let mut out = String::new();
-        render(&mut out, &stats);
+        render(&mut out, &stats, 7);
         assert!(
             out.contains("rpodder_analysis_jobs{status=\"queued\"} 2\n"),
             "{out}"
         );
         assert!(out.contains("rpodder_segments{kind=\"ad\"} 3\n"), "{out}");
+        assert!(out.contains("rpodder_segment_reports 7\n"), "{out}");
         assert!(
             out.contains("rpodder_analysis_episodes_total{result=\"done\"} "),
             "{out}"

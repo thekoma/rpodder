@@ -5,6 +5,7 @@
 //! tests that need it on are left out.
 #![cfg_attr(not(feature = "audio-analysis"), allow(unused_imports, dead_code))]
 
+mod reports;
 #[cfg(feature = "audio-analysis")]
 mod worker;
 

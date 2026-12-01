@@ -59,6 +59,44 @@ pub(crate) fn analysis_db_err(e: sqlx::Error, fk_code: &str) -> rpodder_core::er
 pub(crate) const FROM_FEED_SQL: &str =
     "(e.mimetype IS NOT NULL OR e.guid IS NOT NULL OR e.released IS NOT NULL)";
 
+/// SQL (both backends, segments aliased `s`): the segment is suppressed, that
+/// is reported by at least 2 distinct users (one row per user) or by an admin.
+macro_rules! suppressed_sql {
+    () => {
+        "((SELECT COUNT(*) FROM segment_reports r WHERE r.segment_id = s.id) >= 2
+          OR EXISTS (SELECT 1 FROM segment_reports r JOIN users u ON u.id = r.user_id
+                     WHERE r.segment_id = s.id AND u.is_admin))"
+    };
+}
+pub(crate) use suppressed_sql;
+
+/// SQL (both backends) of `SegmentRepo::recent_reports`, without its `LIMIT`:
+/// one row per reported segment, the most recently reported first. Titles
+/// only, never URLs: a title that is one of the item's URLs is blanked, as in
+/// `AnalysisRepo::stats`.
+macro_rules! recent_reports_sql {
+    () => {
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM episode_urls eu
+                                  WHERE eu.episode_id = e.id AND eu.url = e.title)
+                     THEN '' ELSE e.title END,
+                CASE WHEN EXISTS (SELECT 1 FROM podcast_urls pu
+                                  WHERE pu.podcast_id = p.id AND pu.url = p.title)
+                     THEN '' ELSE p.title END,
+                s.kind, s.start_ms, s.end_ms, r.reports,
+                (r.reports >= 2 OR r.admin_reports > 0), r.last_report_at
+         FROM (SELECT sr.segment_id, COUNT(*) AS reports,
+                      SUM(CASE WHEN u.is_admin THEN 1 ELSE 0 END) AS admin_reports,
+                      MAX(sr.created_at) AS last_report_at
+               FROM segment_reports sr JOIN users u ON u.id = sr.user_id
+               GROUP BY sr.segment_id) r
+         JOIN episode_segments s ON s.id = r.segment_id
+         JOIN episodes e ON e.id = s.episode_id
+         JOIN podcasts p ON p.id = e.podcast_id
+         ORDER BY r.last_report_at DESC, s.id DESC"
+    };
+}
+pub(crate) use recent_reports_sql;
+
 /// SQL shared by both backends for `EpisodeActionRepo::latest_plays`. `{user}`,
 /// `{podcast}` and `{limit}` are placeholders the caller substitutes with its
 /// bind syntax; the bracketed filters are added or removed by the caller.
@@ -151,6 +189,7 @@ const MIGRATIONS: &[Migration] = migrations![
     "004_content_hash",
     "005_episode_actions_created_at_index",
     "006_audio_analysis",
+    "007_segment_reports",
 ];
 
 /// Database backend, determined from the connection URL.

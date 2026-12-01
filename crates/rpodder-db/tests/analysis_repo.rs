@@ -219,6 +219,10 @@ both!(
     purge_one_and_all,
     stats_rules,
     subscriptions_and_episode_lookup,
+    reports_add_remove_and_suppression,
+    reports_cascade_with_user_and_segment,
+    reports_follow_segment_identity,
+    recent_reports_rules,
 );
 
 // ---------------------------------------------------------------------------
@@ -451,6 +455,7 @@ async fn analysis_tables_and_migration_rerun<R: Repo>(r: &R) {
         "fingerprint_postings",
         "fingerprint_matches",
         "episode_segments",
+        "segment_reports",
     ] {
         assert_eq!(r.count(format!("SELECT COUNT(*) FROM {table}")).await, 0);
     }
@@ -1739,4 +1744,252 @@ async fn subscriptions_and_episode_lookup<R: Repo>(r: &R) {
         1,
         "find_by_url never creates"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Reports (docs/specs/skip-segments-phase2-3.md, phase 3)
+// ---------------------------------------------------------------------------
+
+async fn user<R: Repo>(r: &R, admin: bool) -> Uuid {
+    let name = format!("u{}", Uuid::now_v7().simple());
+    let u = UserRepo::create(r, &name, "hash", None).await.unwrap();
+    if admin {
+        UserRepo::set_admin(r, u.id, true).await.unwrap();
+    }
+    u.id
+}
+
+async fn reports_add_remove_and_suppression<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let intro = seg(e.id, 0, 9_000, SegmentKind::Intro, 1);
+    let ad = seg(e.id, 40_000, 60_000, SegmentKind::Ad, 1);
+    r.replace_for_episode(e.id, &[ad.clone(), intro.clone()])
+        .await
+        .unwrap();
+    let (alice, bob, root) = (
+        user(r, false).await,
+        user(r, false).await,
+        user(r, true).await,
+    );
+
+    assert_eq!(r.report_count().await.unwrap(), 0);
+    assert!(r.add_report(ad.id, alice, t0()).await.unwrap());
+    assert!(
+        !r.add_report(ad.id, alice, t0() + mins(1)).await.unwrap(),
+        "a repeat is a no-op"
+    );
+    assert_eq!(r.report_count().await.unwrap(), 1);
+    // In start order: intro, ad.
+    assert_eq!(
+        r.report_states(e.id, alice).await.unwrap(),
+        vec![(intro.id, false, false), (ad.id, true, false)]
+    );
+    assert_eq!(
+        r.report_states(e.id, bob).await.unwrap(),
+        vec![(intro.id, false, false), (ad.id, false, false)]
+    );
+
+    // A second user suppresses it, for everyone.
+    assert!(r.add_report(ad.id, bob, t0()).await.unwrap());
+    assert_eq!(
+        r.report_states(e.id, root).await.unwrap(),
+        vec![(intro.id, false, false), (ad.id, false, true)]
+    );
+    assert!(r.remove_report(ad.id, bob).await.unwrap());
+    assert!(
+        !r.remove_report(ad.id, bob).await.unwrap(),
+        "a repeat is a no-op"
+    );
+    assert_eq!(
+        r.report_states(e.id, bob).await.unwrap(),
+        vec![(intro.id, false, false), (ad.id, false, false)]
+    );
+
+    // One admin is enough.
+    assert!(r.add_report(intro.id, root, t0()).await.unwrap());
+    assert_eq!(
+        r.report_states(e.id, alice).await.unwrap(),
+        vec![(intro.id, false, true), (ad.id, true, false)]
+    );
+    assert_eq!(r.report_count().await.unwrap(), 2);
+
+    assert_eq!(
+        r.find_segment(ad.id).await.unwrap().map(|s| seg_tuple(&s)),
+        Some(seg_tuple(&ad))
+    );
+    assert!(r.find_segment(Uuid::now_v7()).await.unwrap().is_none());
+    assert!(
+        r.report_states(Uuid::now_v7(), alice)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // A segment deleted meanwhile: the foreign key refuses the report.
+    let err = r.add_report(Uuid::now_v7(), alice, t0()).await.unwrap_err();
+    assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+}
+
+async fn reports_cascade_with_user_and_segment<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let a = seg(e.id, 0, 9_000, SegmentKind::Intro, 1);
+    let b = seg(e.id, 40_000, 60_000, SegmentKind::Ad, 1);
+    r.replace_for_episode(e.id, &[a.clone(), b.clone()])
+        .await
+        .unwrap();
+    let (alice, bob) = (user(r, false).await, user(r, false).await);
+    r.add_report(a.id, alice, t0()).await.unwrap();
+    r.add_report(b.id, alice, t0()).await.unwrap();
+    r.add_report(a.id, bob, t0()).await.unwrap();
+    assert_eq!(r.report_count().await.unwrap(), 3);
+
+    // Deleting the account deletes its reports.
+    UserRepo::delete(r, alice).await.unwrap();
+    assert_eq!(r.report_count().await.unwrap(), 1);
+    // A segment that is gone takes its reports with it.
+    r.replace_for_episode(e.id, std::slice::from_ref(&b))
+        .await
+        .unwrap();
+    assert_eq!(r.report_count().await.unwrap(), 0);
+    r.add_report(b.id, bob, t0()).await.unwrap();
+    r.replace_for_episode(e.id, &[]).await.unwrap();
+    assert_eq!(r.report_count().await.unwrap(), 0);
+}
+
+async fn reports_follow_segment_identity<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let other = episode(r, p.id, year(2023)).await;
+    let ad = seg(e.id, 40_000, 60_000, SegmentKind::Ad, 1);
+    let elsewhere = seg(other.id, 0, 9_000, SegmentKind::Intro, 1);
+    r.replace_for_episode(e.id, std::slice::from_ref(&ad))
+        .await
+        .unwrap();
+    r.replace_for_episode(other.id, std::slice::from_ref(&elsewhere))
+        .await
+        .unwrap();
+    let alice = user(r, false).await;
+    r.add_report(ad.id, alice, t0()).await.unwrap();
+
+    // A recompute keeps the id: the row is updated, `created_at` kept, and
+    // the report stays.
+    let kept = EpisodeSegment {
+        start_ms: 40_500,
+        end_ms: 60_800,
+        confidence: 0.9375,
+        algo_version: 2,
+        created_at: t0() + mins(30),
+        ..ad.clone()
+    };
+    r.replace_for_episode(e.id, std::slice::from_ref(&kept))
+        .await
+        .unwrap();
+    let expected = EpisodeSegment {
+        created_at: ad.created_at,
+        ..kept.clone()
+    };
+    assert_eq!(segments(r, e.id).await, vec![seg_tuple(&expected)]);
+    assert_eq!(
+        r.report_states(e.id, alice).await.unwrap(),
+        vec![(ad.id, true, false)]
+    );
+    // Other episodes are untouched.
+    assert_eq!(segments(r, other.id).await, vec![seg_tuple(&elsewhere)]);
+
+    // A segment that moved further is a new one: the old report is gone.
+    let moved = seg(e.id, 45_000, 65_000, SegmentKind::Ad, 1);
+    r.replace_for_episode(e.id, std::slice::from_ref(&moved))
+        .await
+        .unwrap();
+    assert_eq!(
+        r.report_states(e.id, alice).await.unwrap(),
+        vec![(moved.id, false, false)]
+    );
+    assert_eq!(r.report_count().await.unwrap(), 0);
+}
+
+async fn recent_reports_rules<R: Repo>(r: &R) {
+    let mut p = podcast(r, 1).await;
+    p.title = "A show".to_string();
+    PodcastRepo::update(r, &p).await.unwrap();
+    // q's title and the bare episode's title are still their URLs.
+    let q = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let (bare, _) = bare_episode(r, q.id).await;
+    let ad = seg(e.id, 40_000, 60_000, SegmentKind::Ad, 1);
+    let intro = seg(e.id, 0, 9_000, SegmentKind::Intro, 1);
+    let outro = seg(bare.id, 140_000, 149_000, SegmentKind::Outro, 1);
+    r.replace_for_episode(e.id, &[ad.clone(), intro.clone()])
+        .await
+        .unwrap();
+    r.replace_for_episode(bare.id, std::slice::from_ref(&outro))
+        .await
+        .unwrap();
+    let (alice, bob, root) = (
+        user(r, false).await,
+        user(r, false).await,
+        user(r, true).await,
+    );
+    r.add_report(ad.id, alice, t0()).await.unwrap();
+    r.add_report(ad.id, bob, t0() + mins(2)).await.unwrap();
+    r.add_report(intro.id, root, t0() + mins(1)).await.unwrap();
+    r.add_report(outro.id, alice, t0() + mins(5)).await.unwrap();
+
+    let rows: Vec<_> = r
+        .recent_reports(10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|x| {
+            (
+                x.episode_title,
+                x.podcast_title,
+                x.kind,
+                x.start_ms,
+                x.end_ms,
+                x.reports,
+                x.suppressed,
+                x.last_report_at,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                String::new(),
+                String::new(),
+                SegmentKind::Outro,
+                140_000,
+                149_000,
+                1,
+                false,
+                t0() + mins(5)
+            ),
+            (
+                e.title.clone(),
+                "A show".to_string(),
+                SegmentKind::Ad,
+                40_000,
+                60_000,
+                2,
+                true,
+                t0() + mins(2)
+            ),
+            (
+                e.title.clone(),
+                "A show".to_string(),
+                SegmentKind::Intro,
+                0,
+                9_000,
+                1,
+                true,
+                t0() + mins(1)
+            ),
+        ]
+    );
+    assert_eq!(r.recent_reports(2).await.unwrap().len(), 2);
+    assert!(r.recent_reports(0).await.unwrap().is_empty());
+    assert_eq!(r.report_count().await.unwrap(), 4);
 }

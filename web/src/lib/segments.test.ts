@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  durationMatches, shouldPoll, visibleSegments, segmentAt, markerBoxes, summary, statusLabel,
+  durationMatches, shouldPoll, skipNote, visibleSegments, segmentAt, markerBoxes, summary, statusLabel,
 } from './segments.ts';
 
 const seg = (kind, start_ms, end_ms) => ({ id: `${kind}${start_ms}`, start_ms, end_ms, kind, confidence: 0.9 });
@@ -102,4 +102,11 @@ test('statusLabel for failures maps reasons to titles', () => {
 test('shouldPoll', () => {
   for (const s of ['queued', 'running', 'learning']) assert.equal(shouldPoll(s), true);
   for (const s of ['done', 'failed', 'unsupported', 'disabled']) assert.equal(shouldPoll(s), false);
+});
+
+test('skipNote explains why a segment is not skipped', () => {
+  assert.equal(skipNote(seg('ad', 0, 1), true), '');
+  assert.equal(skipNote(seg('ad', 0, 1), false), 'Not skipped');
+  assert.equal(skipNote({ ...seg('ad', 0, 1), suppressed: true }, false), 'Not skipped (reported)');
+  assert.equal(skipNote({ ...seg('ad', 0, 1), reported_by_me: true }, false), 'Not skipped (reported)');
 });

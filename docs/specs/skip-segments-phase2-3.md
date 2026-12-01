@@ -3,7 +3,7 @@
 Status: design, revision 2 (critic round 1: the early-finish path lets the element fire its own `pause`/`ended`; readiness: ready). This implements Phases 2 and 3 of [the PRD](../prds/skip-jingles-ads-chromaprint-2026-11-30.md):
 
 - Phase 2: FR-20, FR-24 to FR-27, FR-28 skip states, FR-29 without reports, and FR-32.
-- Phase 3: FR-21 to FR-23, FR-29 reports, FR-33 recent reports, and the `rpodder_segment_reports_total` metric (X11 in phase 1).
+- Phase 3: FR-21 to FR-23, FR-29 reports, FR-33 recent reports, and the `rpodder_segment_reports` metric (X11 in phase 1).
 
 It builds on [phase 1](skip-segments-phase1.md), which landed in commit `145bc69`. The two phases ship as two commits.
 
@@ -211,14 +211,14 @@ New core type: `#[derive(Debug, Clone, Serialize)] pub struct ReportedSegment { 
 
 ### API
 
-**`POST /api/2/me/segments/report`** with body `{"segment_id": "<uuid>"}`, and **`DELETE /api/2/me/segments/report`** with the same body. Both sit in the authenticated group.
+**`POST /api/2/me/segments/report`** with body `{"segment_id": "<uuid>"}`, and **`DELETE /api/2/me/segments/report`** with the same body. Both sit in the authenticated group. `DELETE` only removes the caller's own report, so it skips the visibility and analysis-enabled checks: a user who has since unsubscribed from a private feed, or an instance with analysis switched off, can still withdraw a report.
 
 | Case | Response |
 |---|---|
-| Analysis disabled | 404 |
+| Analysis disabled (`POST` only) | 404 |
 | Body is not JSON, or the UUID is malformed | 400 |
-| Unknown segment | 404 |
-| Private feed (`feed_is_private` on the stored URLs) and the user is not subscribed | 404 |
+| Unknown segment (`POST` only) | 404 |
+| Private feed (`feed_is_private` on the stored URLs) and the user is not subscribed (`POST` only) | 404 |
 | `POST` | 200 `{"reported": true}` |
 | `DELETE` | 200 `{"reported": false}` |
 
@@ -229,7 +229,7 @@ Both methods are idempotent.
 - **`GET /api/2/me/segments`:** each segment gains `reported_by_me: bool` and `suppressed: bool`, from one `report_states` call.
 - **Chapters mirror:** leaves out segments the caller reported and suppressed segments. The echo filter still compares against all segments.
 - **`GET /api/admin/analysis`:** gains `recent_reports` (the 10 newest).
-- **Metrics:** gauge `rpodder_segment_reports_total`, from `report_count`.
+- **Metrics:** gauge `rpodder_segment_reports`, from `report_count`. The PRD (FR-34) names it `rpodder_segment_reports_total`; the `_total` suffix belongs to counters in Prometheus, and this value goes down when a report is withdrawn, so the gauge drops the suffix, like `rpodder_segments`.
 - **Accounts:** reports are deleted with the account (FK cascade). Other users only ever see `suppressed`, never who reported.
 
 ### Web (P3)

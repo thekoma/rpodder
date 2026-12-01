@@ -671,6 +671,34 @@ export interface AnalysisAdmin {
   unknown: number;
   bytes_today: number;
   recent_errors: { episode_title: string; podcast_title: string; status: string; reason: string; updated_at: string }[];
+  recent_reports: {
+    episode_title: string;
+    podcast_title: string;
+    kind: SegmentKind;
+    start_ms: number;
+    end_ms: number;
+    reports: number;
+    suppressed: boolean;
+    last_report_at: string;
+  }[];
+}
+
+async function segmentReport(method: 'POST' | 'DELETE', segmentId: string): Promise<boolean> {
+  try {
+    const resp = await request('/api/2/me/segments/report', { method, body: JSON.stringify({ segment_id: segmentId }) });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** "Don't skip this": report a segment as wrong. `false` on any failure. */
+export function reportSegment(segmentId: string): Promise<boolean> {
+  return segmentReport('POST', segmentId);
+}
+
+export function unreportSegment(segmentId: string): Promise<boolean> {
+  return segmentReport('DELETE', segmentId);
 }
 
 export async function getAnalysisAdmin(): Promise<AnalysisAdmin | null> {

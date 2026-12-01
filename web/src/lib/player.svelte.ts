@@ -364,6 +364,21 @@ class Player {
     return true;
   }
 
+  /** Re-read the segments now (after a report changed them) and drop an offer that is no longer valid. */
+  async refreshAnalysisNow(): Promise<void> {
+    const ep = this.episode;
+    if (!ep) return;
+    const ag = this.#analysisGen;
+    const r = await getSegments(ep.podcastUrl, ep.url);
+    if (ag !== this.#analysisGen || !r) return;
+    this.analysis = r;
+    const offer = this.skipOffer;
+    if (offer) {
+      const now = r.segments.find(s => s.id === offer.id);
+      if (!now || now.reported_by_me || now.suppressed) this.skipOffer = null;
+    }
+  }
+
   dismissToast(): void {
     this.toast = null;
   }

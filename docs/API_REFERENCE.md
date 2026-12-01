@@ -97,8 +97,10 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/2/me/segments?podcast={url}&episode={url}` | Segments and analysis status for one episode (authenticated) |
-| GET | `/api/2/chapters/{username}.json` | Also returns segments as chapters (`Intro`, `Outro`, `Ad`); a `POST` that writes them back is ignored |
-| GET | `/api/admin/analysis` | Admin: queue, segment and download statistics |
+| POST | `/api/2/me/segments/report` | Report a segment as wrongly marked: `{"segment_id": "…"}` → `{"reported": true}` (authenticated, idempotent) |
+| DELETE | `/api/2/me/segments/report` | Withdraw your report, same body → `{"reported": false}` |
+| GET | `/api/2/chapters/{username}.json` | Also returns segments as chapters (`Intro`, `Outro`, `Ad`), except ones you reported and suppressed ones; a `POST` that writes them back is ignored |
+| GET | `/api/admin/analysis` | Admin: queue, segment and download statistics, and the 10 most recently reported segments |
 | POST | `/api/admin/analysis/reanalyse?podcast={url}` | Admin: queue episodes again (all podcasts without `podcast`) |
 | POST | `/api/admin/analysis/purge?podcast={url}` | Admin: delete segments, fingerprints and jobs (all podcasts without `podcast`) |
 
@@ -111,12 +113,15 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
   "analysed_duration_ms": 150000,
   "algo_version": 1,
   "segments": [
-    {"id": "0193a5c2-7e4f-7a31-9c1d-2b5e8f0a1c44", "start_ms": 800, "end_ms": 12000, "kind": "intro", "confidence": 0.88}
+    {"id": "0193a5c2-7e4f-7a31-9c1d-2b5e8f0a1c44", "start_ms": 800, "end_ms": 12000, "kind": "intro", "confidence": 0.88,
+     "reported_by_me": false, "suppressed": false}
   ]
 }
 ```
 
-`status` is one of `disabled`, `queued`, `running`, `learning`, `done`, `failed`, `unsupported`. `reason` explains `failed` and `unsupported` (for example `not_subscribed`, `not_audio`, `unsupported_format`, `http_403`). `kind` is `intro`, `outro`, `ad` or `unknown`.
+`status` is one of `disabled`, `queued`, `running`, `learning`, `done`, `failed`, `unsupported`. `reason` explains `failed` and `unsupported` (for example `not_subscribed`, `not_in_feed`, `not_audio`, `unsupported_format`, `http_403`). `kind` is `intro`, `outro`, `ad` or `unknown`. `reported_by_me` says you reported the segment; `suppressed` says 2 users or an admin did, and then no client should skip it.
+
+The report endpoints answer `400` for a body that is not JSON or a malformed `segment_id`, and `404` when analysis is disabled, for an unknown segment, or for a segment of a private-looking feed you don't subscribe to.
 
 ## Response Format Notes
 

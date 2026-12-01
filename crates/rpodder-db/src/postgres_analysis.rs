@@ -13,6 +13,7 @@ use rpodder_core::types::*;
 use crate::postgres::PgRepo;
 use crate::{
     ANALYSIS_BATCH, ANALYSIS_MAX_ATTEMPTS, analysis_db_err, parse_job_status, parse_segment_kind,
+    recent_reports_sql, suppressed_sql,
 };
 
 /// "Newest first" over episodes aliased `e`. The time-sorted id breaks ties,
@@ -911,13 +912,36 @@ impl repo::SegmentRepo for PgRepo {
         episode_id: Uuid,
         segments: &[EpisodeSegment],
     ) -> Result<()> {
+        let ids: Vec<Uuid> = segments.iter().map(|s| s.id).collect();
         let mut tx = self.pool.begin().await.map_err(pg_err)?;
-        sqlx::query("DELETE FROM episode_segments WHERE episode_id = $1")
+        // Segments that are gone take their reports with them (cascade).
+        sqlx::query("DELETE FROM episode_segments WHERE episode_id = $1 AND id <> ALL($2)")
             .bind(episode_id)
+            .bind(&ids)
             .execute(&mut *tx)
             .await
             .map_err(pg_err)?;
         for s in segments {
+            // A reused id keeps its row, `created_at` and reports.
+            let updated = sqlx::query(
+                "UPDATE episode_segments
+                 SET start_ms = $1, end_ms = $2, kind = $3, confidence = $4, algo_version = $5
+                 WHERE id = $6 AND episode_id = $7",
+            )
+            .bind(s.start_ms)
+            .bind(s.end_ms)
+            .bind(s.kind.as_str())
+            .bind(s.confidence)
+            .bind(s.algo_version)
+            .bind(s.id)
+            .bind(episode_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_err)?
+            .rows_affected();
+            if updated > 0 {
+                continue;
+            }
             sqlx::query(
                 "INSERT INTO episode_segments
                      (id, episode_id, start_ms, end_ms, kind, confidence, algo_version, created_at)
@@ -973,6 +997,115 @@ impl repo::SegmentRepo for PgRepo {
                 .fetch_one(&self.pool)
                 .await
                 .map_err(pg_err)?;
+        Ok(n)
+    }
+
+    // --- reports ---
+
+    async fn add_report(
+        &self,
+        segment_id: Uuid,
+        user_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT INTO segment_reports (segment_id, user_id, created_at) VALUES ($1, $2, $3)
+             ON CONFLICT (segment_id, user_id) DO NOTHING",
+        )
+        .bind(segment_id)
+        .bind(user_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn remove_report(&self, segment_id: Uuid, user_id: Uuid) -> Result<bool> {
+        let result =
+            sqlx::query("DELETE FROM segment_reports WHERE segment_id = $1 AND user_id = $2")
+                .bind(segment_id)
+                .bind(user_id)
+                .execute(&self.pool)
+                .await
+                .map_err(pg_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn find_segment(&self, segment_id: Uuid) -> Result<Option<EpisodeSegment>> {
+        let row: Option<SegmentRow> = sqlx::query_as(
+            "SELECT id, episode_id, start_ms, end_ms, kind, confidence, algo_version, created_at
+             FROM episode_segments WHERE id = $1",
+        )
+        .bind(segment_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        row.map(TryInto::try_into).transpose()
+    }
+
+    async fn report_states(
+        &self,
+        episode_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Vec<(Uuid, bool, bool)>> {
+        let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(concat!(
+            "SELECT s.id,
+                    EXISTS (SELECT 1 FROM segment_reports r
+                            WHERE r.segment_id = s.id AND r.user_id = $1),
+                    ",
+            suppressed_sql!(),
+            "
+             FROM episode_segments s WHERE s.episode_id = $2
+             ORDER BY s.start_ms, s.end_ms, s.id"
+        ))
+        .bind(user_id)
+        .bind(episode_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        Ok(rows)
+    }
+
+    async fn recent_reports(&self, limit: i64) -> Result<Vec<ReportedSegment>> {
+        let rows: Vec<(String, String, String, i64, i64, i64, bool, DateTime<Utc>)> =
+            sqlx::query_as(concat!(recent_reports_sql!(), " LIMIT $1"))
+                .bind(limit.max(0))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(pg_err)?;
+        rows.into_iter()
+            .map(
+                |(
+                    episode_title,
+                    podcast_title,
+                    kind,
+                    start_ms,
+                    end_ms,
+                    reports,
+                    suppressed,
+                    last,
+                )| {
+                    Ok(ReportedSegment {
+                        episode_title,
+                        podcast_title,
+                        kind: parse_segment_kind(&kind)?,
+                        start_ms,
+                        end_ms,
+                        reports,
+                        suppressed,
+                        last_report_at: last,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    async fn report_count(&self) -> Result<i64> {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM segment_reports")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(pg_err)?;
         Ok(n)
     }
 }

@@ -5,7 +5,9 @@
   import { player } from '#lib/player.svelte.js';
   import { skipPrefs, setSkipPref, effectivePrefs, loadSkipPrefs } from '#lib/skipPrefs.svelte.js';
   import { eligible } from '#lib/skipScheduler.js';
-  import { durationMatches, statusLabel, visibleSegments } from '#lib/segments.js';
+  import { durationMatches, skipNote, statusLabel, visibleSegments } from '#lib/segments.js';
+  import { reportSegment, unreportSegment, type Segment } from '#lib/api.js';
+  import { notify, notifyError } from '#lib/toast.svelte.js';
   import { formatClock } from '#lib/format.js';
 
   // `suffix` keeps ids unique when the popover exists twice (docked bar and phone sheet).
@@ -22,6 +24,27 @@
   let label = $derived(statusLabel(player.analysis, durOk));
 
   const KIND_LABEL: Record<string, string> = { intro: 'Intro', outro: 'Outro', ad: 'Ad', unknown: 'Other' };
+
+  let reporting = $state<string | null>(null);
+
+  function noteFor(s: Segment): string {
+    const n = skipNote(s, eligible(s, effectivePrefs()));
+    return n ? ` · ${n}` : '';
+  }
+
+  async function report(seg: Segment) {
+    if (reporting) return;
+    reporting = seg.id;
+    const undo = !!seg.reported_by_me;
+    const ok = undo ? await unreportSegment(seg.id) : await reportSegment(seg.id);
+    if (ok) {
+      notify(undo ? 'Report withdrawn' : "Thanks, this segment won't be skipped for you");
+      await player.refreshAnalysisNow();
+    } else {
+      notifyError("Couldn't send the report, try again.");
+    }
+    reporting = null;
+  }
 
   async function toggle() {
     open = !open;
@@ -104,8 +127,13 @@
           {#each segs as s (s.id)}
             <li class="px-2 py-1.5 flex items-center gap-2 flex-wrap">
               <span class="data text-xs">{formatClock(s.start_ms / 1000)}–{formatClock(s.end_ms / 1000)}</span>
-              <span class="flex-1 min-w-0">{KIND_LABEL[s.kind]}{eligible(s, effectivePrefs()) ? '' : ' (not skipped)'}</span>
+              <span class="flex-1 min-w-0">{KIND_LABEL[s.kind]}{noteFor(s)}</span>
               <button onclick={() => player.playAnyway(s)} class="btn btn-quiet btn-sm min-w-6 min-h-6">Play anyway</button>
+              {#if s.kind !== 'unknown'}
+                <button onclick={() => report(s)} disabled={reporting !== null} class="btn btn-quiet btn-sm min-w-6 min-h-6">
+                  {s.reported_by_me ? 'Undo report' : "Don't skip this"}
+                </button>
+              {/if}
             </li>
           {/each}
         </ul>

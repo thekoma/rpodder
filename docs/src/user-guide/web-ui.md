@@ -80,7 +80,7 @@ When audio analysis is on, the player can show **skip markers for recurring segm
 
 - **Solid colour**: an intro or outro jingle.
 - **Hatched pattern** (on the seek bar; a solid colour on the thin line): a repeated sponsor read or similar insert.
-- **Outline only**: a recurring segment that doesn't fit the other kinds.
+- **Outline only**: a segment that will **not** be skipped: a recurring segment of another kind, a kind you switched off, or one that was reported as wrong (see below).
 
 Markers need a few episodes to learn from, so a podcast shows none until three of its episodes have been analysed. Next to the speed button (and under the time on the phone's Now playing screen) a short text tells you where the analysis stands:
 
@@ -93,7 +93,21 @@ Markers need a few episodes to learn from, so a podcast shows none until three o
 | Markers hidden | The file you are playing is not the one that was analysed (for example, the publisher inserts different material per download), so the positions can't be trusted |
 | Analysis unavailable | The episode couldn't be analysed. Hover for the reason, for example an unsupported format |
 
-Nothing is skipped yet: markers only show where the segments are. Your podcast apps are unaffected. Analysed segments of the podcasts you subscribe to are also offered to chapter-aware clients through the [chapters API](../api/episodes.md#segments-and-chapters). The publisher's file is never changed or re-served.
+#### Skipping
+
+Playback jumps over intros, outros and repeated sponsor reads on its own. Two toggles, **Skip jingles** (intros and outros) and **Skip ads** (sponsor reads), are on by default. You find them in the player's skip menu (the scissors button next to the speed button) and in **Settings** under playback; they are saved with your account, so they apply in every browser. Until your settings have loaded, nothing is skipped.
+
+- When playback reaches a marked segment, the player jumps to its end and shows a toast such as **Skipped ad · 0:32 · Undo**. It stays for 8 seconds; hovering it or tabbing to it keeps it open, and Esc dismisses it. **Undo** goes back to where the segment started, and that segment is not skipped again in this listen.
+- After the toast has gone, **Last skip · Undo** stays in the skip menu until the next skip.
+- If you **seek or scrub into a segment** yourself, nothing is skipped. A **Skip ad**, **Skip intro** or **Skip outro** button appears instead, and the menu lists each segment with **Play anyway**.
+- An outro that runs to the end of the episode finishes the episode: the toast says **Skipped outro · Episode finished**, and the listen is recorded as finished. Undo returns to the start of the outro.
+- Nothing is skipped when the file you are playing differs from the one that was analysed (the indicator shows **Markers hidden**), and segments of unknown kind are never skipped.
+
+#### Reporting a wrong segment
+
+If a segment is marked wrongly, open the skip menu and choose **Don't skip this** on its row. It stops being skipped for you straight away, and you can choose **Undo report** to bring it back. When 2 users, or 1 administrator, report the same segment, it is no longer skipped for anyone on this server and the row reads **Not skipped (reported)**. Others never see who reported it.
+
+Your podcast apps are unaffected. Analysed segments of the podcasts you subscribe to are also offered to chapter-aware clients through the [chapters API](../api/episodes.md#segments-and-chapters). The publisher's file is never changed or re-served.
 
 Administrators can turn the analysis off for the whole instance; see [Audio analysis](../admin-guide/audio-analysis.md).
 

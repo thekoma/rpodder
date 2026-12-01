@@ -1,6 +1,6 @@
 # Audio Analysis
 
-rpodder can find recurring segments in the podcasts its users subscribe to: intro and outro jingles, and baked-in sponsor reads that repeat from episode to episode. It does this by downloading episode audio, computing [Chromaprint](https://acoustid.org/chromaprint) fingerprints and looking for stretches that match other episodes. The web player draws the result as skip markers on the seek bar. **Nothing is skipped yet**; this phase only shows where the segments are.
+rpodder can find recurring segments in the podcasts its users subscribe to: intro and outro jingles, and baked-in sponsor reads that repeat from episode to episode. It does this by downloading episode audio, computing [Chromaprint](https://acoustid.org/chromaprint) fingerprints and looking for stretches that match other episodes. The web player draws the result as markers on the seek bar and, per user preference, jumps over them (**Skip jingles** and **Skip ads**, on by default, saved with each account). Skipping happens in the web player only: rpodder never edits or re-serves the audio, and other podcast apps play their files unchanged. Listeners can report wrong segments; see [Reports](#reports).
 
 The feature is on by default and can be turned off with `RPODDER_AUDIO_ANALYSIS_ENABLED=false`. Builds made with `--no-default-features` don't contain it.
 
@@ -49,9 +49,20 @@ The same options are available in the TOML file in lower case (`analysis_workers
 - the number of segments found, by kind (intro, outro, ad, other);
 - "Downloaded today: X MB of Y MB" (or "no daily cap");
 - the ten most recent failures with episode, podcast and reason;
+- the ten most recently reported segments (see [Reports](#reports));
 - a field for a podcast feed URL and buttons **Re-analyse podcast**, **Re-analyse all**, **Purge podcast** and **Purge all**. Purge asks for confirmation. An unknown URL is rejected, never treated as "all".
 
 The same actions exist in the [Admin API](../api/admin.md#audio-analysis) and in the CLI.
+
+## Reports
+
+Detection makes mistakes, so listeners can report a segment as wrongly marked: from the web player's skip menu ("Don't skip this"), or from any client with `POST /api/2/me/segments/report` (see the [Episodes API](../api/episodes.md#reporting-a-segment)).
+
+- A segment you reported is no longer skipped or mirrored into chapters for you. You can withdraw the report at any time.
+- A segment reported by 2 users, or by any admin, is **suppressed**: it is skipped for nobody and left out of everyone's chapters. As an admin, one report is enough to switch off a wrong segment for the whole server.
+- Reports stay with a segment when a re-analysis finds it again (same kind, both edges within a second). A segment that moves further counts as a new one and starts without reports. Purging a podcast deletes its segments and their reports.
+- Deleting an account deletes its reports. Users only ever see whether a segment is suppressed, never who reported it; the admin card shows how many reports a segment has, not by whom.
+- The metric `rpodder_segment_reports` counts all reports (one per user and segment).
 
 ## CLI
 
@@ -76,7 +87,7 @@ rpodder analysis purge [--podcast URL]           # delete segments, fingerprints
 - **Dynamically inserted ads**: when the publisher inserts different material per download, the copy a listener plays differs from the one that was analysed. If the durations differ by more than 2 seconds, the player shows "Markers hidden" instead of drawing wrong positions.
 - **Formats**: MP3, AAC-LC in M4A with the index (`moov`) at the front, FLAC, Vorbis and WAV are decoded. HE-AAC, Opus, and M4A files with a trailing `moov` are unsupported and end as "Format not supported".
 - A podcast needs three analysed episodes before it shows markers, and episodes shorter than about 5 seconds, or longer than 6 hours, are not analysed.
-- Detection is a heuristic. Expect missed segments and the occasional wrong one; there is no way yet to report or correct them.
+- Detection is a heuristic. Expect missed segments and the occasional wrong one. Wrong ones can be [reported](#reports); missed ones can't be marked yet, and boundaries can't be edited.
 
 ## Release gates still open
 

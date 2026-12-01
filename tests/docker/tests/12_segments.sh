@@ -1,6 +1,6 @@
-# Audio analysis (skip segments, phase 1): intro/outro/ad detection on the
-# synthetic jingle feeds, cross-podcast evidence, chapters mirror, admin
-# endpoints, re-analyse and purge.
+# Audio analysis (skip segments, phases 1 and 3): intro/outro/ad detection on
+# the synthetic jingle feeds, cross-podcast evidence, chapters mirror, admin
+# endpoints, re-analyse, segment reports and purge.
 #
 # Requires the mock-rss service (profile: test). Run through run-integration.sh,
 # which sets RPODDER_ANALYSIS_BACKFILL_EPISODES=4 and
@@ -168,7 +168,36 @@ seg_wait "segments: a re-analysed (10 fetches, all done)" 240 reanalysed
 assert_json "mock-rss: 10 fetches after re-analysis" "$(( $(mock_jingle_gets) - JINGLE_BASE ))" '.' "10"
 assert_seg "a/ep4: ad still at 80-96 s after re-analysis" "$(segments_of "$FEED_A" "$A4")" ad 80 96
 
-# --- 11. Purge a: its analysis is gone ---
+# --- 11. Reports: the admin test user reports ep1's ad, which is suppressed ---
+REPORT_URL="${RPODDER_URL}/api/2/me/segments/report"
+AD_ID=$(segments_of "$FEED_A" "$A1" | jq -r '[.segments[] | select(.kind == "ad")][0].id')
+ad_state() { segments_of "$FEED_A" "$A1" | jq -c --arg id "$AD_ID" \
+  '.segments[] | select(.id == $id) | {reported_by_me, suppressed}'; }
+ep1_chapters() {
+  http_body "${RPODDER_URL}/api/2/chapters/${RPODDER_USER}.json?podcast=${ENC_A}&episode=$(enc "$A1")" -u "$AUTH_HEADER"
+}
+body=$(http_post_body "$REPORT_URL" -u "$AUTH_HEADER" -d "{\"segment_id\":\"${AD_ID}\"}")
+assert_json "report: ep1 ad reported" "$body" '.reported' "true"
+assert_json "report: ep1 ad suppressed (admin report)" "$(ad_state)" \
+  '.reported_by_me and .suppressed' "true"
+assert_json "report: ep1 chapters lose the advertisement" "$(ep1_chapters)" \
+  'any(.chapters[]?; .advertisement == true)' "false"
+assert_json "report: listed in admin recent_reports" "$(admin_analysis)" \
+  'any(.recent_reports[]?; .kind == "ad" and .suppressed == true)' "true"
+status=$(http_post_status "$REPORT_URL" -u "$AUTH_HEADER" -d '{"segment_id":"not-a-uuid"}')
+assert_status "report: malformed id is rejected" "400" "$status"
+status=$(http_post_status "$REPORT_URL" -d "{\"segment_id\":\"${AD_ID}\"}")
+assert_status "report: requires auth" "401" "$status"
+
+body=$(curl -sf -X DELETE -H 'Content-Type: application/json' "$REPORT_URL" -u "$AUTH_HEADER" \
+  -d "{\"segment_id\":\"${AD_ID}\"}")
+assert_json "report: withdrawn" "$body" '.reported' "false"
+assert_json "report: ep1 ad no longer suppressed" "$(ad_state)" \
+  '.reported_by_me or .suppressed' "false"
+assert_json "report: ep1 chapters have the advertisement again" "$(ep1_chapters)" \
+  'any(.chapters[]?; .advertisement == true)' "true"
+
+# --- 12. Purge a: its analysis is gone ---
 body=$(http_post_body "${RPODDER_URL}/api/admin/analysis/purge?podcast=${ENC_A}" -u "$AUTH_HEADER")
 assert_json "purge a: purged >= 4" "$body" '.purged >= 4' "true"
 assert_json "purge a: ep4 has no segments" "$(segments_of "$FEED_A" "$A4")" '.segments | length' "0"

@@ -19,6 +19,7 @@ use rpodder_core::types::*;
 use crate::sqlite::{SqliteRepo, uuid_str};
 use crate::{
     ANALYSIS_BATCH, ANALYSIS_MAX_ATTEMPTS, analysis_db_err, parse_job_status, parse_segment_kind,
+    recent_reports_sql, suppressed_sql,
 };
 
 /// "Newest first" over episodes aliased `e`. `julianday()` orders the mixed
@@ -980,13 +981,39 @@ impl repo::SegmentRepo for SqliteRepo {
         segments: &[EpisodeSegment],
     ) -> Result<()> {
         let episode_s = uuid_str(&episode_id);
+        let ids: Vec<Uuid> = segments.iter().map(|s| s.id).collect();
         let mut tx = self.pool.begin().await.map_err(sq_err)?;
-        sqlx::query("DELETE FROM episode_segments WHERE episode_id = ?")
+        // Segments that are gone take their reports with them (cascade).
+        sqlx::query(
+            "DELETE FROM episode_segments
+             WHERE episode_id = ? AND id NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&episode_s)
+        .bind(uuid_json(&ids))
+        .execute(&mut *tx)
+        .await
+        .map_err(sq_err)?;
+        for s in segments {
+            // A reused id keeps its row, `created_at` and reports.
+            let updated = sqlx::query(
+                "UPDATE episode_segments
+                 SET start_ms = ?, end_ms = ?, kind = ?, confidence = ?, algo_version = ?
+                 WHERE id = ? AND episode_id = ?",
+            )
+            .bind(s.start_ms)
+            .bind(s.end_ms)
+            .bind(s.kind.as_str())
+            .bind(s.confidence)
+            .bind(s.algo_version)
+            .bind(uuid_str(&s.id))
             .bind(&episode_s)
             .execute(&mut *tx)
             .await
-            .map_err(sq_err)?;
-        for s in segments {
+            .map_err(sq_err)?
+            .rows_affected();
+            if updated > 0 {
+                continue;
+            }
             sqlx::query(
                 "INSERT INTO episode_segments
                      (id, episode_id, start_ms, end_ms, kind, confidence, algo_version, created_at)
@@ -1043,6 +1070,117 @@ impl repo::SegmentRepo for SqliteRepo {
                 .fetch_one(&self.pool)
                 .await
                 .map_err(sq_err)?;
+        Ok(n)
+    }
+
+    // --- reports ---
+
+    async fn add_report(
+        &self,
+        segment_id: Uuid,
+        user_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT INTO segment_reports (segment_id, user_id, created_at) VALUES (?, ?, ?)
+             ON CONFLICT (segment_id, user_id) DO NOTHING",
+        )
+        .bind(uuid_str(&segment_id))
+        .bind(uuid_str(&user_id))
+        .bind(ts(now))
+        .execute(&self.pool)
+        .await
+        .map_err(sq_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn remove_report(&self, segment_id: Uuid, user_id: Uuid) -> Result<bool> {
+        let result =
+            sqlx::query("DELETE FROM segment_reports WHERE segment_id = ? AND user_id = ?")
+                .bind(uuid_str(&segment_id))
+                .bind(uuid_str(&user_id))
+                .execute(&self.pool)
+                .await
+                .map_err(sq_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn find_segment(&self, segment_id: Uuid) -> Result<Option<EpisodeSegment>> {
+        let row: Option<SegmentRow> = sqlx::query_as(
+            "SELECT id, episode_id, start_ms, end_ms, kind, confidence, algo_version, created_at
+             FROM episode_segments WHERE id = ?",
+        )
+        .bind(uuid_str(&segment_id))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sq_err)?;
+        row.map(TryInto::try_into).transpose()
+    }
+
+    async fn report_states(
+        &self,
+        episode_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Vec<(Uuid, bool, bool)>> {
+        let rows: Vec<(String, bool, bool)> = sqlx::query_as(concat!(
+            "SELECT s.id,
+                    EXISTS (SELECT 1 FROM segment_reports r
+                            WHERE r.segment_id = s.id AND r.user_id = ?),
+                    ",
+            suppressed_sql!(),
+            "
+             FROM episode_segments s WHERE s.episode_id = ?
+             ORDER BY s.start_ms, s.end_ms, s.id"
+        ))
+        .bind(uuid_str(&user_id))
+        .bind(uuid_str(&episode_id))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(sq_err)?;
+        rows.into_iter()
+            .map(|(id, mine, suppressed)| Ok((parse_uuid(&id)?, mine, suppressed)))
+            .collect()
+    }
+
+    async fn recent_reports(&self, limit: i64) -> Result<Vec<ReportedSegment>> {
+        let rows: Vec<(String, String, String, i64, i64, i64, bool, String)> =
+            sqlx::query_as(concat!(recent_reports_sql!(), " LIMIT ?"))
+                .bind(limit.max(0))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(sq_err)?;
+        rows.into_iter()
+            .map(
+                |(
+                    episode_title,
+                    podcast_title,
+                    kind,
+                    start_ms,
+                    end_ms,
+                    reports,
+                    suppressed,
+                    last,
+                )| {
+                    Ok(ReportedSegment {
+                        episode_title,
+                        podcast_title,
+                        kind: parse_segment_kind(&kind)?,
+                        start_ms,
+                        end_ms,
+                        reports,
+                        suppressed,
+                        last_report_at: parse_ts(&last),
+                    })
+                },
+            )
+            .collect()
+    }
+
+    async fn report_count(&self) -> Result<i64> {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM segment_reports")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(sq_err)?;
         Ok(n)
     }
 }

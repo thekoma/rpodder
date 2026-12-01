@@ -124,18 +124,22 @@ pub async fn get_chapters(
             advertisement: c.advertisement,
         })
         .collect();
-    // The user's own chapters first, then the detected segments by start.
-    let mirrored = mirrored_segments(
-        &state,
-        auth_user.0.id,
-        &params.podcast,
-        podcast.id,
-        episode.id,
-    )
-    .await?
-    .into_iter()
-    .filter(|s| since.is_none_or(|t| s.created_at > t))
-    .map(|s| segment_chapter(&s));
+    // The user's own chapters first, then the detected segments by start,
+    // leaving out the ones the user reported and the suppressed ones.
+    let user_id = auth_user.0.id;
+    let segments =
+        mirrored_segments(&state, user_id, &params.podcast, podcast.id, episode.id).await?;
+    let states =
+        crate::routes::segments::report_states(&state, episode.id, user_id, &segments).await?;
+    let mirrored = segments
+        .iter()
+        .filter(|s| since.is_none_or(|t| s.created_at > t))
+        .filter(|s| {
+            !states
+                .get(&s.id)
+                .is_some_and(|(mine, suppressed)| *mine || *suppressed)
+        })
+        .map(segment_chapter);
     results.extend(mirrored);
 
     Ok(Json(ChaptersResponse {
@@ -234,7 +238,8 @@ pub async fn update_chapters(
 /// Mirrored segments of each (podcast URL, episode URL) seen in one request.
 type EchoCache = HashMap<(String, String), Vec<EpisodeSegment>>;
 
-/// Whether `input` repeats a segment mirrored into this episode's chapters.
+/// Whether `input` repeats a segment of this episode the mirror may show,
+/// reported or not (a client writing back an older read creates nothing).
 async fn is_echo(
     state: &AppState,
     user_id: Uuid,

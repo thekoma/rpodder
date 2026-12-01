@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use rpodder_core::error::AppError;
-use rpodder_core::repo::{AnalysisRepo, PodcastRepo};
-use rpodder_core::types::AnalysisStats;
+use rpodder_core::repo::{AnalysisRepo, PodcastRepo, SegmentRepo};
+use rpodder_core::types::{AnalysisStats, ReportedSegment};
 use rpodder_core::url::normalize_url;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -37,6 +37,8 @@ macro_rules! with_repo {
 
 /// Failed or unsupported jobs listed in the admin view.
 const RECENT_ERRORS: i64 = 10;
+/// Reported segments listed in the admin view.
+const RECENT_REPORTS: i64 = 10;
 
 #[derive(Deserialize)]
 pub struct PodcastParam {
@@ -50,6 +52,8 @@ pub struct AdminAnalysis {
     pub daily_cap_bytes: Option<i64>,
     #[serde(flatten)]
     pub stats: AnalysisStats,
+    /// The most recently reported segments (titles only).
+    pub recent_reports: Vec<ReportedSegment>,
 }
 
 /// What a reanalyse or purge applies to.
@@ -122,11 +126,16 @@ async fn resolve(state: &AppState, param: &PodcastParam) -> Result<Scope, Status
 pub async fn status(State(state): State<AppState>) -> Result<Json<AdminAnalysis>, StatusCode> {
     let settings = AnalysisSettings::from(&*state.config);
     let stats = stats(&state.db).await.map_err(internal)?;
+    let recent_reports = with_repo!(&*state.db, |repo| {
+        SegmentRepo::recent_reports(&repo, RECENT_REPORTS).await
+    })
+    .map_err(internal)?;
     Ok(Json(AdminAnalysis {
         enabled: analysis::enabled(&state.config),
         workers: settings.workers,
         daily_cap_bytes: settings.daily_cap_bytes,
         stats,
+        recent_reports,
     }))
 }
 

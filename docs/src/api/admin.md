@@ -129,11 +129,15 @@ GET /api/admin/analysis
   "bytes_today": 523239424,
   "recent_errors": [
     {"episode_title": "Episode 12", "podcast_title": "Example Show", "status": "failed", "reason": "http_403", "updated_at": "2026-12-01T09:14:02Z"}
+  ],
+  "recent_reports": [
+    {"episode_title": "Episode 9", "podcast_title": "Example Show", "kind": "ad", "start_ms": 40000, "end_ms": 60000,
+     "reports": 2, "suppressed": true, "last_report_at": "2026-12-01T10:02:11Z"}
   ]
 }
 ```
 
-`daily_cap_bytes` is `null` when there is no cap. `bytes_today` counts the current UTC day. `recent_errors` holds the 10 newest failed or unsupported jobs, with titles and no URLs.
+`daily_cap_bytes` is `null` when there is no cap. `bytes_today` counts the current UTC day. `recent_errors` holds the 10 newest failed or unsupported jobs, with titles and no URLs. `recent_reports` holds the 10 most recently reported segments: `reports` is the number of users who reported it, and `suppressed` is `true` from 2 reports or one by an admin. Who reported is not shown.
 
 ### Re-analyse
 

@@ -11,6 +11,7 @@
   import { goto } from '$app/navigation';
   import { browser } from '$app/env';
   import { notify, notifyError } from '#lib/toast.svelte.js';
+  import { formatClock } from '#lib/format.js';
 
   let users = $state<AdminUser[]>([]);
   let adminStats = $state<AdminStats | null>(null);
@@ -289,6 +290,24 @@
                     <span class="text-ink-2 min-w-0 truncate">{e.podcast_title}</span>
                     <span class="data text-danger">{e.reason}</span>
                     <span class="data text-ink-3 text-xs">{new Date(e.updated_at).toLocaleString()}</span>
+                  </li>
+                {/each}
+              </ul>
+            </div>
+          {/if}
+
+          {#if analysis.recent_reports?.length > 0}
+            <div>
+              <h3 class="text-sm font-semibold mb-1">Recent reports</h3>
+              <ul class="text-sm divide-y divide-rule border border-rule rounded-lg">
+                {#each analysis.recent_reports as r}
+                  <li class="px-3 py-2 flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                    <span class="font-medium min-w-0 truncate">{r.episode_title}</span>
+                    <span class="text-ink-2 min-w-0 truncate">{r.podcast_title}</span>
+                    <span class="data">{r.kind} {formatClock(r.start_ms / 1000)}–{formatClock(r.end_ms / 1000)}</span>
+                    <span class="data">{r.reports} {r.reports === 1 ? 'report' : 'reports'}</span>
+                    {#if r.suppressed}<span class="data text-danger">suppressed</span>{/if}
+                    <span class="data text-ink-3 text-xs">{new Date(r.last_report_at).toLocaleString()}</span>
                   </li>
                 {/each}
               </ul>

@@ -606,7 +606,9 @@ pub trait AnalysisRepo: Send + Sync {
 }
 
 pub trait SegmentRepo: Send + Sync {
-    /// One transaction: delete the episode's segments, insert `segments`.
+    /// One transaction: delete the episode's segments whose id is not in
+    /// `segments`, update the ones whose id is reused (`created_at` kept), and
+    /// insert the rest. A kept id keeps its reports (X10).
     fn replace_for_episode(
         &self,
         episode_id: Uuid,
@@ -626,4 +628,37 @@ pub trait SegmentRepo: Send + Sync {
         &self,
         podcast_id: Uuid,
     ) -> impl std::future::Future<Output = Result<i64>> + Send;
+    // --- reports (phase 3) ---
+    /// Record the user's report of a segment. True if it was new.
+    fn add_report(
+        &self,
+        segment_id: Uuid,
+        user_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    /// Withdraw the user's report. True if there was one.
+    fn remove_report(
+        &self,
+        segment_id: Uuid,
+        user_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    fn find_segment(
+        &self,
+        segment_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Option<EpisodeSegment>>> + Send;
+    /// For every segment of the episode: (segment_id, reported_by_me,
+    /// suppressed). Suppressed: reported by at least 2 distinct users, or by
+    /// any admin.
+    fn report_states(
+        &self,
+        episode_id: Uuid,
+        user_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Vec<(Uuid, bool, bool)>>> + Send;
+    /// Reported segments, the most recently reported first.
+    fn recent_reports(
+        &self,
+        limit: i64,
+    ) -> impl std::future::Future<Output = Result<Vec<ReportedSegment>>> + Send;
+    /// All reports (one per user and segment).
+    fn report_count(&self) -> impl std::future::Future<Output = Result<i64>> + Send;
 }

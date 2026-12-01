@@ -574,6 +574,22 @@ pub struct AnalysisStats {
     pub recent_errors: Vec<AnalysisError>,
 }
 
+/// A segment users reported as wrongly marked, for the admin view. Titles
+/// only, never URLs (a title equal to one of the item's URLs is blanked).
+#[derive(Debug, Clone, Serialize)]
+pub struct ReportedSegment {
+    pub episode_title: String,
+    pub podcast_title: String,
+    pub kind: SegmentKind,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// Distinct users who reported it.
+    pub reports: i64,
+    /// Reported by at least 2 users or by an admin: skipped for nobody.
+    pub suppressed: bool,
+    pub last_report_at: DateTime<Utc>,
+}
+
 const AUDIO_EXTENSIONS: &[&str] = &[
     ".mp3", ".m4a", ".mp4a", ".aac", ".ogg", ".oga", ".opus", ".flac", ".wav",
 ];

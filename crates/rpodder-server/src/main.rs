@@ -446,6 +446,11 @@ fn api_router(state: AppState) -> Router {
         .route("/api/2/me/build", get(routes::health::build_info))
         .route("/api/2/me/segments", get(routes::segments::me_segments))
         .route(
+            "/api/2/me/segments/report",
+            post(routes::segment_reports::report_segment)
+                .delete(routes::segment_reports::unreport_segment),
+        )
+        .route(
             "/api/2/me/upgrades",
             get(routes::admin::subscription_upgrades),
         )

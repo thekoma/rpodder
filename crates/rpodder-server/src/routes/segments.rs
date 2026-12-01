@@ -1,6 +1,8 @@
 //! `GET /api/2/me/segments`: the recurring segments (intro, outro, ads) found
 //! in an episode by audio analysis, and the state of its analysis.
 
+use std::collections::HashMap;
+
 use axum::{
     Extension, Json,
     extract::{Query, State},
@@ -54,6 +56,10 @@ pub struct SegmentView {
     pub end_ms: i64,
     pub kind: SegmentKind,
     pub confidence: f32,
+    /// The caller reported it as wrongly marked.
+    pub reported_by_me: bool,
+    /// Reported by 2 users or by an admin: skipped for nobody.
+    pub suppressed: bool,
 }
 
 #[derive(Serialize)]
@@ -113,6 +119,7 @@ pub async fn me_segments(
         SegmentRepo::list_for_episode(&repo, episode.id).await
     })
     .map_err(internal)?;
+    let states = report_states(&state, episode.id, user_id, &segments).await?;
     let status = match &job {
         None => {
             let analysable = episode_is_analysable(&state, &episode, &params.episode).await?;
@@ -126,8 +133,43 @@ pub async fn me_segments(
         reason: status.reason,
         analysed_duration_ms: job.and_then(|j| j.analysed_duration_ms),
         algo_version: segments.first().map(|s| s.algo_version),
-        segments: segments.into_iter().map(view).collect(),
+        segments: segments
+            .into_iter()
+            .map(|s| {
+                let (reported_by_me, suppressed) = states.get(&s.id).copied().unwrap_or_default();
+                SegmentView {
+                    id: s.id,
+                    start_ms: s.start_ms,
+                    end_ms: s.end_ms,
+                    kind: s.kind,
+                    confidence: s.confidence,
+                    reported_by_me,
+                    suppressed,
+                }
+            })
+            .collect(),
     }))
+}
+
+/// (reported_by_me, suppressed) of each segment, in one query (none when
+/// there are no segments).
+pub(crate) async fn report_states(
+    state: &AppState,
+    episode_id: Uuid,
+    user_id: Uuid,
+    segments: &[EpisodeSegment],
+) -> Result<HashMap<Uuid, (bool, bool)>, StatusCode> {
+    if segments.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = with_repo!(state, |repo| {
+        SegmentRepo::report_states(&repo, episode_id, user_id).await
+    })
+    .map_err(internal)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, mine, suppressed)| (id, (mine, suppressed)))
+        .collect())
 }
 
 /// The podcast and episode the request names. Unknown ones are 404, and so
@@ -178,16 +220,6 @@ async fn episode_is_analysable(
     .remove(&episode.id)
     .unwrap_or_else(|| normalize_url(requested_url));
     Ok(is_analysable(episode.mimetype.as_deref(), Some(&primary)))
-}
-
-fn view(s: EpisodeSegment) -> SegmentView {
-    SegmentView {
-        id: s.id,
-        start_ms: s.start_ms,
-        end_ms: s.end_ms,
-        kind: s.kind,
-        confidence: s.confidence,
-    }
 }
 
 /// A subscribed podcast seen for the first time gets its backfill queued.
