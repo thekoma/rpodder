@@ -12,13 +12,17 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use rpodder_core::repo::{AnalysisRepo, EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo};
+use rpodder_core::repo::{
+    AnalysisRepo, CopyRepo, EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo,
+};
 use rpodder_core::types::{
-    AnalysisJob, Episode, EpisodeSegment, JobStatus, PRIORITY_LOW, PRIORITY_PLAYING, Podcast,
-    SegmentKind, is_analysable,
+    AnalysisJob, COPY_MIN_SEGMENT_MS, COPY_QUEUE_MAX, COPY_SLOT_CONFIDENCE, COPY_TOLERANCE_MS,
+    Episode, EpisodeCopy, EpisodeSegment, JobStatus, MAX_COPY_DURATION_MS, MAX_COPY_URL_LEN,
+    PRIORITY_LOW, PRIORITY_PLAYING, Podcast, SegmentKind, is_analysable,
 };
 use rpodder_core::url::normalize_url;
 
+use crate::analysis::copy_queue::{CopyRequest, CopyState, Pushed};
 use crate::analysis::{self, AnalysisSettings, limiter, scheduler};
 use crate::middleware::auth::AuthUser;
 use crate::state::AppState;
@@ -47,6 +51,12 @@ fn internal<E>(_: E) -> StatusCode {
 pub struct SegmentsQuery {
     pub podcast: String,
     pub episode: String,
+    /// The player's duration; parsed leniently (an invalid value is ignored).
+    pub duration_ms: Option<String>,
+    /// The final URL of the player's source. Never logged, stored or returned.
+    pub copy_url: Option<String>,
+    /// `Content-Length` of `copy_url`; parsed leniently.
+    pub copy_bytes: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -60,6 +70,16 @@ pub struct SegmentView {
     pub reported_by_me: bool,
     /// Reported by 2 users or by an admin: skipped for nobody.
     pub suppressed: bool,
+    /// False for an ad found only in the player's copy: it cannot be reported.
+    pub reportable: bool,
+}
+
+/// How the player's copy of the episode stands, when it differs from the
+/// analysed one.
+#[derive(Serialize)]
+pub struct CopyView {
+    pub status: &'static str,
+    pub reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -69,6 +89,7 @@ pub struct SegmentsResponse {
     pub analysed_duration_ms: Option<i64>,
     pub algo_version: Option<i16>,
     pub segments: Vec<SegmentView>,
+    pub copy: Option<CopyView>,
 }
 
 impl SegmentsResponse {
@@ -79,6 +100,7 @@ impl SegmentsResponse {
             analysed_duration_ms: None,
             algo_version: None,
             segments: Vec::new(),
+            copy: None,
         }
     }
 }
@@ -98,7 +120,34 @@ impl Status {
     }
 }
 
+/// What a segments request learns about the player's copy.
+pub(crate) enum CopyOutcome {
+    Matched(EpisodeCopy),
+    Pending,
+    Unavailable(&'static str),
+}
+
+impl CopyOutcome {
+    fn view(&self) -> CopyView {
+        match self {
+            CopyOutcome::Matched(_) => CopyView {
+                status: "matched",
+                reason: None,
+            },
+            CopyOutcome::Pending => CopyView {
+                status: "pending",
+                reason: None,
+            },
+            CopyOutcome::Unavailable(reason) => CopyView {
+                status: "unavailable",
+                reason: Some(reason),
+            },
+        }
+    }
+}
+
 /// GET /api/2/me/segments?podcast=<feed url>&episode=<episode url>
+/// [&duration_ms=<int>&copy_url=<url>&copy_bytes=<int>]
 pub async fn me_segments(
     State(state): State<AppState>,
     Extension(auth_user): Extension<AuthUser>,
@@ -128,27 +177,173 @@ pub async fn me_segments(
         Some(job) => status_of_job(&state, user_id, job).await?,
     };
 
+    let outcome = copy_outcome(&state, user_id, &podcast, &episode, job.as_ref(), &params).await?;
+    let copy = outcome.as_ref().map(CopyOutcome::view);
+    let algo_version = segments.first().map(|s| s.algo_version);
+    let mut analysed_duration_ms = job.and_then(|j| j.analysed_duration_ms);
+    let views = |segments: &[EpisodeSegment]| -> Vec<SegmentView> {
+        segments
+            .iter()
+            .map(|s| segment_view(s, s.start_ms, s.end_ms, &states))
+            .collect()
+    };
+    let segments = match outcome {
+        Some(CopyOutcome::Matched(copy)) => {
+            analysed_duration_ms = Some(copy.duration_ms);
+            translated_views(&copy, &segments, &states)
+        }
+        _ => views(&segments),
+    };
+
     Ok(Json(SegmentsResponse {
         status: status.status,
         reason: status.reason,
-        analysed_duration_ms: job.and_then(|j| j.analysed_duration_ms),
-        algo_version: segments.first().map(|s| s.algo_version),
-        segments: segments
-            .into_iter()
-            .map(|s| {
-                let (reported_by_me, suppressed) = states.get(&s.id).copied().unwrap_or_default();
-                SegmentView {
-                    id: s.id,
-                    start_ms: s.start_ms,
-                    end_ms: s.end_ms,
-                    kind: s.kind,
-                    confidence: s.confidence,
-                    reported_by_me,
-                    suppressed,
-                }
-            })
-            .collect(),
+        analysed_duration_ms,
+        algo_version,
+        segments,
+        copy,
     }))
+}
+
+fn segment_view(
+    s: &EpisodeSegment,
+    start_ms: i64,
+    end_ms: i64,
+    states: &HashMap<Uuid, (bool, bool)>,
+) -> SegmentView {
+    let (reported_by_me, suppressed) = states.get(&s.id).copied().unwrap_or_default();
+    SegmentView {
+        id: s.id,
+        start_ms,
+        end_ms,
+        kind: s.kind,
+        confidence: s.confidence,
+        reported_by_me,
+        suppressed,
+        reportable: true,
+    }
+}
+
+/// The analysed copy's segments moved onto `copy` (same ids, so reports carry
+/// over), plus the ads found only in `copy`, sorted by start.
+fn translated_views(
+    copy: &EpisodeCopy,
+    segments: &[EpisodeSegment],
+    states: &HashMap<Uuid, (bool, bool)>,
+) -> Vec<SegmentView> {
+    let mut views: Vec<SegmentView> = segments
+        .iter()
+        .filter_map(|s| {
+            let (start, end) = copy.translate(s.start_ms, s.end_ms, COPY_MIN_SEGMENT_MS)?;
+            Some(segment_view(s, start, end, states))
+        })
+        .collect();
+    views.extend(copy.copy_slots.iter().map(|slot| SegmentView {
+        id: slot.id,
+        start_ms: slot.start_ms,
+        end_ms: slot.end_ms,
+        kind: SegmentKind::Ad,
+        confidence: COPY_SLOT_CONFIDENCE,
+        reported_by_me: false,
+        suppressed: false,
+        reportable: false,
+    }));
+    views.sort_by_key(|v| v.start_ms);
+    views
+}
+
+/// A value of `duration_ms`, `copy_bytes` or the like: `None` unless it parses
+/// as an integer in `min..=max`.
+fn lenient(value: Option<&String>, min: i64, max: i64) -> Option<i64> {
+    value?
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|n| (min..=max).contains(n))
+}
+
+/// The copy with the smallest `|duration_ms − d|` within `COPY_TOLERANCE_MS`;
+/// ties go to the newest (the list is newest first).
+fn closest(copies: Vec<EpisodeCopy>, d: i64) -> Option<EpisodeCopy> {
+    let mut best: Option<(i64, EpisodeCopy)> = None;
+    for copy in copies {
+        let gap = (copy.duration_ms - d).abs();
+        if gap <= COPY_TOLERANCE_MS && best.as_ref().is_none_or(|(g, _)| gap < *g) {
+            best = Some((gap, copy));
+        }
+    }
+    best.map(|(_, copy)| copy)
+}
+
+/// The state of the player's copy: `None` unless the player sent a valid
+/// duration, the episode is analysed and the duration differs from the
+/// analysed one by more than `COPY_TOLERANCE_MS`.
+async fn copy_outcome(
+    state: &AppState,
+    user_id: Uuid,
+    podcast: &Podcast,
+    episode: &Episode,
+    job: Option<&AnalysisJob>,
+    params: &SegmentsQuery,
+) -> Result<Option<CopyOutcome>, StatusCode> {
+    let Some(d) = lenient(params.duration_ms.as_ref(), 1, MAX_COPY_DURATION_MS) else {
+        return Ok(None);
+    };
+    let Some(job) = job.filter(|j| j.status == JobStatus::Done) else {
+        return Ok(None);
+    };
+    let Some(a) = job.analysed_duration_ms else {
+        return Ok(None);
+    };
+    if (d - a).abs() <= COPY_TOLERANCE_MS {
+        return Ok(None);
+    }
+    let now = std::time::Instant::now();
+    let copy_bytes = lenient(params.copy_bytes.as_ref(), 1, i64::MAX);
+    if copy_bytes.is_some() {
+        let analysed = with_repo!(state, |repo| {
+            CopyRepo::analysed_content_length(&repo, episode.id).await
+        })
+        .map_err(internal)?;
+        if copy_bytes == analysed {
+            return Ok(Some(CopyOutcome::Unavailable("same_copy")));
+        }
+    }
+    let copies = with_repo!(state, |repo| {
+        CopyRepo::copies_for_episode(&repo, episode.id).await
+    })
+    .map_err(internal)?;
+    if let Some(copy) = closest(copies, d) {
+        return Ok(Some(CopyOutcome::Matched(copy)));
+    }
+    let copy_url = params
+        .copy_url
+        .as_ref()
+        .filter(|u| !u.is_empty() && u.len() <= MAX_COPY_URL_LEN)
+        .cloned();
+    if let Some(known) = state.copies.state(episode.id, d, copy_url.as_deref(), now) {
+        return Ok(Some(match known {
+            CopyState::Pending => CopyOutcome::Pending,
+            CopyState::Unavailable(reason) => CopyOutcome::Unavailable(reason),
+        }));
+    }
+    if state.copies.len() >= COPY_QUEUE_MAX || !limiter::try_take(user_id, now) {
+        return Ok(Some(CopyOutcome::Unavailable("busy")));
+    }
+    // Already queued is still pending; a full queue (a race after the check
+    // above) is busy.
+    let pushed = state.copies.push(CopyRequest {
+        episode_id: episode.id,
+        podcast_id: podcast.id,
+        mime: episode.mimetype.clone(),
+        duration_ms: d,
+        copy_url,
+    });
+    if pushed == Pushed::Full {
+        return Ok(Some(CopyOutcome::Unavailable("busy")));
+    }
+    analysis::notify_work();
+    Ok(Some(CopyOutcome::Pending))
 }
 
 /// (reported_by_me, suppressed) of each segment, in one query (none when

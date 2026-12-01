@@ -6,8 +6,10 @@
 
 pub mod postgres;
 mod postgres_analysis;
+mod postgres_copies;
 pub mod sqlite;
 mod sqlite_analysis;
+mod sqlite_copies;
 
 /// Rows per bulk insert and keys per postings lookup in the analysis repos.
 pub(crate) const ANALYSIS_BATCH: usize = 500;
@@ -44,6 +46,96 @@ pub(crate) fn analysis_db_err(e: sqlx::Error, fk_code: &str) -> rpodder_core::er
         );
     }
     rpodder_core::error::AppError::Internal(e.to_string())
+}
+
+/// The three JSON columns of `episode_copies`: pieces `[[start, end, offset]]`,
+/// primary slots `[[start, end]]`, copy slots `[["<uuid>", start, end]]`.
+pub(crate) fn copy_to_json(
+    c: &rpodder_core::types::NewCopy,
+) -> rpodder_core::repo::Result<(String, String, String)> {
+    let internal = |e: serde_json::Error| rpodder_core::error::AppError::Internal(e.to_string());
+    let pieces: Vec<(i64, i64, i64)> = c
+        .pieces
+        .iter()
+        .map(|p| (p.start_ms, p.end_ms, p.offset_ms))
+        .collect();
+    let slots: Vec<(String, i64, i64)> = c
+        .copy_slots
+        .iter()
+        .map(|s| (s.id.to_string(), s.start_ms, s.end_ms))
+        .collect();
+    Ok((
+        serde_json::to_string(&pieces).map_err(internal)?,
+        serde_json::to_string(&c.primary_slots).map_err(internal)?,
+        serde_json::to_string(&slots).map_err(internal)?,
+    ))
+}
+
+/// Primary slots of a stored row; an unparsable column counts as none.
+pub(crate) fn copy_primary_slots(json: &str) -> Vec<(i64, i64)> {
+    serde_json::from_str(json).unwrap_or_default()
+}
+
+/// One stored copy, or `None` (logged with its id) when a JSON column fails
+/// to parse.
+pub(crate) fn copy_from_json(row: &CopyColumns<'_>) -> Option<rpodder_core::types::EpisodeCopy> {
+    use rpodder_core::types::{CopyPiece, CopySlot, EpisodeCopy};
+    let parsed = (|| -> Result<_, String> {
+        let pieces: Vec<(i64, i64, i64)> =
+            serde_json::from_str(row.pieces).map_err(|e| e.to_string())?;
+        let primary_slots: Vec<(i64, i64)> =
+            serde_json::from_str(row.primary_slots).map_err(|e| e.to_string())?;
+        let slots: Vec<(String, i64, i64)> =
+            serde_json::from_str(row.copy_slots).map_err(|e| e.to_string())?;
+        let copy_slots = slots
+            .into_iter()
+            .map(|(id, start_ms, end_ms)| {
+                id.parse()
+                    .map(|id| CopySlot {
+                        id,
+                        start_ms,
+                        end_ms,
+                    })
+                    .map_err(|_| format!("invalid slot id '{id}'"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((pieces, primary_slots, copy_slots))
+    })();
+    match parsed {
+        Ok((pieces, primary_slots, copy_slots)) => Some(EpisodeCopy {
+            id: row.id,
+            episode_id: row.episode_id,
+            fingerprint_id: row.fingerprint_id,
+            duration_ms: row.duration_ms,
+            pieces: pieces
+                .into_iter()
+                .map(|(start_ms, end_ms, offset_ms)| CopyPiece {
+                    start_ms,
+                    end_ms,
+                    offset_ms,
+                })
+                .collect(),
+            primary_slots,
+            copy_slots,
+            created_at: row.created_at,
+        }),
+        Err(e) => {
+            tracing::warn!(copy_id = %row.id, error = %e, "skipping an episode copy that does not parse");
+            None
+        }
+    }
+}
+
+/// The columns of an `episode_copies` row, already decoded by the backend.
+pub(crate) struct CopyColumns<'a> {
+    pub id: uuid::Uuid,
+    pub episode_id: uuid::Uuid,
+    pub fingerprint_id: i64,
+    pub duration_ms: i64,
+    pub pieces: &'a str,
+    pub primary_slots: &'a str,
+    pub copy_slots: &'a str,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// SQL condition (both backends, episodes aliased `e`) for episodes that came
@@ -190,6 +282,7 @@ const MIGRATIONS: &[Migration] = migrations![
     "005_episode_actions_created_at_index",
     "006_audio_analysis",
     "007_segment_reports",
+    "008_segment_copies",
 ];
 
 /// Database backend, determined from the connection URL.

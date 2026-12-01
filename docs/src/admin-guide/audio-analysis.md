@@ -14,6 +14,30 @@ The feature is on by default and can be turned off with `RPODDER_AUDIO_ANALYSIS_
 
 Only the fingerprints (about 365 KB per audio hour on SQLite) and the segment times are kept, for the newest 20 episodes of each podcast.
 
+## Copies with different ads
+
+Some hosts insert different ads per download, or per User-Agent. When the file a listener plays differs in length from the analysed one by more than 2 seconds, the web player asks the server to line the two up (a **copy request**), and the markers then follow the listener's copy.
+
+What a copy request does:
+
+1. The player sends the duration of its file and the final URL it plays, after redirects. It sends them only once it knows the file doesn't match the analysed one. The browser first makes one `HEAD` request to find that URL.
+2. The server downloads that URL (or, when the URL is not usable, the episode's own URL), fingerprints it and aligns it to the analysed copy: stretches both share are matched, and stretches where they differ are the inserted ads.
+3. The listener's markers are the analysed segments moved onto the copy, plus the ads found only in it. Those copy-only ads can be undone but not reported.
+4. If the copy came from the server's own URL, its ads (as they differ from the analysed copy) also become ads of the analysed copy, so every listener skips them. A copy fetched from a URL the player sent only serves listeners of that copy.
+
+The server downloads the player's URL only when it has the scheme, host, port and directory of the URL the feed's own redirects lead to, so a listener can't make it fetch an arbitrary address. Redirects after that follow the same rules as any enclosure.
+
+Bounds:
+
+- A user can start 10 copy requests per hour (the same allowance as priority analysis), and 20 requests can be queued or running. Beyond either the player shows "Markers hidden" and tries again later.
+- One request runs per episode and length at a time. A failure is remembered for an hour for that episode, length and URL (the server's own, or the one a listener sent), so one listener's bad URL or wrong length doesn't block others, and reopening an episode doesn't download the same copy again.
+- Copy downloads use the analysis workers, the rate limit per transfer and the daily download cap. When the cap is reached, copy requests end as `daily_cap`. A copy request runs before queued analysis jobs, but after the one already running.
+- At most 4 copies are kept per episode, as small alignment tables (no audio). They are deleted when the episode is analysed again or purged.
+
+Publisher cost: a copy request makes one `HEAD` request through the feed's trackers (and the browser one more) and then one download, which a publisher may count as a download and an ad impression. This happens only when a listener's copy doesn't match, and the download uses the same User-Agent and no forwarded headers.
+
+The Prometheus counter `rpodder_copy_jobs_total{result}` counts finished copy requests by result: `matched`, `same_copy`, `different_copy`, `rejected_url`, `not_aligned`, `daily_cap`, `failed` and `gone`. Refusals made by the endpoint itself (`busy`, or `same_copy` from the file size) are not counted. Logs carry ids and reason codes, never the URL.
+
 ## Resource use
 
 These are estimates for a Raspberry Pi 4 with SQLite; the Pi benchmark is still open (see [Release gates](#release-gates-still-open)).
@@ -84,7 +108,7 @@ rpodder analysis purge [--podcast URL]           # delete segments, fingerprints
 
 ## Known limits
 
-- **Dynamically inserted ads**: when the publisher inserts different material per download, the copy a listener plays differs from the one that was analysed. If the durations differ by more than 2 seconds, the player shows "Markers hidden" instead of drawing wrong positions.
+- **Dynamically inserted ads**: when the publisher inserts different material per download, the copy a listener plays differs from the one that was analysed. If the durations differ by more than 2 seconds, the player first tries to [match its copy](#copies-with-different-ads) and shows "Markers hidden" when it can't. A copy with other ads but the same length as the analysed one is not noticed. Matching needs the browser to read the final address of its copy: when a hop in the publisher's redirect chain sends no CORS headers (seen on The Daily, through a tracker), the browser can't, the server only gets the analysed copy again, and the markers stay hidden.
 - **Formats**: MP3, AAC-LC in M4A with the index (`moov`) at the front, FLAC, Vorbis and WAV are decoded. HE-AAC, Opus, and M4A files with a trailing `moov` are unsupported and end as "Format not supported".
 - A podcast needs three analysed episodes before it shows markers, and episodes shorter than about 5 seconds, or longer than 6 hours, are not analysed.
 - Detection is a heuristic. Expect missed segments and the occasional wrong one. Wrong ones can be [reported](#reports); missed ones can't be marked yet, and boundaries can't be edited.

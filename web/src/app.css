@@ -413,11 +413,64 @@
   }
 }
 
+/* Status LED on the skip button: background work and its outcome, without words (the button's
+   accessible name and tooltip carry them). The panel-coloured border keeps the dot apart from the
+   icon in both lightings. Filled brass breathing dot = working, hollow ink ring = markers hidden,
+   filled danger square = can't analyse. */
+.status-led {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  border: 2px solid var(--panel);
+  pointer-events: none;
+}
+.status-led-working {
+  background: var(--brass);
+  animation: led-breathe 1.4s ease-in-out infinite;
+}
+.status-led-hidden {
+  background: var(--panel);
+  box-shadow: inset 0 0 0 2px var(--ink-2);
+}
+/* Square, so it differs from the round working LED by shape too, not only colour. */
+.status-led-error {
+  background: var(--danger);
+  border-radius: 3px;
+}
+/* On a cover, the LED sits on the corner as a badge instead of over the artwork. */
+.status-led-corner {
+  top: -4px;
+  right: -4px;
+}
+/* Inline variant, before the status line inside the popover. */
+.status-led-inline {
+  position: static;
+  display: inline-block;
+  flex: none;
+  border-color: transparent;
+}
+
+@keyframes led-breathe {
+  50% {
+    opacity: 0.45;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* A near-zero duration would cycle the LED at full speed; hold it still instead. */
+@media (prefers-reduced-motion: reduce) {
+  .status-led-working {
+    animation: none;
   }
 }

@@ -1,6 +1,7 @@
 # Audio analysis (skip segments, phases 1 and 3): intro/outro/ad detection on
 # the synthetic jingle feeds, cross-podcast evidence, chapters mirror, admin
-# endpoints, re-analyse, segment reports and purge.
+# endpoints, re-analyse, segment reports, copies with other ads (dynamic ad
+# insertion) and purge.
 #
 # Requires the mock-rss service (profile: test). Run through run-integration.sh,
 # which sets RPODDER_ANALYSIS_BACKFILL_EPISODES=4 and
@@ -197,7 +198,59 @@ assert_json "report: ep1 ad no longer suppressed" "$(ad_state)" \
 assert_json "report: ep1 chapters have the advertisement again" "$(ep1_chapters)" \
   'any(.chapters[]?; .advertisement == true)' "true"
 
-# --- 12. Purge a: its analysis is gone ---
+# --- 12. A copy with other ads: the player's copy is aligned to the analysed one ---
+# jingle-dai episode 1 is analysed as 170 s (an ad of its own at 60-80 s). The
+# host then changes its ads (/dai/switch): the same URL now serves 175 s, without
+# that ad and with another one at 100-125 s. The player's request carries its
+# duration and the URL it plays (here the server's own URL for the episode).
+FEED_DAI="${MOCK_FEED_HOST}/feed/jingle-dai"
+ENC_DAI=$(enc "$FEED_DAI")
+http_post_body "${RPODDER_URL}/api/2/subscriptions/${RPODDER_USER}/${SEG_DEVICE}.json" \
+  -u "$AUTH_HEADER" -d "{\"add\":[\"${FEED_DAI}\"],\"remove\":[]}" >/dev/null
+status=$(http_post_status "${RPODDER_URL}/api/admin/feeds/update/single?url=${ENC_DAI}" -u "$AUTH_HEADER")
+assert_status "copies: refresh jingle-dai" "200" "$status"
+seg_wait "copies: jingle-dai indexed" 60 feed_indexed "$ENC_DAI" 3
+
+DAI1=$(episode_url "$ENC_DAI" "Jingle DAI ep1"); DAI2=$(episode_url "$ENC_DAI" "Jingle DAI ep2")
+DAI3=$(episode_url "$ENC_DAI" "Jingle DAI ep3")
+dai_settled() {
+  settled "$FEED_DAI" "$DAI1" "done" && settled "$FEED_DAI" "$DAI2" "done" \
+    && settled "$FEED_DAI" "$DAI3" "done"
+}
+seg_wait "copies: jingle-dai analysed" 240 dai_settled
+
+copy_segments_of() { # duration-ms copy-url
+  http_body "${RPODDER_URL}/api/2/me/segments?podcast=${ENC_DAI}&episode=$(enc "$DAI1")&duration_ms=$1&copy_url=$(enc "$2")" -u "$AUTH_HEADER"
+}
+DAI_COPY_URL="${MOCK_FEED_HOST}/cdn/dai/1/a.wav"
+body=$(segments_of "$FEED_DAI" "$DAI1")
+assert_json "copies: analysed copy is 170 s" "$body" '.analysed_duration_ms' "170000"
+assert_json "copies: no copy without a duration" "$body" '.copy' "null"
+
+assert_json "copies: switch answers 175 s" "$(curl -sf "${MOCK_URL}/dai/switch")" \
+  '.switched and .duration_ms == 175000' "true"
+dai_copy_matched() {
+  [ "$(copy_segments_of 175000 "$DAI_COPY_URL" | jq -r '.copy.status')" = "matched" ]
+}
+seg_wait "copies: copy of jingle-dai ep1 matched" 180 dai_copy_matched
+
+body=$(copy_segments_of 175000 "$DAI_COPY_URL")
+assert_json "copies: copy is 175 s" "$body" '.analysed_duration_ms' "175000"
+assert_seg "copies: intro 0.2-12.2 s in the copy" "$body" intro 0.2 12.2
+assert_seg "copies: ad 100-125 s only in the copy" "$body" ad 100 125
+assert_seg "copies: outro 164.6-174.6 s in the copy" "$body" outro 164.6 174.6
+assert_json "copies: the copy-only ad is not reportable" "$body" \
+  'any(.segments[]?; .kind == "ad" and .reportable == false)' "true"
+
+# The server's own URL served the copy: its ad joins the analysed copy's segments.
+dai_primary_slot() { has_seg "$(segments_of "$FEED_DAI" "$DAI1")" ad 60 80; }
+seg_wait "copies: ad 60-80 s joins the analysed copy" 60 dai_primary_slot
+body=$(segments_of "$FEED_DAI" "$DAI1")
+assert_seg "copies: analysed copy has the ad at 60-80 s" "$body" ad 60 80
+assert_json "copies: analysed copy stays 170 s" "$body" '.analysed_duration_ms' "170000"
+curl -sf "${MOCK_URL}/reset" >/dev/null
+
+# --- 13. Purge a: its analysis is gone ---
 body=$(http_post_body "${RPODDER_URL}/api/admin/analysis/purge?podcast=${ENC_A}" -u "$AUTH_HEADER")
 assert_json "purge a: purged >= 4" "$body" '.purged >= 4' "true"
 assert_json "purge a: ep4 has no segments" "$(segments_of "$FEED_A" "$A4")" '.segments | length' "0"

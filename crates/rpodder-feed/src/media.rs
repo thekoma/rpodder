@@ -86,6 +86,25 @@ impl MediaFetcher {
         self.send_checked(url).await
     }
 
+    /// The final URL `url` leads to: the first-URL check, then a `HEAD`
+    /// through the same client (same per-hop checks and redirect limit). A 2xx
+    /// gives the URL the response came from, any other status is `Status`.
+    /// There is no ranged-GET fallback: a host that refuses `HEAD` is `Status`.
+    pub async fn resolve(&self, url: &str) -> Result<String, FetchError> {
+        check_url(url, self.allow_private)?;
+        let response = self
+            .client
+            .head(url)
+            .send()
+            .await
+            .map_err(classify_send_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(FetchError::Status(status.as_u16()));
+        }
+        Ok(response.url().to_string())
+    }
+
     /// [`Self::get`] after the first-URL check.
     async fn send_checked(&self, url: &str) -> Result<reqwest::Response, FetchError> {
         let response = self
@@ -259,5 +278,62 @@ mod tests {
                 result.err()
             );
         }
+    }
+
+    /// Serve `n` requests on one listener: the first is a 302 to `/final.mp3`,
+    /// the others answer 200 (or `last_status`). Returns the base address and the
+    /// request lines received.
+    async fn serve_redirect_then(
+        last_status: u16,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let request = read_head(&mut sock).await;
+                    let line = request.lines().next().unwrap_or_default().to_string();
+                    let head = if line.contains("/start.mp3") {
+                        "HTTP/1.1 302 Found\r\nlocation: /final.mp3\r\ncontent-length: 0\r\n\r\n"
+                            .to_string()
+                    } else {
+                        format!("HTTP/1.1 {last_status} X\r\ncontent-length: 0\r\n\r\n")
+                    };
+                    let _ = tx.send(line);
+                    let _ = sock.write_all(head.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[tokio::test]
+    async fn media_resolve_returns_the_final_url() {
+        let fetcher = MediaFetcher::with_private("test", true);
+        let (base, mut seen) = serve_redirect_then(200).await;
+        let url = fetcher
+            .resolve(&format!("{base}/start.mp3"))
+            .await
+            .expect("resolved");
+        assert_eq!(url, format!("{base}/final.mp3"));
+        assert!(seen.recv().await.unwrap().starts_with("HEAD /start.mp3"));
+        assert!(seen.recv().await.unwrap().starts_with("HEAD /final.mp3"));
+
+        let (base, _) = serve_redirect_then(405).await;
+        let result = fetcher.resolve(&format!("{base}/start.mp3")).await;
+        assert!(
+            matches!(result, Err(FetchError::Status(405))),
+            "{:?}",
+            result.err()
+        );
+
+        let strict = MediaFetcher::with_private("test", false);
+        let result = strict.resolve("http://127.0.0.1:1/a.mp3").await;
+        assert!(matches!(result, Err(FetchError::Forbidden(_))));
     }
 }

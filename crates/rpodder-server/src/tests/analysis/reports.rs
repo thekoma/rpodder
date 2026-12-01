@@ -376,6 +376,7 @@ async fn metrics_count_segment_reports() {
     let state = AppState {
         db: app.db.clone(),
         config: Arc::new(serde_json::from_value(json!({})).unwrap()),
+        copies: app.copies.clone(),
     };
     let text = crate::routes::health::metrics(axum::extract::State(state))
         .await

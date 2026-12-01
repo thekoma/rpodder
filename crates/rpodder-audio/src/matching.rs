@@ -178,7 +178,7 @@ fn is_silent(energy: &[u8], k: usize, p: &AlgoParams) -> bool {
 }
 
 /// Not silent, and its key differs from the previous item's.
-fn is_eligible(fp: &[u32], energy: &[u8], i: usize, p: &AlgoParams) -> bool {
+pub(crate) fn is_eligible(fp: &[u32], energy: &[u8], i: usize, p: &AlgoParams) -> bool {
     !is_silent(energy, i, p) && (i == 0 || key(fp[i]) != key(fp[i - 1]))
 }
 
@@ -203,7 +203,7 @@ pub fn match_pair(
     let min_items = items_for_ms(p.min_run_ms);
     let mut kept = Vec::new();
     let mut too_long = Vec::new();
-    for picked in pair_offsets(a, a_energy, b, b_energy, p) {
+    for picked in pair_offsets(a, a_energy, b, b_energy, p, p.offsets_per_pair) {
         for offset in picked - PAIR_OFFSET_NEIGHBOURS..=picked + PAIR_OFFSET_NEIGHBOURS {
             let (k, t) = scan_offset(a, a_energy, b, b_energy, offset, min_items, p);
             kept.extend(k);
@@ -213,13 +213,39 @@ pub fn match_pair(
     finalize(kept, &too_long, a.len().min(b.len()), p)
 }
 
-/// The best offsets of a pair, from a histogram of exact key hits.
+/// Runs shared by two copies of one episode: the best `max_offsets` offsets, each scanned at
+/// ±[`PAIR_OFFSET_NEIGHBOURS`] with no upper run length, deduplicated. No rerun rejection.
+pub(crate) fn copy_runs(
+    a: &[u32],
+    a_energy: &[u8],
+    b: &[u32],
+    b_energy: &[u8],
+    p: &AlgoParams,
+    max_offsets: usize,
+) -> Vec<Run> {
+    let q = AlgoParams {
+        max_run_ms: i64::MAX,
+        ..*p
+    };
+    let min_items = items_for_ms(q.min_run_ms);
+    let mut kept = Vec::new();
+    for picked in pair_offsets(a, a_energy, b, b_energy, &q, max_offsets) {
+        for offset in picked - PAIR_OFFSET_NEIGHBOURS..=picked + PAIR_OFFSET_NEIGHBOURS {
+            let (k, _) = scan_offset(a, a_energy, b, b_energy, offset, min_items, &q);
+            kept.extend(k);
+        }
+    }
+    dedupe(kept)
+}
+
+/// The best `max` offsets of a pair, from a histogram of exact key hits.
 fn pair_offsets(
     a: &[u32],
     a_energy: &[u8],
     b: &[u32],
     b_energy: &[u8],
     p: &AlgoParams,
+    max: usize,
 ) -> Vec<i64> {
     let mut positions: HashMap<u32, Vec<usize>> = HashMap::new();
     for j in (0..b.len()).filter(|&j| is_eligible(b, b_energy, j, p)) {
@@ -233,7 +259,7 @@ fn pair_offsets(
             }
         }
     }
-    pick_offsets(&histogram, p.min_offset_hits, p.offsets_per_pair)
+    pick_offsets(&histogram, p.min_offset_hits, max)
         .into_iter()
         .map(|(offset, _)| offset)
         .collect()

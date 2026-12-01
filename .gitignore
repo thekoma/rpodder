@@ -7,6 +7,7 @@
 *.db-wal
 *.sqlite
 *.sqlite3
+__pycache__/
 
 # Web frontend build output & deps
 /web/dist/

@@ -135,11 +135,22 @@ Recurring segments found by [audio analysis](../admin-guide/audio-analysis.md) (
 
 ```
 GET /api/2/me/segments?podcast={feed_url}&episode={episode_url}
+GET /api/2/me/segments?podcast={feed_url}&episode={episode_url}&duration_ms={ms}&copy_url={url}&copy_bytes={bytes}
 ```
 
 Requires authentication (Basic auth, session cookie or SSO session). Both URLs are normalized as everywhere else. `episode` is any URL stored for the episode. Asking for an episode that has not been analysed queues it ahead of the background work (limited to 10 such requests per user per hour; beyond that it is queued at the lowest priority).
 
 Returns `404` for an unknown podcast or episode, and for a private-looking feed URL the user is not subscribed to.
+
+The last three parameters are optional and are for a client whose copy of the file is not the analysed one (see [Copies with different ads](#copies-with-different-ads)):
+
+| Parameter | Description |
+|-----------|-------------|
+| `duration_ms` | Duration of the copy the client plays, 1 to 21 600 000 |
+| `copy_url` | The final URL of that copy, after redirects, at most 2 048 characters |
+| `copy_bytes` | The `Content-Length` of that URL, at least 1 |
+
+A value that doesn't parse or is out of range is ignored; it never causes a `400`.
 
 **Response**:
 
@@ -151,8 +162,9 @@ Returns `404` for an unknown podcast or episode, and for a private-looking feed 
   "algo_version": 1,
   "segments": [
     {"id": "0193a5c2-7e4f-7a31-9c1d-2b5e8f0a1c44", "start_ms": 800, "end_ms": 12000, "kind": "intro", "confidence": 0.88,
-     "reported_by_me": false, "suppressed": false}
-  ]
+     "reported_by_me": false, "suppressed": false, "reportable": true}
+  ],
+  "copy": null
 }
 ```
 
@@ -162,7 +174,8 @@ Returns `404` for an unknown podcast or episode, and for a private-looking feed 
 | `reason` | A short code for `failed` and `unsupported`, otherwise `null` |
 | `analysed_duration_ms` | Duration of the file that was analysed, or `null`. Compare it with the duration of the copy you play: if it differs by more than a couple of seconds, the positions don't apply |
 | `algo_version` | Version of the analysis method that produced the segments, or `null` |
-| `segments` | Always returned, whatever the status. `kind` is `intro`, `outro`, `ad` or `unknown`; `confidence` is between 0 and 1. `reported_by_me` is `true` when you reported the segment as wrong; `suppressed` is `true` when 2 users or an admin reported it, and then no client should skip it (see [Reporting a segment](#reporting-a-segment)) |
+| `segments` | Always returned, whatever the status. `kind` is `intro`, `outro`, `ad` or `unknown`; `confidence` is between 0 and 1. `reported_by_me` is `true` when you reported the segment as wrong; `suppressed` is `true` when 2 users or an admin reported it, and then no client should skip it (see [Reporting a segment](#reporting-a-segment)). `reportable` is `false` for an ad found only in the copy the client plays: it can't be reported (the report endpoint answers `404` for its id) |
+| `copy` | `null`, or the state of the copy the client asked about: `{"status": "matched" \| "pending" \| "unavailable", "reason": …}` (see below). Always `null` when the request has no `duration_ms` |
 
 **Statuses**:
 
@@ -175,6 +188,32 @@ Returns `404` for an unknown podcast or episode, and for a private-looking feed 
 | `done` | Analysed. `segments` may still be empty |
 | `failed` | Analysis failed, with a `reason` such as `network`, `timeout`, `http_403`, `too_large`, `too_long`, `decode_error` or `forbidden_address` |
 | `unsupported` | Can't be analysed, with a `reason`: `not_audio`, `unsupported_format`, `unsupported_codec`, `empty_audio`, `not_subscribed` (nobody on this server subscribes to the podcast) or `not_in_feed` (the episode is known only from a client's episode action, not from the podcast's feed) |
+
+### Copies with different ads
+
+Some hosts insert different ads per download, so the file a client plays can differ in length from the analysed one, and the analysed positions don't apply to it. A client that sees this (its duration differs from `analysed_duration_ms` by more than 2 seconds) asks again with `duration_ms`, and with the final URL of the file it plays as `copy_url` and that URL's `Content-Length` as `copy_bytes`. The server then fetches that copy and aligns it to the analysed one. The `copy` field answers:
+
+| `copy.status` | Meaning |
+|---------------|---------|
+| `pending` | The copy is queued or being fetched. Ask again in a few seconds |
+| `matched` | The copy is aligned. `analysed_duration_ms` is the copy's duration, and `segments` hold the analysed segments moved onto the copy (same ids, so reports carry over) plus ads found only in that copy, with `reportable: false` |
+| `unavailable` | The copy can't be used. `reason` says why |
+
+`copy` is `null` when the request has no valid `duration_ms`, the episode has no finished analysis, or `duration_ms` is within 2 seconds of the analysed duration.
+
+`reason` is `null` unless the status is `unavailable`:
+
+| `reason` | Meaning |
+|----------|---------|
+| `same_copy` | The client's file is the analysed one, measured differently (for example a VBR estimate): `copy_bytes` equals the analysed file's size, or the server fetched the client's `copy_url` and found it identical |
+| `different_copy` | The server got a copy of another length than the client's (the host picked other ads). The result is remembered for an hour for that length and `copy_url` |
+| `rejected_url` | `copy_url` was not usable (see below); the server fetched its own copy instead and it did not match |
+| `not_aligned` | The two copies share too little audio |
+| `daily_cap` | The daily download cap is reached (see [Audio analysis](../admin-guide/audio-analysis.md)) |
+| `failed` | The download, decoding or storage failed, or the analysed fingerprint is gone |
+| `busy` | The per-user limit (10 requests per hour, shared with priority analysis) or the queue limit (20 requests) was hit. Ask again later |
+
+`copy_url` is used only when it has the scheme, host, port and directory of the URL the server reaches from the episode's own enclosure URL, and has no user info, encoded slash or backslash, or `.`/`..` segment. The server never logs or stores it. The copy of an episode is kept (up to 4 per episode) until the episode is analysed again or purged.
 
 ### Reporting a segment
 

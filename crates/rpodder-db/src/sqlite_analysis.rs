@@ -40,7 +40,7 @@ macro_rules! job_cols {
 
 /// The one timestamp format of the analysis tables: fixed width, so text
 /// comparison is chronological.
-fn ts(t: DateTime<Utc>) -> String {
+pub(crate) fn ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
@@ -58,7 +58,7 @@ fn parse_uuid(s: &str) -> Result<Uuid> {
 }
 
 /// SQLite `SQLITE_CONSTRAINT_FOREIGNKEY` (extended result code 787).
-fn sq_err(e: sqlx::Error) -> AppError {
+pub(crate) fn sq_err(e: sqlx::Error) -> AppError {
     analysis_db_err(e, "787")
 }
 

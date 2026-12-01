@@ -1,6 +1,6 @@
 // Persistent web audio player with gpodder position sync.
 import { browser } from '$app/env';
-import { getPositions, getSegments, uploadEpisodeActions, type PlayItem, type Segment, type SegmentsResponse } from './api';
+import { getPositions, getSegments, probeCopy, uploadEpisodeActions, type CopyProbe, type PlayItem, type Segment, type SegmentsResponse } from './api';
 import { auth, isAuthError, onSessionEnd, sessionExpired } from './auth.svelte';
 import { localGet, localSet, podcastPositions } from './positions';
 import {
@@ -18,7 +18,7 @@ import {
   shouldUpload,
   type KnownPosition,
 } from './playerLogic';
-import { POLL_MAX_MS, POLL_MS, durationMatches, shouldPoll, visibleSegments } from './segments';
+import { POLL_MAX_MS, POLL_MS, durationMatches, shouldAskCopy, shouldPoll, visibleSegments } from './segments';
 import { END_SLACK_S, chain as skipChain, decide, eligible as eligibleSeg } from './skipScheduler';
 import { effectivePrefs, loadSkipPrefs } from './skipPrefs.svelte';
 import { WEB_DEVICE_ID, clearWebSettingsCache, ensureWebDevice, getWebSettingsCached } from './webDevice';
@@ -87,6 +87,8 @@ class Player {
   // The <audio> element's own duration (0 until metadata); `duration` may still hold the feed's value.
   mediaDuration = $state(0);
   analysis = $state<SegmentsResponse | null>(null);
+  /** Copy matching was still pending when POLL_MAX_MS passed; nothing rechecks until the episode is reopened. */
+  analysisPollingStopped = $state(false);
   // The most recent automatic or offered skip; kept after the toast goes so Undo stays reachable.
   lastSkip = $state<{ chain: Segment[]; from: number; wasPlaying: boolean } | null>(null);
   skipOffer = $state<Segment | null>(null);
@@ -116,6 +118,16 @@ class Player {
   #analysisGen = 0;
   #analysisTimer: ReturnType<typeof setTimeout> | null = null;
   #analysisStarted = 0;
+  // Requests are numbered so a slow older response never overwrites a newer one.
+  #analysisSeq = 0;
+  #analysisApplied = 0;
+  // Numbers each polling loop entry; only the newest one schedules a timer.
+  #pollSeq = 0;
+  // Set once the server was asked to match this copy; from then on every request carries the duration and probe.
+  #copyAsked = false;
+  /** A request that asked about this copy got an answer with no `copy`: nothing more will come. */
+  copyUnanswered = $state(false);
+  #probe: Promise<CopyProbe | null> | null = null;
   // Skipping: ids not to auto-skip again in this playback, the previous tick's position, and
   // flags that tell an automatic jump from a listener's seek.
   #disarmed = new Set<string>();
@@ -243,14 +255,20 @@ class Player {
     const a = this.#audio;
     if (!a) return;
     const known = Number.isFinite(a.duration) && a.duration > 0;
+    const changed = known && a.duration !== this.mediaDuration;
     if (known) this.mediaDuration = a.duration;
     this.duration = known ? a.duration : (this.episode?.duration ?? 0);
+    if (changed) this.#maybeAskCopy();
   }
 
   #clearAnalysis() {
     if (this.#analysisTimer) { clearTimeout(this.#analysisTimer); this.#analysisTimer = null; }
     this.#analysisGen++;
     this.analysis = null;
+    this.analysisPollingStopped = false;
+    this.#copyAsked = false;
+    this.copyUnanswered = false;
+    this.#probe = null;
     this.mediaDuration = 0;
     this.#disarmed = new Set();
     this.#prevPos = 0;
@@ -369,9 +387,14 @@ class Player {
     const ep = this.episode;
     if (!ep) return;
     const ag = this.#analysisGen;
-    const r = await getSegments(ep.podcastUrl, ep.url);
-    if (ag !== this.#analysisGen || !r) return;
+    const seq = ++this.#analysisSeq;
+    const asked = this.#copyAsked;
+    const r = await this.#fetchSegments(ep);
+    if (ag !== this.#analysisGen || !r || seq <= this.#analysisApplied) return;
+    this.#analysisApplied = seq;
     this.analysis = r;
+    this.copyUnanswered = asked && r.copy === null;
+    this.#maybeAskCopy();
     const offer = this.skipOffer;
     if (offer) {
       const now = r.segments.find(s => s.id === offer.id);
@@ -413,27 +436,58 @@ class Player {
     this.seek(seg.start_ms / 1000);
   }
 
+  /** Once the copy was asked about, every request carries the duration and the probe of the played source. */
+  async #fetchSegments(ep: PlayerEpisode): Promise<SegmentsResponse | null> {
+    if (!this.#copyAsked) return getSegments(ep.podcastUrl, ep.url);
+    const src = this.#src;
+    const probe = src ? await (this.#probe ??= probeCopy(src)) : null;
+    return getSegments(ep.podcastUrl, ep.url, this.mediaDuration, probe);
+  }
+
+  /** Fires once per load, whichever comes last: the analysis response, the first duration or a revised one. */
+  #maybeAskCopy(): boolean {
+    const ep = this.episode;
+    if (!ep || !shouldAskCopy(this.analysis, this.mediaDuration, this.#copyAsked)) return false;
+    this.#copyAsked = true;
+    if (this.#analysisTimer) { clearTimeout(this.#analysisTimer); this.#analysisTimer = null; }
+    void this.#refreshAnalysis(this.#analysisGen, ep, true);
+    return true;
+  }
+
   async #refreshAnalysis(ag: number, ep: PlayerEpisode, first: boolean): Promise<void> {
     // A tick that fires while paused reschedules without fetching; the first call always fetches.
     const fetchNow = first || !(this.#audio?.paused ?? true);
+    const poll = ++this.#pollSeq;
     let again = true;
     if (fetchNow) {
-      const result = await getSegments(ep.podcastUrl, ep.url);
+      const seq = ++this.#analysisSeq;
+      const asked = this.#copyAsked;
+      const result = await this.#fetchSegments(ep);
       if (ag !== this.#analysisGen) return;
-      if (result) {
-        const had = (this.analysis?.segments.length ?? 0) > 0;
+      if (result && seq > this.#analysisApplied) {
+        this.#analysisApplied = seq;
+        const had = visibleSegments(this.analysis, this.mediaDuration).length > 0;
         this.analysis = result;
-        if (!had && result.segments.length > 0) {
+        this.copyUnanswered = asked && result.copy === null;
+        if (!had && visibleSegments(result, this.mediaDuration).length > 0) {
           // Segments arrived with the playhead possibly already inside one.
           this.#justPositioned = true;
           if (this.playing && this.#ready && !this.#positioning) this.#evaluateSkip();
         }
+        // The new request carries on the polling itself.
+        if (this.#maybeAskCopy()) return;
       }
-      again = result === null || shouldPoll(result.status);
+      // A newer loop started while this one awaited: it carries on the polling.
+      if (poll !== this.#pollSeq) return;
+      again = result === null || shouldPoll(result);
     } else if (this.analysis) {
-      again = shouldPoll(this.analysis.status);
+      again = shouldPoll(this.analysis);
     }
-    if (!again || Date.now() - this.#analysisStarted >= POLL_MAX_MS) return;
+    if (!again) return;
+    if (Date.now() - this.#analysisStarted >= POLL_MAX_MS) {
+      this.analysisPollingStopped = true;
+      return;
+    }
     this.#analysisTimer = setTimeout(() => {
       this.#analysisTimer = null;
       if (ag === this.#analysisGen) void this.#refreshAnalysis(ag, ep, false);

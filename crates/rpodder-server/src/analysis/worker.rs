@@ -15,10 +15,12 @@ use rpodder_audio::blob::{decode_fingerprint, encode_fingerprint};
 use rpodder_audio::matching::{
     AlgoParams, Run, cross_candidates, match_pair, sample_postings, verify_at_offset,
 };
-use rpodder_audio::segments::{DerivedSegment, EpisodeInput, Evidence, Kind, derive_segments};
+use rpodder_audio::segments::{
+    DerivedSegment, EpisodeInput, Evidence, Kind, derive_segments, merge_slots,
+};
 use rpodder_audio::time::{ALGO_VERSION, items_for_ms};
 use rpodder_core::error::AppError;
-use rpodder_core::repo::{AnalysisRepo, EpisodeRepo, PodcastRepo, SegmentRepo};
+use rpodder_core::repo::{AnalysisRepo, CopyRepo, EpisodeRepo, PodcastRepo, SegmentRepo};
 use rpodder_core::types::{
     AnalysisJob, EpisodeSegment, FingerprintMatch, FingerprintMeta, JobOutcome, JobStatus,
     MatchView, NewFingerprint, PRIORITY_LOW, PRIORITY_PLAYING, SegmentKind, is_analysable,
@@ -26,6 +28,8 @@ use rpodder_core::types::{
 use rpodder_db::Db;
 use rpodder_feed::MediaFetcher;
 
+use super::copies;
+use super::copy_queue::CopyQueue;
 use super::pipeline::{Downloaded, PipelineError, download_and_fingerprint};
 use super::thread::AnalysisThread;
 use super::{AnalysisSettings, MATCH_LOCK, from_feed, metrics, podcast_is_private};
@@ -47,13 +51,13 @@ fn lease() -> chrono::Duration {
 }
 
 /// The `now` a job was claimed at, advanced by the real time spent since.
-struct Clock {
-    base: DateTime<Utc>,
-    started: Instant,
+pub(super) struct Clock {
+    pub(super) base: DateTime<Utc>,
+    pub(super) started: Instant,
 }
 
 impl Clock {
-    fn now(&self) -> DateTime<Utc> {
+    pub(super) fn now(&self) -> DateTime<Utc> {
         self.base + chrono::Duration::from_std(self.started.elapsed()).unwrap_or_default()
     }
 }
@@ -87,7 +91,7 @@ impl Drop for LeaseRenewer {
 }
 
 /// A failure in the matching step.
-enum StepError {
+pub(super) enum StepError {
     Db(AppError),
     Panic(String),
 }
@@ -147,6 +151,8 @@ struct PairRuns {
 /// Input of one `derive_segments` call, owned so it can cross threads.
 struct DeriveJob {
     episode_id: Uuid,
+    /// Slots of the analysed copy found by aligning other copies of the episode.
+    slots: Vec<(i64, i64)>,
     item_count: usize,
     duration_ms: i64,
     energy: Vec<u8>,
@@ -155,11 +161,12 @@ struct DeriveJob {
 }
 
 pub struct Worker {
-    db: Arc<Db>,
-    s: Arc<AnalysisSettings>,
-    fetcher: MediaFetcher,
-    thread: AnalysisThread,
+    pub(super) db: Arc<Db>,
+    pub(super) s: Arc<AnalysisSettings>,
+    pub(super) fetcher: MediaFetcher,
+    pub(super) thread: AnalysisThread,
     start_at: tokio::time::Instant,
+    copies: Arc<CopyQueue>,
 }
 
 impl Worker {
@@ -169,6 +176,7 @@ impl Worker {
         fetcher: MediaFetcher,
         thread: AnalysisThread,
         start_at: tokio::time::Instant,
+        copies: Arc<CopyQueue>,
     ) -> Self {
         Self {
             db,
@@ -176,11 +184,29 @@ impl Worker {
             fetcher,
             thread,
             start_at,
+            copies,
         }
     }
 
     /// Claim and process one job. True if a job was claimed.
     pub async fn run_once(&self, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        // A listener is waiting for a copy request: it goes first.
+        if let Some((req, in_flight)) = self.copies.pop() {
+            let clock = Clock {
+                base: now,
+                started: Instant::now(),
+            };
+            let (result, remember) = copies::process_copy(self, &req, &clock).await;
+            in_flight.finish(remember, Instant::now());
+            info!(
+                episode_id = %req.episode_id,
+                podcast_id = %req.podcast_id,
+                result,
+                "copy request finished"
+            );
+            metrics::record_copy_result(result);
+            return Ok(true);
+        }
         let max_priority = self.max_priority(now.date_naive()).await?;
         let claimed = with_repo!(&*self.db, |repo| {
             AnalysisRepo::claim_next(&repo, now, now + lease(), max_priority).await
@@ -348,7 +374,7 @@ impl Worker {
         }))
     }
 
-    async fn account(&self, d: &Downloaded, clock: &Clock) -> Result<(), AppError> {
+    pub(super) async fn account(&self, d: &Downloaded, clock: &Clock) -> Result<(), AppError> {
         metrics::add_bytes(d.bytes);
         metrics::add_cpu(d.cpu);
         if d.bytes > 0 {
@@ -424,6 +450,8 @@ impl Worker {
         else {
             return Ok(None);
         };
+        // The new fingerprint may change what a failed copy request would see.
+        self.copies.forget(target.episode_id);
         let affected = self
             .affected_after_prune(target, fp_id, private, &pairs)
             .await?;
@@ -662,6 +690,7 @@ impl Worker {
         })?;
         let job = DeriveJob {
             episode_id: target.episode_id,
+            slots: Vec::new(),
             item_count: own.fingerprint.len(),
             duration_ms: own.duration_ms,
             energy: own.energy.clone(),
@@ -673,7 +702,11 @@ impl Worker {
 
     /// Re-derive the segments of every fingerprint in `affected` from its
     /// stored matches.
-    async fn recompute(&self, affected: &BTreeSet<i64>, clock: &Clock) -> Result<(), StepError> {
+    pub(super) async fn recompute(
+        &self,
+        affected: &BTreeSet<i64>,
+        clock: &Clock,
+    ) -> Result<(), StepError> {
         let db = &*self.db;
         let mut counts: HashMap<Uuid, usize> = HashMap::new();
         let mut jobs = Vec::new();
@@ -695,8 +728,14 @@ impl Worker {
                     n
                 }
             };
+            let slots = with_repo!(db, |repo| CopyRepo::primary_slots(
+                &repo,
+                data.meta.episode_id
+            )
+            .await)?;
             jobs.push(DeriveJob {
                 episode_id: data.meta.episode_id,
+                slots,
                 item_count: data.fingerprint.len() / 4,
                 duration_ms: data.meta.duration_ms,
                 evidence: evidence_for(&data.meta, &views),
@@ -723,7 +762,11 @@ impl Worker {
                             evidence: &j.evidence,
                             podcast_episode_count: j.podcast_episode_count,
                         };
-                        (j.episode_id, derive_segments(&input, &P))
+                        let segments = derive_segments(&input, &P);
+                        (
+                            j.episode_id,
+                            merge_slots(segments, &j.slots, j.duration_ms, &P),
+                        )
                     })
                     .collect::<Vec<_>>()
             })

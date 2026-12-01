@@ -168,6 +168,7 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
     let state = AppState {
         db: db.clone(),
         config: Arc::new(cfg.clone()),
+        copies: Arc::new(analysis::copy_queue::CopyQueue::default()),
     };
     let app = api_router(state.clone());
 
@@ -181,7 +182,12 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
 
     #[cfg(feature = "audio-analysis")]
     if analysis::enabled(&cfg)
-        && let Err(e) = analysis::start(db.clone(), analysis::AnalysisSettings::from(&cfg)).await
+        && let Err(e) = analysis::start(
+            db.clone(),
+            analysis::AnalysisSettings::from(&cfg),
+            state.copies.clone(),
+        )
+        .await
     {
         tracing::error!(error = %e, "audio analysis not started");
     }

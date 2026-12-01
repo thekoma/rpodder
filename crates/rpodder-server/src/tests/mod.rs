@@ -27,6 +27,7 @@ use rpodder_core::repo::{SessionRepo, UserRepo};
 use rpodder_core::types::{Session, User};
 use rpodder_db::{Db, sqlite::SqliteRepo};
 
+use crate::analysis::copy_queue::CopyQueue;
 use crate::config::AppConfig;
 use crate::state::AppState;
 
@@ -34,6 +35,8 @@ use crate::state::AppState;
 pub struct TestApp {
     pub db: Arc<Db>,
     pub router: Router,
+    /// The copy queue the router's state holds (one per app).
+    pub copies: Arc<CopyQueue>,
 }
 
 pub struct TestUser {
@@ -54,11 +57,13 @@ impl TestApp {
         db.migrate().await.unwrap();
         let db = Arc::new(db);
         let config: AppConfig = serde_json::from_value(config).unwrap();
+        let copies = Arc::new(CopyQueue::default());
         let router = crate::api_router(AppState {
             db: db.clone(),
             config: Arc::new(config),
+            copies: copies.clone(),
         });
-        Self { db, router }
+        Self { db, router, copies }
     }
 
     pub fn repo(&self) -> SqliteRepo {

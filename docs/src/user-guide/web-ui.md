@@ -82,7 +82,14 @@ When audio analysis is on, the player can show **skip markers for recurring segm
 - **Hatched pattern** (on the seek bar; a solid colour on the thin line): a repeated sponsor read or similar insert.
 - **Outline only**: a segment that will **not** be skipped: a recurring segment of another kind, a kind you switched off, or one that was reported as wrong (see below).
 
-Markers need a few episodes to learn from, so a podcast shows none until three of its episodes have been analysed. Next to the speed button (and under the time on the phone's Now playing screen) a short text tells you where the analysis stands:
+Markers need a few episodes to learn from, so a podcast shows none until three of its episodes have been analysed. A small light on the skip button (the scissors next to the speed button; on a phone, on the cover in the player bar) tells you where the analysis stands:
+
+- **Breathing amber dot**: the server is working on this episode (analysing it, or matching your copy). It holds still if your system asks for reduced motion.
+- **Hollow ring**: the markers can't be used on the file you are playing.
+- **Red square**: the episode can't be analysed.
+- **No light**: the markers are ready, or there are none.
+
+Hover the skip button, or open its menu, for the status in words (screen readers announce it):
 
 | Text | Meaning |
 |------|---------|
@@ -90,8 +97,21 @@ Markers need a few episodes to learn from, so a podcast shows none until three o
 | Learning this podcast | Markers appear once 3 episodes are analysed |
 | *1 intro, 1 outro and 2 ads marked* | What was found in this episode |
 | No segments | Nothing recurring was found |
-| Markers hidden | The file you are playing is not the one that was analysed (for example, the publisher inserts different material per download), so the positions can't be trusted |
+| Matching markers… | The file you are playing has other ads than the analysed one. The server is matching the two; markers appear when it is done (the player checks every 15 seconds for up to 15 minutes) |
+| Markers hidden | The file you are playing is not the one that was analysed and it couldn't be matched, so the positions can't be trusted. Hover for the reason (see below) |
 | Analysis unavailable | The episode couldn't be analysed. Hover for the reason, for example an unsupported format |
+
+When the publisher inserts different ads per download, the player asks the server to match your copy with the analysed one. The markers are then moved onto your copy, and ads that exist only in your copy are marked too. If matching fails, the status reads **Markers hidden** with the reason:
+
+| Reason | Meaning |
+|--------|---------|
+| This player measures this file's length differently | It is the analysed file; the browser estimated its length differently |
+| The server got a different copy than this player | The publisher served the server other ads than yours |
+| The server couldn't use this player's copy | The address of your copy couldn't be used, and the server's own copy didn't match |
+| This copy doesn't match the analysed one | The two share too little audio |
+| Today's analysis limit is reached | The server's daily download cap is used up |
+| Too many requests; trying again | You or the server hit the request limit; the player tries again |
+| Matching this copy is taking long; reopen the episode to try again | Matching didn't finish within 15 minutes |
 
 #### Skipping
 
@@ -105,7 +125,7 @@ Playback jumps over intros, outros and repeated sponsor reads on its own. Two to
 
 #### Reporting a wrong segment
 
-If a segment is marked wrongly, open the skip menu and choose **Don't skip this** on its row. It stops being skipped for you straight away, and you can choose **Undo report** to bring it back. When 2 users, or 1 administrator, report the same segment, it is no longer skipped for anyone on this server and the row reads **Not skipped (reported)**. Others never see who reported it.
+If a segment is marked wrongly, open the skip menu and choose **Don't skip this** on its row. Ads found only in your copy (see above) have no **Don't skip this**: they exist for your copy only, so there is nothing to report. **Undo** after a skip, and **Play anyway** in the menu, work as for any segment. It stops being skipped for you straight away, and you can choose **Undo report** to bring it back. When 2 users, or 1 administrator, report the same segment, it is no longer skipped for anyone on this server and the row reads **Not skipped (reported)**. Others never see who reported it.
 
 Your podcast apps are unaffected. Analysed segments of the podcasts you subscribe to are also offered to chapter-aware clients through the [chapters API](../api/episodes.md#segments-and-chapters). The publisher's file is never changed or re-served.
 

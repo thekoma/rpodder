@@ -662,3 +662,34 @@ pub trait SegmentRepo: Send + Sync {
     /// All reports (one per user and segment).
     fn report_count(&self) -> impl std::future::Future<Output = Result<i64>> + Send;
 }
+
+/// Copies of an episode aligned to its analysed copy
+/// (docs/specs/skip-segments-dai-copies.md).
+pub trait CopyRepo: Send + Sync {
+    /// One transaction. `None` if no `episode_fingerprints` row has
+    /// `copy.fingerprint_id`. Otherwise: delete the episode's copies whose
+    /// `duration_ms` is within `COPY_TOLERANCE_MS` of the new one, insert, then
+    /// delete the episode's copies beyond the newest `MAX_COPIES_PER_EPISODE`
+    /// (by `created_at`, then `id`). `removed_slots` is true when a deleted
+    /// copy had non-empty `primary_slots`.
+    fn store_copy(
+        &self,
+        copy: &NewCopy,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<Option<StoredCopy>>> + Send;
+    /// Newest first.
+    fn copies_for_episode(
+        &self,
+        episode_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Vec<EpisodeCopy>>> + Send;
+    /// The `primary_slots` of the episode's copies, concatenated.
+    fn primary_slots(
+        &self,
+        episode_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Vec<(i64, i64)>>> + Send;
+    /// `content_length` of the episode's fingerprint (can be NULL).
+    fn analysed_content_length(
+        &self,
+        episode_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Option<i64>>> + Send;
+}

@@ -5,7 +5,7 @@
   import { player } from '#lib/player.svelte.js';
   import { skipPrefs, setSkipPref, effectivePrefs, loadSkipPrefs } from '#lib/skipPrefs.svelte.js';
   import { eligible } from '#lib/skipScheduler.js';
-  import { durationMatches, skipNote, statusLabel, visibleSegments } from '#lib/segments.js';
+  import { durationMatches, skipNote, statusLabel, statusLed, visibleSegments } from '#lib/segments.js';
   import { reportSegment, unreportSegment, type Segment } from '#lib/api.js';
   import { notify, notifyError } from '#lib/toast.svelte.js';
   import { formatClock } from '#lib/format.js';
@@ -21,7 +21,10 @@
 
   let segs = $derived(visibleSegments(player.analysis, player.mediaDuration));
   let durOk = $derived(durationMatches(player.mediaDuration, player.analysis?.analysed_duration_ms ?? null));
-  let label = $derived(statusLabel(player.analysis, durOk));
+  let label = $derived(statusLabel(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
+  let led = $derived(statusLed(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
+  // The button names the state too, since the LED itself has no words.
+  let buttonName = $derived(label ? `Skip settings, ${label.text}` : 'Skip settings');
 
   const KIND_LABEL: Record<string, string> = { intro: 'Intro', outro: 'Outro', ad: 'Ad', unknown: 'Other' };
 
@@ -86,10 +89,11 @@
 <svelte:window onclick={onWindowClick} />
 
 <div class="relative inline-flex" bind:this={root} onkeydown={onKey} role="presentation">
-  <button bind:this={button} onclick={toggle} aria-label="Skip settings" title="Skip settings"
+  <button bind:this={button} onclick={toggle} aria-label={buttonName} title={label ? `${buttonName}: ${label.title}` : buttonName}
     aria-expanded={open} aria-controls="skip-popover-{suffix}"
-    class="btn btn-quiet btn-icon min-w-6 min-h-6">
+    class="btn btn-quiet btn-icon min-w-6 min-h-6 relative">
     <Scissors class="w-5 h-5" />
+    {#if led}<span class="status-led status-led-{led}" aria-hidden="true"></span>{/if}
   </button>
   <!-- Always in the DOM, so aria-controls has a target. -->
     <div id="skip-popover-{suffix}" role="group" aria-label="Skip settings" hidden={!open} tabindex="-1" bind:this={panel}
@@ -110,7 +114,10 @@
       {/if}
 
       {#if label}
-        <p class="text-xs text-ink-2" title={label.title}>{label.text}</p>
+        <p class="text-xs text-ink-2 flex items-center gap-1.5" title={label.title}>
+          {#if led}<span class="status-led status-led-inline status-led-{led}" aria-hidden="true"></span>{/if}
+          <span>{label.text}</span>
+        </p>
       {/if}
 
       {#if player.lastSkip}
@@ -129,7 +136,7 @@
               <span class="data text-xs">{formatClock(s.start_ms / 1000)}–{formatClock(s.end_ms / 1000)}</span>
               <span class="flex-1 min-w-0">{KIND_LABEL[s.kind]}{noteFor(s)}</span>
               <button onclick={() => player.playAnyway(s)} class="btn btn-quiet btn-sm min-w-6 min-h-6">Play anyway</button>
-              {#if s.kind !== 'unknown'}
+              {#if s.kind !== 'unknown' && s.reportable !== false}
                 <button onclick={() => report(s)} disabled={reporting !== null} class="btn btn-quiet btn-sm min-w-6 min-h-6">
                   {s.reported_by_me ? 'Undo report' : "Don't skip this"}
                 </button>

@@ -15,6 +15,15 @@ static UNSUPPORTED: AtomicU64 = AtomicU64::new(0);
 static DURATION_MICROS: AtomicU64 = AtomicU64::new(0);
 static DURATION_COUNT: AtomicU64 = AtomicU64::new(0);
 
+static COPY_MATCHED: AtomicU64 = AtomicU64::new(0);
+static COPY_SAME_COPY: AtomicU64 = AtomicU64::new(0);
+static COPY_DIFFERENT_COPY: AtomicU64 = AtomicU64::new(0);
+static COPY_REJECTED_URL: AtomicU64 = AtomicU64::new(0);
+static COPY_NOT_ALIGNED: AtomicU64 = AtomicU64::new(0);
+static COPY_DAILY_CAP: AtomicU64 = AtomicU64::new(0);
+static COPY_FAILED: AtomicU64 = AtomicU64::new(0);
+static COPY_GONE: AtomicU64 = AtomicU64::new(0);
+
 fn micros(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
@@ -39,6 +48,23 @@ pub fn record_result(status: JobStatus) {
         JobStatus::Failed => &FAILED,
         JobStatus::Unsupported => &UNSUPPORTED,
         JobStatus::Queued | JobStatus::Running => return,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A copy request ended with `result` (an unknown result is not counted).
+#[cfg_attr(not(feature = "audio-analysis"), allow(dead_code))]
+pub fn record_copy_result(result: &str) {
+    let counter = match result {
+        "matched" => &COPY_MATCHED,
+        "same_copy" => &COPY_SAME_COPY,
+        "different_copy" => &COPY_DIFFERENT_COPY,
+        "rejected_url" => &COPY_REJECTED_URL,
+        "not_aligned" => &COPY_NOT_ALIGNED,
+        "daily_cap" => &COPY_DAILY_CAP,
+        "failed" => &COPY_FAILED,
+        "gone" => &COPY_GONE,
+        _ => return,
     };
     counter.fetch_add(1, Ordering::Relaxed);
 }
@@ -140,6 +166,28 @@ pub fn render(out: &mut String, stats: &AnalysisStats, reports: i64) {
     }
     header(
         out,
+        "rpodder_copy_jobs_total",
+        "counter",
+        "Copy requests ended, by result",
+    );
+    for (result, counter) in [
+        ("matched", &COPY_MATCHED),
+        ("same_copy", &COPY_SAME_COPY),
+        ("different_copy", &COPY_DIFFERENT_COPY),
+        ("rejected_url", &COPY_REJECTED_URL),
+        ("not_aligned", &COPY_NOT_ALIGNED),
+        ("daily_cap", &COPY_DAILY_CAP),
+        ("failed", &COPY_FAILED),
+        ("gone", &COPY_GONE),
+    ] {
+        let _ = writeln!(
+            out,
+            "rpodder_copy_jobs_total{{result=\"{result}\"}} {}",
+            counter.load(Ordering::Relaxed)
+        );
+    }
+    header(
+        out,
         "rpodder_analysis_duration_seconds",
         "summary",
         "Wall time spent processing one analysis job",
@@ -164,6 +212,7 @@ mod tests {
     fn renders_gauges_and_counters() {
         record_result(JobStatus::Done);
         record_result(JobStatus::Queued);
+        record_copy_result("matched");
         let stats = AnalysisStats {
             queued: 2,
             ad: 3,
@@ -179,6 +228,14 @@ mod tests {
         assert!(out.contains("rpodder_segment_reports 7\n"), "{out}");
         assert!(
             out.contains("rpodder_analysis_episodes_total{result=\"done\"} "),
+            "{out}"
+        );
+        assert!(
+            out.contains("rpodder_copy_jobs_total{result=\"matched\"} "),
+            "{out}"
+        );
+        assert!(
+            out.contains("rpodder_copy_jobs_total{result=\"gone\"} "),
             "{out}"
         );
         assert!(

@@ -230,8 +230,19 @@ fn adjust_edges(segment: DerivedSegment, input: &EpisodeInput, p: &AlgoParams) -
 /// The centre of the nearest silent hop within `snap_ms` of `edge_ms`, or `edge_ms` when there is
 /// none. On a tie the earlier hop wins for a start and the later hop for an end.
 fn snap_edge(edge_ms: i64, energy: &[u8], prefer_later: bool, p: &AlgoParams) -> i64 {
+    nearest_silence(edge_ms, energy, prefer_later, p).unwrap_or(edge_ms)
+}
+
+/// The centre of the nearest silent hop within `snap_ms` of `edge_ms`, or `None` when no silent
+/// hop lies that close. On a tie the earlier hop wins unless `prefer_later`.
+pub(crate) fn nearest_silence(
+    edge_ms: i64,
+    energy: &[u8],
+    prefer_later: bool,
+    p: &AlgoParams,
+) -> Option<i64> {
     if energy.is_empty() {
-        return edge_ms;
+        return None;
     }
     let hop_of = |ms: i64| ms.max(0) as f64 * f64::from(SAMPLE_RATE) / 1000.0 / f64::from(HOP);
     let first = (hop_of(edge_ms - p.snap_ms).floor() as usize).saturating_sub(1);
@@ -253,7 +264,86 @@ fn snap_edge(edge_ms: i64, energy: &[u8], prefer_later: bool, p: &AlgoParams) ->
             best = Some((distance, centre));
         }
     }
-    best.map_or(edge_ms, |(_, centre)| centre)
+    best.map(|(_, centre)| centre)
+}
+
+/// Confidence of a segment that comes from a slot (a region two copies of an episode do not share).
+pub const SLOT_CONFIDENCE: f32 = 0.95;
+
+/// Adds `slots` as `Kind::Ad` with `SLOT_CONFIDENCE`: slots are clamped to `[0, duration_ms]` and
+/// merged where they overlap or touch; slots outside `[min_segment_ms, max_segment_ms]` are dropped;
+/// each derived segment loses the parts a slot covers (a part shorter than `min_segment_ms` is
+/// dropped); then the cap applies, and the result is sorted by start.
+pub fn merge_slots(
+    derived: Vec<DerivedSegment>,
+    slots: &[(i64, i64)],
+    duration_ms: i64,
+    p: &AlgoParams,
+) -> Vec<DerivedSegment> {
+    let merged = merged_slots(slots, duration_ms, p);
+    let mut out: Vec<DerivedSegment> = derived
+        .into_iter()
+        .flat_map(|segment| cut_by_slots(segment, &merged, p))
+        .collect();
+    out.extend(merged.iter().map(|&(start_ms, end_ms)| DerivedSegment {
+        start_ms,
+        end_ms,
+        kind: Kind::Ad,
+        confidence: SLOT_CONFIDENCE,
+    }));
+    apply_cap(&mut out, duration_ms, p);
+    out.sort_by_key(|segment| segment.start_ms);
+    out
+}
+
+/// Slots clamped to the file, merged where they overlap or touch, within the segment limits.
+fn merged_slots(slots: &[(i64, i64)], duration_ms: i64, p: &AlgoParams) -> Vec<(i64, i64)> {
+    let mut clamped: Vec<(i64, i64)> = slots
+        .iter()
+        .map(|&(s, e)| (s.clamp(0, duration_ms), e.clamp(0, duration_ms)))
+        .filter(|&(s, e)| s < e)
+        .collect();
+    clamped.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (start, end) in clamped {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged.retain(|&(s, e)| (p.min_segment_ms..=p.max_segment_ms).contains(&(e - s)));
+    merged
+}
+
+/// The parts of `segment` that no slot covers, each at least `min_segment_ms` long.
+fn cut_by_slots(
+    segment: DerivedSegment,
+    slots: &[(i64, i64)],
+    p: &AlgoParams,
+) -> Vec<DerivedSegment> {
+    let mut parts = Vec::new();
+    let mut from = segment.start_ms;
+    for &(slot_start, slot_end) in slots {
+        if slot_end <= from || slot_start >= segment.end_ms {
+            continue;
+        }
+        if slot_start > from {
+            parts.push((from, slot_start));
+        }
+        from = from.max(slot_end);
+    }
+    if from < segment.end_ms {
+        parts.push((from, segment.end_ms));
+    }
+    parts
+        .into_iter()
+        .filter(|&(s, e)| e - s >= p.min_segment_ms)
+        .map(|(start_ms, end_ms)| DerivedSegment {
+            start_ms,
+            end_ms,
+            ..segment.clone()
+        })
+        .collect()
 }
 
 /// While the summed length exceeds the cap, drops the lowest-confidence segment (the longer one on
@@ -301,5 +391,46 @@ mod tests {
         assert_eq!(snap_edge(middle, &energy, false, &p), hop_ms(10));
         assert_eq!(snap_edge(middle, &energy, true, &p), hop_ms(12));
         assert_eq!(snap_edge(hop_ms(90), &energy, false, &p), hop_ms(90));
+        assert_eq!(nearest_silence(hop_ms(90), &energy, false, &p), None);
+    }
+
+    fn seg(start_ms: i64, end_ms: i64, kind: Kind, confidence: f32) -> DerivedSegment {
+        DerivedSegment {
+            start_ms,
+            end_ms,
+            kind,
+            confidence,
+        }
+    }
+
+    #[test]
+    fn merge_slots_cuts_and_merges() {
+        let p = AlgoParams::V1;
+        let day = 1_000_000;
+        // A slot covers the start of the intro; the 4 s that remain are under the minimum.
+        let intro = vec![seg(0, 34_000, Kind::Intro, 0.9)];
+        let out = merge_slots(intro, &[(0, 30_000)], day, &p);
+        assert_eq!(out, vec![seg(0, 30_000, Kind::Ad, SLOT_CONFIDENCE)]);
+        // Overlapping slots merge.
+        let out = merge_slots(Vec::new(), &[(10_000, 20_000), (18_000, 30_000)], day, &p);
+        assert_eq!(out, vec![seg(10_000, 30_000, Kind::Ad, SLOT_CONFIDENCE)]);
+        // A derived segment keeps the parts around a slot that are long enough.
+        let wide = vec![seg(0, 60_000, Kind::Ad, 0.9)];
+        let out = merge_slots(wide, &[(20_000, 40_000)], day, &p);
+        assert_eq!(
+            out,
+            vec![
+                seg(0, 20_000, Kind::Ad, 0.9),
+                seg(20_000, 40_000, Kind::Ad, SLOT_CONFIDENCE),
+                seg(40_000, 60_000, Kind::Ad, 0.9),
+            ]
+        );
+        // Slots outside the segment limits are dropped.
+        let out = merge_slots(Vec::new(), &[(0, 4_000), (50_000, 300_000)], day, &p);
+        assert!(out.is_empty());
+        // Over the cap, the lowest confidence goes first (cap = 0.3 × 100 s = 30 s).
+        let derived = vec![seg(0, 20_000, Kind::Intro, 0.5)];
+        let out = merge_slots(derived, &[(50_000, 70_000)], 100_000, &p);
+        assert_eq!(out, vec![seg(50_000, 70_000, Kind::Ad, SLOT_CONFIDENCE)]);
     }
 }

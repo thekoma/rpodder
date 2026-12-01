@@ -41,6 +41,17 @@ pub(crate) fn samples_to_ms(samples: u64) -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
+/// Milliseconds spanned by `delta` items (a difference of item positions), signed, rounded half
+/// away from zero.
+pub fn items_to_ms(delta: i64) -> i64 {
+    let ms = round_div(
+        u128::from(delta.unsigned_abs()) * u128::from(HOP) * 1000,
+        u128::from(SAMPLE_RATE),
+    );
+    let ms = i64::try_from(ms).unwrap_or(i64::MAX);
+    if delta < 0 { -ms } else { ms }
+}
+
 /// Number of whole Chromaprint items in `samples` output samples.
 pub fn item_count(samples: u64) -> usize {
     let window = u64::from(ITEM_WINDOW);
@@ -113,5 +124,14 @@ mod tests {
         assert_eq!(items_for_ms(0), 1);
         assert_eq!(items_for_ms(-5), 1);
         assert_eq!(item_center_hop(3), 14);
+    }
+
+    #[test]
+    fn items_to_ms_is_signed() {
+        assert_eq!(items_to_ms(0), 0);
+        assert_eq!(items_to_ms(1), 124);
+        assert_eq!(items_to_ms(-1), -124);
+        assert_eq!(items_to_ms(-121), -items_to_ms(121));
+        assert_eq!(items_to_ms(81), 10_029);
     }
 }

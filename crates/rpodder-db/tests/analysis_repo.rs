@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 use rpodder_core::error::AppError;
 use rpodder_core::repo::{
-    AnalysisRepo, DeviceRepo, EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo, UserRepo,
+    AnalysisRepo, CopyRepo, DeviceRepo, EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo,
+    UserRepo,
 };
 use rpodder_core::types::*;
 use rpodder_db::Db;
@@ -108,6 +109,7 @@ impl Raw for PgRepo {
 
 trait Repo:
     AnalysisRepo
+    + CopyRepo
     + SegmentRepo
     + EpisodeRepo
     + PodcastRepo
@@ -120,6 +122,7 @@ trait Repo:
 
 impl<T> Repo for T where
     T: AnalysisRepo
+        + CopyRepo
         + SegmentRepo
         + EpisodeRepo
         + PodcastRepo
@@ -223,6 +226,16 @@ both!(
     reports_cascade_with_user_and_segment,
     reports_follow_segment_identity,
     recent_reports_rules,
+    store_copy_round_trips_json,
+    store_copy_none_without_fingerprint,
+    store_copy_replaces_same_length,
+    store_copy_keeps_four,
+    store_copy_slotless_does_not_replace_slot_copy,
+    store_copy_eviction_keeps_slot_copies,
+    store_copy_never_evicts_the_new_copy,
+    copies_cascade_with_fingerprint,
+    primary_slots_concatenates,
+    analysed_content_length_reads_fingerprint,
 );
 
 // ---------------------------------------------------------------------------
@@ -1992,4 +2005,277 @@ async fn recent_reports_rules<R: Repo>(r: &R) {
     assert_eq!(r.recent_reports(2).await.unwrap().len(), 2);
     assert!(r.recent_reports(0).await.unwrap().is_empty());
     assert_eq!(r.report_count().await.unwrap(), 4);
+}
+
+// ---------------------------------------------------------------------------
+// Copies (docs/specs/skip-segments-dai-copies.md)
+// ---------------------------------------------------------------------------
+
+fn new_copy(ep: &Episode, fp_id: i64, duration_ms: i64, primary: &[(i64, i64)]) -> NewCopy {
+    NewCopy {
+        episode_id: ep.id,
+        fingerprint_id: fp_id,
+        duration_ms,
+        pieces: vec![
+            CopyPiece {
+                start_ms: 0,
+                end_ms: 60_000,
+                offset_ms: 0,
+            },
+            CopyPiece {
+                start_ms: 60_000,
+                end_ms: 150_000,
+                offset_ms: duration_ms - 150_000,
+            },
+        ],
+        primary_slots: primary.to_vec(),
+        copy_slots: vec![CopySlot {
+            id: Uuid::now_v7(),
+            start_ms: 60_000,
+            end_ms: duration_ms - 90_000,
+        }],
+    }
+}
+
+async fn store<R: Repo>(r: &R, c: &NewCopy, at: DateTime<Utc>) -> StoredCopy {
+    r.store_copy(c, at)
+        .await
+        .unwrap()
+        .expect("fingerprint exists")
+}
+
+async fn store_copy_round_trips_json<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let fp = fingerprint(r, &e, false, 1, &[(5, 5)]).await;
+    let c = new_copy(&e, fp, 175_000, &[(0, 15_000), (75_000, 95_000)]);
+    let stored = store(r, &c, t0()).await;
+    assert!(!stored.removed_slots);
+
+    let got = r.copies_for_episode(e.id).await.unwrap();
+    assert_eq!(got.len(), 1);
+    let g = &got[0];
+    assert_eq!(g.id, stored.id);
+    assert_eq!(g.episode_id, e.id);
+    assert_eq!(g.fingerprint_id, fp);
+    assert_eq!(g.duration_ms, 175_000);
+    assert_eq!(g.pieces, c.pieces);
+    assert_eq!(g.primary_slots, c.primary_slots);
+    assert_eq!(g.copy_slots, c.copy_slots);
+    assert_eq!(g.created_at, t0());
+
+    // A row that does not parse is skipped, not an error.
+    r.exec(format!(
+        "UPDATE episode_copies SET pieces = 'not json' WHERE id = '{}'",
+        stored.id
+    ))
+    .await;
+    assert!(r.copies_for_episode(e.id).await.unwrap().is_empty());
+}
+
+async fn store_copy_none_without_fingerprint<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let c = new_copy(&e, 987_654, 175_000, &[]);
+    assert_eq!(r.store_copy(&c, t0()).await.unwrap(), None);
+    assert!(r.copies_for_episode(e.id).await.unwrap().is_empty());
+}
+
+async fn store_copy_replaces_same_length<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let fp = fingerprint(r, &e, false, 1, &[(5, 5)]).await;
+
+    let first = store(r, &new_copy(&e, fp, 175_000, &[(75_000, 95_000)]), t0()).await;
+    let other = store(r, &new_copy(&e, fp, 190_000, &[]), t0() + mins(1)).await;
+    // 1.5 s away: the same length. The old copy had primary slots, so has this one.
+    let second = store(
+        r,
+        &new_copy(&e, fp, 176_500, &[(75_000, 95_000)]),
+        t0() + mins(2),
+    )
+    .await;
+    assert!(second.removed_slots);
+    assert_ne!(second.id, first.id);
+    let ids: Vec<Uuid> = r
+        .copies_for_episode(e.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, vec![second.id, other.id], "newest first");
+
+    // Replacing a copy without primary slots reports none removed.
+    let third = store(r, &new_copy(&e, fp, 190_500, &[]), t0() + mins(3)).await;
+    assert!(!third.removed_slots);
+    // 3 s away is another length.
+    let fourth = store(r, &new_copy(&e, fp, 179_500, &[]), t0() + mins(4)).await;
+    assert!(!fourth.removed_slots);
+    assert_eq!(r.copies_for_episode(e.id).await.unwrap().len(), 3);
+}
+
+async fn store_copy_keeps_four<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let other = episode(r, p.id, year(2023)).await;
+    let fp = fingerprint(r, &e, false, 1, &[(5, 5)]).await;
+    let fp_other = fingerprint(r, &other, false, 1, &[(5, 6)]).await;
+    store(r, &new_copy(&other, fp_other, 200_000, &[]), t0()).await;
+
+    let mut ids = Vec::new();
+    for n in 0..5i64 {
+        let c = new_copy(&e, fp, 160_000 + n * 10_000, &[(10_000, 20_000)]);
+        let stored = store(r, &c, t0() + mins(n)).await;
+        // The fifth store evicts the first copy, which had primary slots.
+        assert_eq!(stored.removed_slots, n == 4);
+        ids.push(stored.id);
+    }
+    let kept: Vec<Uuid> = r
+        .copies_for_episode(e.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(kept, vec![ids[4], ids[3], ids[2], ids[1]]);
+    assert_eq!(r.copies_for_episode(other.id).await.unwrap().len(), 1);
+}
+
+async fn store_copy_slotless_does_not_replace_slot_copy<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let fp = fingerprint(r, &e, false, 1, &[(5, 5)]).await;
+    let own = store(r, &new_copy(&e, fp, 175_000, &[(75_000, 95_000)]), t0()).await;
+    // The same length, from a listener: the server's own copy stays.
+    let listener = store(r, &new_copy(&e, fp, 176_000, &[]), t0() + mins(1)).await;
+    assert!(!listener.removed_slots);
+    let ids: Vec<Uuid> = r
+        .copies_for_episode(e.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, vec![listener.id, own.id]);
+    assert_eq!(r.primary_slots(e.id).await.unwrap(), vec![(75_000, 95_000)]);
+}
+
+async fn store_copy_eviction_keeps_slot_copies<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let fp = fingerprint(r, &e, false, 1, &[(5, 5)]).await;
+    // The oldest copy is the server's own.
+    let own = store(r, &new_copy(&e, fp, 160_000, &[(10_000, 20_000)]), t0()).await;
+    let mut listeners = Vec::new();
+    for n in 1..5i64 {
+        let c = new_copy(&e, fp, 160_000 + n * 10_000, &[]);
+        let stored = store(r, &c, t0() + mins(n)).await;
+        // Only slotless copies are evicted.
+        assert!(!stored.removed_slots);
+        listeners.push(stored.id);
+    }
+    let kept: Vec<Uuid> = r
+        .copies_for_episode(e.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(kept, vec![listeners[3], listeners[2], listeners[1], own.id]);
+}
+
+async fn store_copy_never_evicts_the_new_copy<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let fp = fingerprint(r, &e, false, 1, &[(5, 5)]).await;
+    let mut slotted = Vec::new();
+    for n in 0..4i64 {
+        let c = new_copy(&e, fp, 160_000 + n * 10_000, &[(10_000, 20_000)]);
+        slotted.push(store(r, &c, t0() + mins(n)).await.id);
+    }
+    // A fifth copy, without slots, is kept: the oldest slotted copy goes instead.
+    let new = store(r, &new_copy(&e, fp, 210_000, &[]), t0() + mins(10)).await;
+    assert!(new.removed_slots);
+    let kept: Vec<Uuid> = r
+        .copies_for_episode(e.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(kept, vec![new.id, slotted[3], slotted[2], slotted[1]]);
+}
+
+async fn copies_cascade_with_fingerprint<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let keep = episode(r, p.id, year(2023)).await;
+    let fp = fingerprint(r, &e, false, 1, &[(5, 5)]).await;
+    let fp_keep = fingerprint(r, &keep, false, 1, &[(5, 6)]).await;
+    store(r, &new_copy(&e, fp, 175_000, &[(0, 15_000)]), t0()).await;
+    store(r, &new_copy(&keep, fp_keep, 175_000, &[]), t0()).await;
+
+    r.exec(format!("DELETE FROM episode_fingerprints WHERE id = {fp}"))
+        .await;
+    assert!(r.copies_for_episode(e.id).await.unwrap().is_empty());
+    assert!(r.primary_slots(e.id).await.unwrap().is_empty());
+    assert_eq!(r.copies_for_episode(keep.id).await.unwrap().len(), 1);
+
+    // Purging the podcast removes the rest.
+    r.purge(Some(p.id)).await.unwrap();
+    assert!(r.copies_for_episode(keep.id).await.unwrap().is_empty());
+    assert_eq!(
+        r.count("SELECT COUNT(*) FROM episode_copies".to_string())
+            .await,
+        0
+    );
+}
+
+async fn primary_slots_concatenates<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let other = episode(r, p.id, year(2023)).await;
+    let fp = fingerprint(r, &e, false, 1, &[(5, 5)]).await;
+    assert!(r.primary_slots(e.id).await.unwrap().is_empty());
+
+    store(
+        r,
+        &new_copy(&e, fp, 175_000, &[(0, 15_000), (75_000, 95_000)]),
+        t0(),
+    )
+    .await;
+    store(r, &new_copy(&e, fp, 190_000, &[]), t0() + mins(1)).await;
+    store(
+        r,
+        &new_copy(&e, fp, 205_000, &[(70_000, 90_000)]),
+        t0() + mins(2),
+    )
+    .await;
+
+    let mut slots = r.primary_slots(e.id).await.unwrap();
+    slots.sort();
+    assert_eq!(slots, vec![(0, 15_000), (70_000, 90_000), (75_000, 95_000)]);
+    assert!(r.primary_slots(other.id).await.unwrap().is_empty());
+}
+
+async fn analysed_content_length_reads_fingerprint<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let none = episode(r, p.id, year(2023)).await;
+    assert_eq!(r.analysed_content_length(e.id).await.unwrap(), None);
+    fingerprint(r, &e, false, 1, &[(5, 5)]).await;
+    assert_eq!(
+        r.analysed_content_length(e.id).await.unwrap(),
+        Some(2_400_000)
+    );
+    assert_eq!(r.analysed_content_length(none.id).await.unwrap(), None);
+
+    // A fingerprint stored without a Content-Length reads as None.
+    r.exec(format!(
+        "UPDATE episode_fingerprints SET content_length = NULL WHERE episode_id = '{}'",
+        e.id
+    ))
+    .await;
+    assert_eq!(r.analysed_content_length(e.id).await.unwrap(), None);
 }

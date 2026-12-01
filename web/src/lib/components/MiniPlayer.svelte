@@ -7,7 +7,7 @@
   import { isSafeMediaUrl } from '#lib/playerLogic.js';
   import { formatClock } from '#lib/format.js';
   import {
-    durationMatches, markerBoxes, segmentAt, statusLabel, summary, visibleSegments,
+    durationMatches, markerBoxes, segmentAt, statusLabel, statusLed, summary, visibleSegments,
   } from '#lib/segments.js';
   import Cover from './Cover.svelte';
   import SkipPopover from './SkipPopover.svelte';
@@ -27,7 +27,8 @@
   // The sliders' max is player.duration, so the markers line up with the thumb.
   let boxes = $derived(markerBoxes(segs, player.duration));
   let durOk = $derived(durationMatches(player.mediaDuration, player.analysis?.analysed_duration_ms ?? null));
-  let label = $derived(statusLabel(player.analysis, durOk));
+  let label = $derived(statusLabel(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
+  let led = $derived(statusLed(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
   let segSummary = $derived(summary(segs));
   // Same order as `boxes`: segments that will not be skipped are drawn as outlines.
   let off = $derived(segs.map(s => !eligible(s, effectivePrefs())));
@@ -92,6 +93,8 @@
   <!-- Docked bar: above the phone tab bar, at the bottom on desktop -->
   <section aria-label="Player"
     class="fixed inset-x-0 z-40 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] md:bottom-0 bg-panel border-t border-rule shadow-[var(--shadow)]">
+    <!-- The analysis state in words, for screen readers; sighted users get the LED on the skip button. -->
+    <span class="sr-only" aria-live="polite">{label?.text ?? ''}</span>
     <!-- Progress rule -->
     <div class="h-[3px] bg-rule relative" aria-hidden="true">
       {#each boxes as b, i}
@@ -104,7 +107,11 @@
       <!-- Episode: tapping opens the full sheet on phones -->
       <button onclick={() => { expanded = true; }} aria-label="Open player"
         class="md:hidden flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer">
-        <Cover src={ep.imageUrl} title={ep.podcastTitle} size="xs" />
+        <!-- Phones show no skip button in the docked bar, so the status LED sits on the cover. -->
+        <span class="relative shrink-0">
+          <Cover src={ep.imageUrl} title={ep.podcastTitle} size="xs" />
+          {#if led}<span class="status-led status-led-corner status-led-{led}" aria-hidden="true"></span>{/if}
+        </span>
         <span class="min-w-0">
           <span class="block text-sm font-semibold truncate">{ep.title}</span>
           <span class="block text-xs text-ink-2 truncate">{ep.podcastTitle}</span>
@@ -167,10 +174,6 @@
           <button onclick={nextRate} title="Playback speed" aria-label="Playback speed {player.rate}×"
             class="btn btn-secondary btn-sm data w-14">{player.rate}×</button>
           <span class="hidden md:inline-flex"><SkipPopover suffix="desktop" /></span>
-          {#if label}
-            <!-- Shown from 2xl only: below that it starves the seek bar, and the popover repeats it. -->
-            <span class="sr-only 2xl:not-sr-only text-xs text-ink-2 truncate max-w-40" title={label.title} aria-live="polite">{label.text}</span>
-          {/if}
           <div class="flex items-center gap-1">
             <button onclick={() => player.toggleMute()} aria-label={volumeLabel} title={volumeLabel}
               class="btn btn-quiet btn-icon">
@@ -242,9 +245,6 @@
             <div class="flex justify-between text-xs text-ink-2 data mt-1">
               <span>{formatClock(shown)}</span><span>-{formatClock(remaining)}</span>
             </div>
-            {#if label}
-              <p class="text-xs text-ink-2 text-center mt-1" title={label.title} aria-live="polite">{label.text}</p>
-            {/if}
             {#if offer}
               <div class="flex justify-center mt-2">
                 <button onclick={() => player.skipOffered()} class="btn btn-primary btn-sm min-w-6 min-h-6">{offerLabel}</button>

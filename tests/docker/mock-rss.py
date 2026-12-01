@@ -19,6 +19,15 @@ Endpoints:
                    audio-analysis E2E (tests/docker/tests/12_segments.sh).
   /feed/jingle-b, /feed/jingle-c — one episode each, carrying only "spot2".
   /media/jingle-<feed>-<n>.wav — 8 kHz mono 16-bit WAV, 150 s, supports Range.
+  /feed/jingle-dai — 3 episodes with their own intro and outro (no clip shared
+                   with a-c), for the dynamic-ad copy E2E. ep1 has a 20 s clip
+                   spliced in at 60 s (170 s). /media/jingle-dai-<n>.wav answers
+                   302 to /cdn/dai/<n>/a.wav, which serves episode n (WAV,
+                   supports Range and HEAD).
+  /dai/switch    — /cdn/dai/1/a.wav now serves ep1 without that clip and with a
+                   25 s clip spliced in at 100 s (175 s), like a host that changes
+                   its ads. Answers {"switched": true, "duration_ms": 175000}.
+                   /reset undoes it.
   /stats         — JSON counters: how many times each feed was fetched
                    and how many 304s were returned.
   /reset         — Reset counters and dynamic state.
@@ -54,6 +63,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 state = {
     "dynamic_episode_count": 1,
     "repaired_fixed": False,
+    "dai_switched": False,
     "stats": {
         "static_fetched": 0,
         "static_304": 0,
@@ -80,8 +90,26 @@ TONE_SECONDS = 180
 JINGLE_RATE = 8000
 JINGLE_SECONDS = 150.0
 CLIP_SILENCE = 0.4
-CLIP_SECONDS = {"intro": 12.0, "outro": 10.0, "ad": 20.0, "spot2": 16.0}
-CLIP_SEEDS = {"intro": 1001, "outro": 1002, "ad": 1003, "spot2": 1004}
+CLIP_SECONDS = {
+    "intro": 12.0,
+    "outro": 10.0,
+    "ad": 20.0,
+    "spot2": 16.0,
+    "dai_intro": 12.0,
+    "dai_outro": 10.0,
+    "dai_spot": 25.0,
+    "dai_unique": 20.0,
+}
+CLIP_SEEDS = {
+    "intro": 1001,
+    "outro": 1002,
+    "ad": 1003,
+    "spot2": 1004,
+    "dai_intro": 1011,
+    "dai_outro": 1012,
+    "dai_spot": 1013,
+    "dai_unique": 1014,
+}
 # Layout per (feed, episode):
 #   feed a, ep k: leading silence 0.1+0.1k s, then intro [lead, lead+12];
 #                 outro [139.6, 149.6] then 0.4 s of silence;
@@ -89,6 +117,11 @@ CLIP_SEEDS = {"intro": 1001, "outro": 1002, "ad": 1003, "spot2": 1004}
 #                 ep4: spot2 at 80-96 s, no ad.
 #   feed b: spot2 at 30-46 s (programme seed 2001)
 #   feed c: spot2 at 50-66 s (programme seed 2002)
+#   feed dai, ep k: like feed a without the ad, with the clips dai_intro and
+#                 dai_outro (shared by its three episodes only). "splice" inserts
+#                 a clip (the file gets longer): ep1 has dai_unique after 60 s
+#                 (170 s). The host-side switch (/dai/switch) serves ep1 without
+#                 it and with dai_spot after 100 s (175 s).
 JINGLE_EPISODES = {
     ("a", 1): {"seed": 101, "lead": 0.2, "ad": 40.0},
     ("a", 2): {"seed": 102, "lead": 0.3, "ad": 52.0},
@@ -96,9 +129,14 @@ JINGLE_EPISODES = {
     ("a", 4): {"seed": 104, "lead": 0.5, "spot2": 80.0},
     ("b", 1): {"seed": 2001, "spot2": 30.0},
     ("c", 1): {"seed": 2002, "spot2": 50.0},
+    ("dai", 1): {"seed": 301, "lead": 0.2, "clips": "dai", "splice": ("dai_unique", 60.0)},
+    ("dai", 2): {"seed": 302, "lead": 0.2, "clips": "dai"},
+    ("dai", 3): {"seed": 303, "lead": 0.2, "clips": "dai"},
 }
-JINGLE_FEED_TITLES = {"a": "Jingle A", "b": "Jingle B", "c": "Jingle C"}
-JINGLE_FEED_EPISODES = {"a": 4, "b": 1, "c": 1}
+JINGLE_FEED_TITLES = {"a": "Jingle A", "b": "Jingle B", "c": "Jingle C", "dai": "Jingle DAI"}
+JINGLE_FEED_EPISODES = {"a": 4, "b": 1, "c": 1, "dai": 3}
+DAI_SWITCH_SPLICE = ("dai_spot", 100.0)
+DAI_SWITCH_SECONDS = 175
 _jingle_cache = {}
 _jingle_lock = threading.Lock()
 
@@ -130,7 +168,8 @@ def _wav_bytes(samples):
     return buf.getvalue()
 
 
-def make_jingle_wav(feed, n):
+def make_jingle_wav(feed, n, splice=None):
+    """`splice` replaces the episode's own splice: (clip name, at seconds) or None."""
     spec = JINGLE_EPISODES[(feed, n)]
     total = int(JINGLE_SECONDS * JINGLE_RATE)
     rng = random.Random(spec["seed"])
@@ -150,14 +189,20 @@ def make_jingle_wav(feed, n):
     if "lead" in spec:
         lead = spec["lead"]
         out[0 : int(lead * JINGLE_RATE)] = array("h", bytes(2 * int(lead * JINGLE_RATE)))
-        put("intro", lead)
-        put("outro", JINGLE_SECONDS - 0.4 - CLIP_SECONDS["outro"])
+        prefix = spec["clips"] + "_" if "clips" in spec else ""
+        put(prefix + "intro", lead)
+        put(prefix + "outro", JINGLE_SECONDS - 0.4 - CLIP_SECONDS["outro"])
         tail = int((JINGLE_SECONDS - 0.4) * JINGLE_RATE)
         out[tail:total] = array("h", bytes(2 * (total - tail)))
     if "ad" in spec:
         put("ad", spec["ad"])
     if "spot2" in spec:
         put("spot2", spec["spot2"])
+    splice = splice or spec.get("splice")
+    if splice:
+        clip = _clip_samples(splice[0])
+        at = int(splice[1] * JINGLE_RATE)
+        out = out[:at] + clip + out[at:]
     return _wav_bytes(out)
 
 
@@ -166,6 +211,17 @@ def jingle_wav(feed, n):
     with _jingle_lock:
         if key not in _jingle_cache:
             _jingle_cache[key] = make_jingle_wav(feed, n)
+        return _jingle_cache[key]
+
+
+def dai_wav(n, switched):
+    """Episode n of feed dai as the CDN serves it; the switch changes only ep1."""
+    if not (switched and n == 1):
+        return jingle_wav("dai", n)
+    key = ("dai", n, "switched")
+    with _jingle_lock:
+        if key not in _jingle_cache:
+            _jingle_cache[key] = make_jingle_wav("dai", n, splice=DAI_SWITCH_SPLICE)
         return _jingle_cache[key]
 
 
@@ -333,9 +389,13 @@ class MockHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b'{"status":"fixed"}')
-        elif (m := re.fullmatch(r"/feed/jingle-([abc])", self.path)):
+        elif (m := re.fullmatch(r"/feed/jingle-(a|b|c|dai)", self.path)):
             self.handle_jingle_feed(m.group(1))
-        elif (m := re.fullmatch(r"/media/jingle-([abc])-(\d+)\.wav", self.path)) and (
+        elif self.path == "/dai/switch" or re.fullmatch(
+            r"/(media/jingle-dai-|cdn/dai/)(\d+)(\.wav|/a\.wav)", self.path
+        ):
+            self.handle_dai(head=False)
+        elif (m := re.fullmatch(r"/media/jingle-(a|b|c)-(\d+)\.wav", self.path)) and (
             m.group(1), int(m.group(2))
         ) in JINGLE_EPISODES:
             self.handle_jingle_media(m.group(1), int(m.group(2)))
@@ -353,6 +413,40 @@ class MockHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"\x00" * 100)
         else:
             self.send_error(404)
+
+    def do_HEAD(self):
+        # Only the dai routes answer HEAD (rpodder resolves the final URL of an
+        # enclosure with it); every other path keeps the default 501.
+        if re.fullmatch(r"/(media/jingle-dai-|cdn/dai/)(\d+)(\.wav|/a\.wav)", self.path):
+            self.handle_dai(head=True)
+        else:
+            self.send_error(501)
+
+    def handle_dai(self, head):
+        if self.path == "/dai/switch":
+            with state_lock:
+                state["dai_switched"] = True
+            body = json.dumps({"switched": True, "duration_ms": DAI_SWITCH_SECONDS * 1000}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        m = re.fullmatch(r"/(media/jingle-dai-|cdn/dai/)(\d+)(?:\.wav|/a\.wav)", self.path)
+        n = int(m.group(2))
+        if ("dai", n) not in JINGLE_EPISODES:
+            self.send_error(404)
+            return
+        if m.group(1) == "media/jingle-dai-":
+            self.send_response(302)
+            self.send_header("Location", f"/cdn/dai/{n}/a.wav")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        with state_lock:
+            switched = state["dai_switched"]
+        self.serve_wav(dai_wav(n, switched), head=head)
 
     def handle_tone(self):
         self.serve_wav(TONE_WAV)
@@ -375,7 +469,7 @@ class MockHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def serve_wav(self, data):
+    def serve_wav(self, data, head=False):
         size = len(data)
         start, end = 0, size - 1
         m = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", ""))
@@ -398,6 +492,8 @@ class MockHandler(BaseHTTPRequestHandler):
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
         self.end_headers()
+        if head:
+            return
         try:
             self.wfile.write(data[start : end + 1])
         except (BrokenPipeError, ConnectionResetError):
@@ -451,6 +547,7 @@ class MockHandler(BaseHTTPRequestHandler):
         with state_lock:
             state["dynamic_episode_count"] = 1
             state["repaired_fixed"] = False
+            state["dai_switched"] = False
             state["stats"] = {
                 "static_fetched": 0,
                 "static_304": 0,

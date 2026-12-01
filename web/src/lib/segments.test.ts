@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  durationMatches, shouldPoll, skipNote, visibleSegments, segmentAt, markerBoxes, summary, statusLabel,
+  durationMatches, shouldPoll, mismatchKnown, shouldAskCopy, skipNote, visibleSegments, segmentAt, markerBoxes, summary, statusLabel, statusLed,
 } from './segments.ts';
 
 const seg = (kind, start_ms, end_ms) => ({ id: `${kind}${start_ms}`, start_ms, end_ms, kind, confidence: 0.9 });
@@ -77,7 +77,14 @@ test('statusLabel for every status', () => {
     text: 'Learning this podcast', title: 'Segments appear once 3 episodes are analysed',
   });
   assert.equal(statusLabel(resp('done'), null), null);
+  // A mismatch with no copy answer yet: the player is about to ask.
   assert.deepEqual(statusLabel(resp('done'), false), {
+    text: 'Matching markers…', title: 'Checking this copy against the analysed one',
+  });
+  assert.deepEqual(statusLabel(resp('learning'), false), {
+    text: 'Matching markers…', title: 'Checking this copy against the analysed one',
+  });
+  assert.deepEqual(statusLabel(resp('done'), false, false, true), {
     text: 'Markers hidden', title: 'This copy differs from the analysed one',
   });
   assert.deepEqual(statusLabel(resp('done', { segments: [seg('intro', 0, 1)] }), true), {
@@ -99,9 +106,70 @@ test('statusLabel for failures maps reasons to titles', () => {
   assert.equal(t('failed', null).title, "Couldn't analyse this episode");
 });
 
+const copy = (status, reason = null) => ({ status, reason });
+
 test('shouldPoll', () => {
-  for (const s of ['queued', 'running', 'learning']) assert.equal(shouldPoll(s), true);
-  for (const s of ['done', 'failed', 'unsupported', 'disabled']) assert.equal(shouldPoll(s), false);
+  for (const s of ['queued', 'running', 'learning']) assert.equal(shouldPoll(resp(s)), true);
+  for (const s of ['done', 'failed', 'unsupported', 'disabled']) assert.equal(shouldPoll(resp(s)), false);
+  assert.equal(shouldPoll(resp('done', { copy: copy('pending') })), true);
+  assert.equal(shouldPoll(resp('done', { copy: copy('unavailable', 'busy') })), true);
+  assert.equal(shouldPoll(resp('done', { copy: copy('unavailable', 'failed') })), false);
+  assert.equal(shouldPoll(resp('done', { copy: copy('matched') })), false);
+  assert.equal(shouldPoll(resp('done', { copy: null })), false);
+});
+
+test('mismatchKnown truth table', () => {
+  assert.equal(mismatchKnown(null, 130), false);
+  assert.equal(mismatchKnown(resp('done'), 130), true);
+  assert.equal(mismatchKnown(resp('learning'), 130), true);
+  assert.equal(mismatchKnown(resp('done'), 100), false);
+  assert.equal(mismatchKnown(resp('done'), 0), false);
+  assert.equal(mismatchKnown(resp('done', { analysed_duration_ms: null }), 130), false);
+  for (const s of ['queued', 'running', 'failed', 'unsupported', 'disabled']) {
+    assert.equal(mismatchKnown(resp(s), 130), false);
+  }
+});
+
+test('shouldAskCopy truth table', () => {
+  assert.equal(shouldAskCopy(resp('done', { copy: null }), 130, false), true);
+  assert.equal(shouldAskCopy(resp('done', { copy: null }), 130, true), false);
+  assert.equal(shouldAskCopy(resp('done', { copy: null }), 100, false), false);
+  assert.equal(shouldAskCopy(resp('done', { copy: copy('pending') }), 130, false), false);
+  assert.equal(shouldAskCopy(resp('queued', { copy: null }), 130, false), false);
+  assert.equal(shouldAskCopy(null, 130, false), false);
+});
+
+test('statusLabel for copies', () => {
+  const l = (c, stopped = false, st = 'done') => statusLabel(resp(st, { copy: c }), false, stopped);
+  assert.deepEqual(l(copy('pending')), {
+    text: 'Matching markers…', title: 'This copy has different ads; matching it to the analysed one',
+  });
+  assert.deepEqual(l(copy('pending'), true), {
+    text: 'Markers hidden', title: 'Matching this copy is taking long; reopen the episode to try again',
+  });
+  assert.deepEqual(l(copy('pending'), false, 'learning'), {
+    text: 'Matching markers…', title: 'This copy has different ads; matching it to the analysed one',
+  });
+  const titles = {
+    same_copy: "This player measures this file's length differently",
+    different_copy: 'The server got a different copy than this player',
+    rejected_url: "The server couldn't use this player's copy",
+    not_aligned: "This copy doesn't match the analysed one",
+    daily_cap: "Today's analysis limit is reached",
+    busy: 'Too many requests; trying again',
+    failed: 'This copy differs from the analysed one',
+  };
+  for (const [reason, title] of Object.entries(titles)) {
+    assert.deepEqual(l(copy('unavailable', reason)), { text: 'Markers hidden', title });
+  }
+  assert.equal(l(copy('unavailable', null)).title, 'This copy differs from the analysed one');
+  const segs = [seg('intro', 0, 1)];
+  assert.deepEqual(statusLabel(resp('done', { segments: segs, copy: copy('matched') }), true), {
+    text: '1 intro marked', title: 'Recurring segments found by audio analysis, matched to this copy',
+  });
+  assert.deepEqual(statusLabel(resp('done', { copy: copy('pending') }), true), {
+    text: 'No segments', title: 'No recurring jingles or ads found',
+  });
 });
 
 test('skipNote explains why a segment is not skipped', () => {
@@ -109,4 +177,28 @@ test('skipNote explains why a segment is not skipped', () => {
   assert.equal(skipNote(seg('ad', 0, 1), false), 'Not skipped');
   assert.equal(skipNote({ ...seg('ad', 0, 1), suppressed: true }, false), 'Not skipped (reported)');
   assert.equal(skipNote({ ...seg('ad', 0, 1), reported_by_me: true }, false), 'Not skipped (reported)');
+});
+
+test('statusLed: working, hidden, error, or none', () => {
+  const withCopy = (status, reason = null) => resp('done', { copy: copy(status, reason) });
+  assert.equal(statusLed(null, null), null);
+  assert.equal(statusLed(resp('disabled'), null), null);
+  assert.equal(statusLed(resp('queued'), null), 'working');
+  assert.equal(statusLed(resp('running'), null), 'working');
+  assert.equal(statusLed(resp('failed'), null), 'error');
+  assert.equal(statusLed(resp('unsupported'), null), 'error');
+  // Ready, empty or still learning: no LED; the markers (or their absence) speak.
+  assert.equal(statusLed(resp('done'), true), null);
+  assert.equal(statusLed(resp('learning'), true), null);
+  assert.equal(statusLed(resp('done'), null), null);
+  // A mismatch: checking, matching, retrying a full queue, or hidden.
+  assert.equal(statusLed(resp('done'), false), 'working');
+  assert.equal(statusLed(resp('learning'), false), 'working');
+  assert.equal(statusLed(withCopy('pending'), false), 'working');
+  assert.equal(statusLed(withCopy('pending'), false, true), 'hidden');
+  assert.equal(statusLed(withCopy('unavailable', 'busy'), false), 'working');
+  assert.equal(statusLed(withCopy('unavailable', 'different_copy'), false), 'hidden');
+  assert.equal(statusLed(withCopy('matched'), true), null);
+  // Asked, but the answer carried no copy: nothing more will come.
+  assert.equal(statusLed(resp('done'), false, false, true), 'hidden');
 });

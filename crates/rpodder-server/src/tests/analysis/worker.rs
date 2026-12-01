@@ -25,6 +25,7 @@ use rpodder_db::Db;
 use rpodder_feed::{FeedFetcher, MediaFetcher};
 
 use super::super::{TestApp, TestUser};
+use crate::analysis::copy_queue::CopyQueue;
 use crate::analysis::{AnalysisSettings, scheduler, thread::AnalysisThread, worker::Worker};
 use crate::state::AppState;
 
@@ -36,23 +37,23 @@ type Hook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sy
 
 /// One show on the test site: feed `/feed/{slug}.xml`, episode n (1-based,
 /// ep1 the oldest) at `/media/{slug}-ep{n}.wav`.
-struct Show {
-    slug: &'static str,
-    wavs: Vec<Vec<u8>>,
+pub(super) struct Show {
+    pub(super) slug: &'static str,
+    pub(super) wavs: Vec<Vec<u8>>,
 }
 
-fn show(slug: &'static str, episodes: &[FixtureEpisode]) -> Show {
+pub(super) fn show(slug: &'static str, episodes: &[FixtureEpisode]) -> Show {
     Show {
         slug,
         wavs: episodes.iter().map(|e| e.wav.clone()).collect(),
     }
 }
 
-fn media_path(slug: &str, n: usize) -> String {
+pub(super) fn media_path(slug: &str, n: usize) -> String {
     format!("/media/{slug}-ep{n}.wav")
 }
 
-fn rss(base: &str, slug: &str, count: usize) -> String {
+pub(super) fn rss(base: &str, slug: &str, count: usize) -> String {
     let first = Utc::now() - Duration::days(2);
     let items: String = (1..=count)
         .map(|n| {
@@ -111,7 +112,7 @@ async fn serve_site(shows: &[Show], hooks: HashMap<String, Hook>) -> String {
 
 /// Subscribe through the API, read the feed, and return the podcast with its
 /// episode ids (index 0 = ep1).
-async fn publish(
+pub(super) async fn publish(
     app: &TestApp,
     user: &TestUser,
     base: &str,
@@ -144,7 +145,7 @@ async fn publish(
     (podcast, ids)
 }
 
-fn settings(keep: i64, backfill: i64) -> AnalysisSettings {
+pub(super) fn settings(keep: i64, backfill: i64) -> AnalysisSettings {
     AnalysisSettings {
         workers: 1,
         backfill,
@@ -156,18 +157,19 @@ fn settings(keep: i64, backfill: i64) -> AnalysisSettings {
     }
 }
 
-fn worker(db: &Arc<Db>, s: AnalysisSettings) -> Worker {
+pub(super) fn worker(db: &Arc<Db>, s: AnalysisSettings, copies: Arc<CopyQueue>) -> Worker {
     Worker::new(
         db.clone(),
         Arc::new(s),
         MediaFetcher::with_private("rpodder-test", true),
         AnalysisThread::spawn("test-analysis").unwrap(),
         tokio::time::Instant::now(),
+        copies,
     )
 }
 
 /// Run jobs until the queue is empty; returns how many ran.
-async fn drain(w: &Worker) -> usize {
+pub(super) async fn drain(w: &Worker) -> usize {
     let mut n = 0;
     while w.run_once(Utc::now()).await.unwrap() {
         n += 1;
@@ -184,17 +186,17 @@ async fn enqueue(app: &TestApp, podcast: &Podcast, episode_id: Uuid, priority: i
     assert!(inserted);
 }
 
-async fn segments(app: &TestApp, episode_id: Uuid) -> Vec<EpisodeSegment> {
+pub(super) async fn segments(app: &TestApp, episode_id: Uuid) -> Vec<EpisodeSegment> {
     SegmentRepo::list_for_episode(&app.repo(), episode_id)
         .await
         .unwrap()
 }
 
-fn near(ms: i64, seconds: f64) -> bool {
+pub(super) fn near(ms: i64, seconds: f64) -> bool {
     (ms as f64 / 1000.0 - seconds).abs() <= EDGE_TOLERANCE_S
 }
 
-fn has(segs: &[EpisodeSegment], kind: SegmentKind, clip: (f64, f64)) -> bool {
+pub(super) fn has(segs: &[EpisodeSegment], kind: SegmentKind, clip: (f64, f64)) -> bool {
     segs.iter()
         .any(|s| s.kind == kind && near(s.start_ms, clip.0) && near(s.end_ms, clip.1))
 }
@@ -211,7 +213,7 @@ fn describe(segs: &[EpisodeSegment]) -> String {
         .join(", ")
 }
 
-fn assert_has(segs: &[EpisodeSegment], kind: SegmentKind, clip: (f64, f64), what: &str) {
+pub(super) fn assert_has(segs: &[EpisodeSegment], kind: SegmentKind, clip: (f64, f64), what: &str) {
     assert!(
         has(segs, kind, clip),
         "{what}: expected {kind:?} at {clip:?}, got [{}]",
@@ -240,7 +242,7 @@ async fn worker_end_to_end() {
         .await
         .unwrap();
     assert_eq!(queued, 4);
-    let w = worker(&app.db, s);
+    let w = worker(&app.db, s, Arc::new(CopyQueue::default()));
     assert_eq!(drain(&w).await, 4);
 
     let ep1 = segments(&app, ids[0]).await;
@@ -262,6 +264,7 @@ async fn worker_end_to_end() {
     let state = AppState {
         db: app.db.clone(),
         config: Arc::new(serde_json::from_value(json!({})).unwrap()),
+        copies: app.copies.clone(),
     };
     let text = crate::routes::health::metrics(axum::extract::State(state))
         .await
@@ -299,7 +302,7 @@ async fn worker_transient_old_episode() {
         enqueue(&app, &podcast, *id, PRIORITY_NEW).await;
     }
     enqueue(&app, &podcast, ids[0], PRIORITY_BACKFILL).await;
-    let w = worker(&app.db, settings(3, 0));
+    let w = worker(&app.db, settings(3, 0), Arc::new(CopyQueue::default()));
     assert_eq!(drain(&w).await, 4);
 
     let repo = app.repo();
@@ -331,7 +334,7 @@ async fn worker_prune_recomputes_partners() {
     let a = show("a", &eps);
     let base = serve_site(std::slice::from_ref(&a), HashMap::new()).await;
     let (podcast, ids) = publish(&app, &alice, &base, &a, "").await;
-    let w = worker(&app.db, settings(3, 0));
+    let w = worker(&app.db, settings(3, 0), Arc::new(CopyQueue::default()));
 
     enqueue(&app, &podcast, ids[0], PRIORITY_PLAYING).await;
     enqueue(&app, &podcast, ids[1], PRIORITY_NEW).await;
@@ -552,8 +555,8 @@ async fn worker_failure_modes() {
     let (podcast, ids) = podcast_with(&app, &alice, &urls).await;
     let mut small = settings(20, 0);
     small.max_episode_bytes = MIB as u64;
-    let w = worker(&app.db, small);
-    let big = worker(&app.db, settings(20, 0));
+    let w = worker(&app.db, small, Arc::new(CopyQueue::default()));
+    let big = worker(&app.db, settings(20, 0), Arc::new(CopyQueue::default()));
 
     assert_job(
         &run_one(&app, &w, &podcast, ids[0]).await,
@@ -626,7 +629,7 @@ async fn worker_refuses_episode_not_in_feed() {
     let (planted, _) = EpisodeRepo::get_or_create_for_url(&app.repo(), podcast.id, &url)
         .await
         .unwrap();
-    let w = worker(&app.db, settings(20, 0));
+    let w = worker(&app.db, settings(20, 0), Arc::new(CopyQueue::default()));
     let job = run_one(&app, &w, &podcast, planted.id).await;
     assert_job(&job, JobStatus::Unsupported, "not_in_feed");
     assert_eq!(requests.load(Ordering::SeqCst), 0, "the URL was fetched");
@@ -644,7 +647,7 @@ async fn worker_daily_cap_only_priority_one() {
 
     let mut capped = settings(20, 0);
     capped.daily_cap_bytes = Some(1_000);
-    let w = worker(&app.db, capped);
+    let w = worker(&app.db, capped, Arc::new(CopyQueue::default()));
     enqueue(&app, &podcast, ids[0], PRIORITY_BACKFILL).await;
     enqueue(&app, &podcast, ids[1], PRIORITY_PLAYING).await;
     assert!(w.run_once(Utc::now()).await.unwrap());
@@ -670,11 +673,12 @@ async fn worker_daily_cap_only_priority_one() {
         MediaFetcher::with_private("rpodder-test", true),
         AnalysisThread::spawn("test-analysis").unwrap(),
         tokio::time::Instant::now() + std::time::Duration::from_secs(3600),
+        Arc::new(CopyQueue::default()),
     );
     assert!(!early.run_once(Utc::now()).await.unwrap());
     // With no cap and no delay it runs.
     assert!(
-        worker(&app.db, settings(20, 0))
+        worker(&app.db, settings(20, 0), Arc::new(CopyQueue::default()))
             .run_once(Utc::now())
             .await
             .unwrap()
@@ -729,7 +733,7 @@ async fn spot_world(with_private: bool) -> (Vec<Snapshot>, Option<Vec<Snapshot>>
         p_ids = ids;
     }
     enqueue(&app, &pb, b_ids[0], PRIORITY_BACKFILL).await;
-    let w = worker(&app.db, settings(20, 0));
+    let w = worker(&app.db, settings(20, 0), Arc::new(CopyQueue::default()));
     drain(&w).await;
 
     let repo = app.repo();
@@ -788,7 +792,7 @@ async fn worker_purge_during_job_writes_nothing() {
     let hooks = HashMap::from([(media_path("a", 1), hook)]);
     let base = serve_site(std::slice::from_ref(&a), hooks).await;
     let (podcast, ids) = publish(&app, &alice, &base, &a, "").await;
-    let w = worker(&app.db, settings(20, 0));
+    let w = worker(&app.db, settings(20, 0), Arc::new(CopyQueue::default()));
     for id in &ids[1..] {
         enqueue(&app, &podcast, *id, PRIORITY_NEW).await;
     }

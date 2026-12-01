@@ -96,7 +96,7 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/2/me/segments?podcast={url}&episode={url}` | Segments and analysis status for one episode (authenticated) |
+| GET | `/api/2/me/segments?podcast={url}&episode={url}` | Segments and analysis status for one episode (authenticated). Optional `duration_ms`, `copy_url` and `copy_bytes` ask for the segments moved onto the client's own copy of the file |
 | POST | `/api/2/me/segments/report` | Report a segment as wrongly marked: `{"segment_id": "…"}` → `{"reported": true}` (authenticated, idempotent) |
 | DELETE | `/api/2/me/segments/report` | Withdraw your report, same body → `{"reported": false}` |
 | GET | `/api/2/chapters/{username}.json` | Also returns segments as chapters (`Intro`, `Outro`, `Ad`), except ones you reported and suppressed ones; a `POST` that writes them back is ignored |
@@ -114,12 +114,15 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
   "algo_version": 1,
   "segments": [
     {"id": "0193a5c2-7e4f-7a31-9c1d-2b5e8f0a1c44", "start_ms": 800, "end_ms": 12000, "kind": "intro", "confidence": 0.88,
-     "reported_by_me": false, "suppressed": false}
-  ]
+     "reported_by_me": false, "suppressed": false, "reportable": true}
+  ],
+  "copy": null
 }
 ```
 
-`status` is one of `disabled`, `queued`, `running`, `learning`, `done`, `failed`, `unsupported`. `reason` explains `failed` and `unsupported` (for example `not_subscribed`, `not_in_feed`, `not_audio`, `unsupported_format`, `http_403`). `kind` is `intro`, `outro`, `ad` or `unknown`. `reported_by_me` says you reported the segment; `suppressed` says 2 users or an admin did, and then no client should skip it.
+`status` is one of `disabled`, `queued`, `running`, `learning`, `done`, `failed`, `unsupported`. `reason` explains `failed` and `unsupported` (for example `not_subscribed`, `not_in_feed`, `not_audio`, `unsupported_format`, `http_403`). `kind` is `intro`, `outro`, `ad` or `unknown`. `reported_by_me` says you reported the segment; `suppressed` says 2 users or an admin did, and then no client should skip it. `reportable` is `false` for an ad found only in the client's own copy; reporting it answers `404`.
+
+`copy` is `null` unless the request carried a valid `duration_ms` that differs from `analysed_duration_ms` by more than 2 seconds on a finished analysis. Then it is `{"status": …, "reason": …}`: `pending` (queued or being fetched, ask again), `matched` (`analysed_duration_ms` is the copy's duration and the segments are moved onto it, plus copy-only ads) or `unavailable` with a `reason` of `same_copy`, `different_copy`, `rejected_url`, `not_aligned`, `daily_cap`, `failed` or `busy`. `duration_ms` is 1 to 21 600 000 ms, `copy_url` is the final URL of the client's file (at most 2 048 characters), `copy_bytes` its `Content-Length`; invalid values are ignored. See [Episodes API](src/api/episodes.md#copies-with-different-ads).
 
 The report endpoints answer `400` for a body that is not JSON or a malformed `segment_id`, and `404` when analysis is disabled, for an unknown segment, or for a segment of a private-looking feed you don't subscribe to.
 

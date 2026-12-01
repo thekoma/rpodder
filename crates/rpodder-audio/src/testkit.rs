@@ -25,6 +25,9 @@ pub const EPISODE_SECONDS: f64 = 150.0;
 /// Digital silence before and after every clip, seconds.
 pub const CLIP_PAD_SECONDS: f64 = 0.4;
 
+/// Size of the WAV header [`wav_bytes`] writes.
+const WAV_HEADER_BYTES: usize = 44;
+
 const PROGRAMME_STEP_SECONDS: f64 = 0.25;
 const NOTE_SECONDS: f64 = 0.3;
 const PROGRAMME_AMPLITUDE: f64 = 7_000.0;
@@ -144,6 +147,27 @@ pub fn steady_tone(frequency: f64, seconds: f64) -> Vec<i16> {
     (0..seconds_to_samples(seconds))
         .map(|n| to_sample(MELODY_AMPLITUDE * (step * n as f64).sin()))
         .collect()
+}
+
+/// Digital silence (all zero samples), at [`FIXTURE_RATE`].
+pub fn digital_silence(seconds: f64) -> Vec<i16> {
+    vec![0; seconds_to_samples(seconds)]
+}
+
+/// Splices `clip` into a WAV written by [`wav_bytes`] at `at_s` seconds (clamped to the end) and
+/// writes the result back with [`wav_bytes`] at [`FIXTURE_RATE`].
+pub fn insert_clip(wav: &[u8], at_s: f64, clip: &[i16]) -> Vec<u8> {
+    let mut samples: Vec<i16> = wav
+        .get(WAV_HEADER_BYTES..)
+        .unwrap_or_default()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| i16::from_le_bytes(pair))
+        .collect();
+    let at = seconds_to_samples(at_s).min(samples.len());
+    samples.splice(at..at, clip.iter().copied());
+    wav_bytes(&samples, FIXTURE_RATE)
 }
 
 /// Sample index of `seconds` at [`FIXTURE_RATE`].
@@ -380,4 +404,18 @@ pub fn derive_catalog(catalog: &[CatalogEpisode], p: &AlgoParams) -> Vec<Vec<Der
             derive_segments(&input, p)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_clip_splices_samples() {
+        let wav = wav_bytes(&[1, 2, 3, 4], 8_000);
+        let clip = [9, 9];
+        let out = insert_clip(&wav, 2.0 / 8_000.0, &clip);
+        assert_eq!(out, wav_bytes(&[1, 2, 9, 9, 3, 4], 8_000));
+        assert_eq!(digital_silence(0.001), vec![0; 8]);
+    }
 }

@@ -635,24 +635,63 @@ export interface Segment {
   confidence: number;
   reported_by_me?: boolean;
   suppressed?: boolean;
+  /** False for ads found only in this player's copy; the server always sends it. */
+  reportable?: boolean;
 }
 export type AnalysisStatus = 'disabled' | 'learning' | 'queued' | 'running' | 'done' | 'failed' | 'unsupported';
+export type CopyStatus = 'matched' | 'pending' | 'unavailable';
+export interface CopyInfo { status: CopyStatus; reason: string | null }
+export interface CopyProbe { url: string; bytes: number | null }
 export interface SegmentsResponse {
   status: AnalysisStatus;
   reason: string | null;
   analysed_duration_ms: number | null;
   algo_version: number | null;
   segments: Segment[];
+  copy: CopyInfo | null;
 }
 
 /** `null` on any failure (404, network, bad session): the player just shows no markers. */
-export async function getSegments(podcastUrl: string, episodeUrl: string): Promise<SegmentsResponse | null> {
+export async function getSegments(
+  podcastUrl: string,
+  episodeUrl: string,
+  durationS = 0,
+  probe: CopyProbe | null = null,
+): Promise<SegmentsResponse | null> {
   try {
-    const resp = await request(`/api/2/me/segments?podcast=${enc(podcastUrl)}&episode=${enc(episodeUrl)}`);
+    let path = `/api/2/me/segments?podcast=${enc(podcastUrl)}&episode=${enc(episodeUrl)}`;
+    if (Number.isFinite(durationS) && durationS > 0) {
+      path += `&duration_ms=${Math.round(durationS * 1000)}`;
+      if (probe) {
+        path += `&copy_url=${enc(probe.url)}`;
+        if (probe.bytes !== null) path += `&copy_bytes=${probe.bytes}`;
+      }
+    }
+    const resp = await request(path);
     if (!resp.ok) return null;
     return await resp.json();
   } catch {
     return null;
+  }
+}
+
+const PROBE_TIMEOUT_MS = 10_000;
+
+/** HEAD the source the player plays and return the final URL it reached; `null` on any failure. */
+export async function probeCopy(src: string): Promise<CopyProbe | null> {
+  if (typeof location !== 'undefined' && location.protocol === 'https:' && src.startsWith('http:')) return null;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), PROBE_TIMEOUT_MS);
+  try {
+    const r = await fetch(src, {
+      method: 'HEAD', mode: 'cors', credentials: 'omit', redirect: 'follow', cache: 'no-store', signal: ctl.signal,
+    });
+    if (!r.ok) return null;
+    return { url: r.url, bytes: Number(r.headers.get('content-length')) || null };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

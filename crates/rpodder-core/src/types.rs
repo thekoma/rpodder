@@ -664,3 +664,170 @@ mod analysis_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Copies of an episode on hosts with dynamic ad insertion
+// (docs/specs/skip-segments-dai-copies.md)
+// ---------------------------------------------------------------------------
+
+/// Two lengths within this are the same copy length (PRD FR-26).
+pub const COPY_TOLERANCE_MS: i64 = 2_000;
+/// Shortest translated segment; equals `AlgoParams::V1.min_segment_ms`.
+pub const COPY_MIN_SEGMENT_MS: i64 = 5_000;
+/// Longest accepted `duration_ms` (6 h, the decoder's limit).
+pub const MAX_COPY_DURATION_MS: i64 = 21_600_000;
+/// Copies kept per episode; older ones are evicted.
+pub const MAX_COPIES_PER_EPISODE: usize = 4;
+/// Copy requests queued or running; beyond it, `busy`.
+pub const COPY_QUEUE_MAX: usize = 20;
+/// How long an unsuccessful outcome of a server-chosen URL is remembered per
+/// (episode, length).
+pub const COPY_NEGATIVE_TTL_MINUTES: i64 = 60;
+/// Longer `copy_url` values are ignored.
+pub const MAX_COPY_URL_LEN: usize = 2_048;
+/// Confidence of a copy slot in the API; equals `rpodder_audio::segments::SLOT_CONFIDENCE`.
+pub const COPY_SLOT_CONFIDENCE: f32 = 0.95;
+
+/// A stretch both copies share: analysed `[start_ms, end_ms)` plays at copy
+/// time `t + offset_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyPiece {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub offset_ms: i64,
+}
+
+/// A region of the copy the analysed copy does not share (an inserted ad).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopySlot {
+    pub id: Uuid,
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+/// Another copy of an episode, aligned to the analysed copy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EpisodeCopy {
+    pub id: Uuid,
+    pub episode_id: Uuid,
+    pub fingerprint_id: i64,
+    pub duration_ms: i64,
+    pub pieces: Vec<CopyPiece>,
+    /// Analysed-copy time; empty unless the copy was fetched from the own URL.
+    pub primary_slots: Vec<(i64, i64)>,
+    pub copy_slots: Vec<CopySlot>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The copy id is assigned by `store_copy` (UUID v7); slot ids by the caller.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewCopy {
+    pub episode_id: Uuid,
+    pub fingerprint_id: i64,
+    pub duration_ms: i64,
+    pub pieces: Vec<CopyPiece>,
+    pub primary_slots: Vec<(i64, i64)>,
+    pub copy_slots: Vec<CopySlot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredCopy {
+    pub id: Uuid,
+    /// A deleted copy had non-empty `primary_slots`.
+    pub removed_slots: bool,
+}
+
+impl EpisodeCopy {
+    /// `[start_ms, end_ms)` of the analysed copy on this copy's timeline: the
+    /// longest overlap with a single piece (ties: the earlier piece), moved by
+    /// its offset and clamped to `[0, self.duration_ms]`. `None` when nothing
+    /// overlaps or the result is shorter than `min_ms`.
+    pub fn translate(&self, start_ms: i64, end_ms: i64, min_ms: i64) -> Option<(i64, i64)> {
+        let mut best: Option<(i64, i64, i64)> = None; // (overlap, from, to) in analysed time
+        let mut best_offset = 0;
+        for p in &self.pieces {
+            let from = start_ms.max(p.start_ms);
+            let to = end_ms.min(p.end_ms);
+            let overlap = to - from;
+            if overlap > 0 && best.is_none_or(|(o, _, _)| overlap > o) {
+                best = Some((overlap, from, to));
+                best_offset = p.offset_ms;
+            }
+        }
+        let (_, from, to) = best?;
+        let start = (from + best_offset).clamp(0, self.duration_ms);
+        let end = (to + best_offset).clamp(0, self.duration_ms);
+        (end - start >= min_ms && end > start).then_some((start, end))
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    fn copy(duration_ms: i64, pieces: &[(i64, i64, i64)]) -> EpisodeCopy {
+        EpisodeCopy {
+            id: Uuid::nil(),
+            episode_id: Uuid::nil(),
+            fingerprint_id: 1,
+            duration_ms,
+            pieces: pieces
+                .iter()
+                .map(|&(start_ms, end_ms, offset_ms)| CopyPiece {
+                    start_ms,
+                    end_ms,
+                    offset_ms,
+                })
+                .collect(),
+            primary_slots: Vec::new(),
+            copy_slots: Vec::new(),
+            created_at: DateTime::<Utc>::default(),
+        }
+    }
+
+    #[test]
+    fn translate_inside_piece() {
+        let c = copy(175_000, &[(0, 60_000, 0), (60_000, 150_000, 25_000)]);
+        assert_eq!(c.translate(10_000, 20_000, 5_000), Some((10_000, 20_000)));
+        assert_eq!(
+            c.translate(100_000, 110_000, 5_000),
+            Some((125_000, 135_000))
+        );
+    }
+
+    #[test]
+    fn translate_longest_overlap() {
+        // 50 s..70 s: 10 s in the first piece, 10 s in the second (tie: earlier piece).
+        let c = copy(175_000, &[(0, 60_000, 0), (60_000, 150_000, 25_000)]);
+        assert_eq!(c.translate(50_000, 70_000, 5_000), Some((50_000, 60_000)));
+        // 40 s..70 s: 20 s in the first piece beats 10 s in the second.
+        assert_eq!(c.translate(40_000, 70_000, 5_000), Some((40_000, 60_000)));
+        // 55 s..90 s: 5 s versus 30 s.
+        assert_eq!(c.translate(55_000, 90_000, 5_000), Some((85_000, 115_000)));
+    }
+
+    #[test]
+    fn translate_too_short() {
+        let c = copy(150_000, &[(0, 60_000, 0)]);
+        // Only 4 s of the segment lies in the piece.
+        assert_eq!(c.translate(56_000, 70_000, 5_000), None);
+        assert_eq!(c.translate(56_000, 70_000, 4_000), Some((56_000, 60_000)));
+    }
+
+    #[test]
+    fn translate_clamps_to_duration() {
+        let c = copy(100_000, &[(0, 150_000, -10_000)]);
+        // Start would be negative.
+        assert_eq!(c.translate(5_000, 30_000, 5_000), Some((0, 20_000)));
+        // End passes the copy's duration.
+        assert_eq!(c.translate(95_000, 120_000, 5_000), Some((85_000, 100_000)));
+    }
+
+    #[test]
+    fn translate_no_overlap_is_none() {
+        let c = copy(175_000, &[(0, 60_000, 0), (90_000, 150_000, 25_000)]);
+        assert_eq!(c.translate(60_000, 90_000, 5_000), None);
+        assert_eq!(c.translate(70_000, 80_000, 0), None);
+        assert_eq!(copy(10_000, &[]).translate(0, 5_000, 1_000), None);
+    }
+}

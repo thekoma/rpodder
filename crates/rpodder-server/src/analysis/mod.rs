@@ -36,10 +36,13 @@ macro_rules! with_repo {
     };
 }
 
+pub mod copy_queue;
 pub mod limiter;
 pub mod metrics;
 pub mod scheduler;
 
+#[cfg(feature = "audio-analysis")]
+mod copies;
 #[cfg(feature = "audio-analysis")]
 pub mod pipeline;
 #[cfg(feature = "audio-analysis")]
@@ -191,6 +194,7 @@ fn take_pending() -> Vec<Uuid> {
 pub async fn start(
     db: std::sync::Arc<rpodder_db::Db>,
     settings: AnalysisSettings,
+    copies: std::sync::Arc<copy_queue::CopyQueue>,
 ) -> anyhow::Result<()> {
     use rpodder_core::repo::AnalysisRepo;
     use std::sync::Arc;
@@ -211,7 +215,14 @@ pub async fn start(
     for n in 0..settings.workers {
         let thread = thread::AnalysisThread::spawn(&format!("rpodder-analysis-{n}"))?;
         let fetcher = rpodder_feed::MediaFetcher::new(&rpodder_feed::analysis_user_agent());
-        let worker = worker::Worker::new(db.clone(), shared.clone(), fetcher, thread, start_at);
+        let worker = worker::Worker::new(
+            db.clone(),
+            shared.clone(),
+            fetcher,
+            thread,
+            start_at,
+            copies.clone(),
+        );
         tokio::spawn(worker.run());
     }
 

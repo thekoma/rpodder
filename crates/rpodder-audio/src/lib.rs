@@ -4,6 +4,7 @@
 //! Every public item is also re-exported at the crate root.
 
 pub mod blob;
+pub mod copies;
 pub mod decode;
 pub mod matching;
 pub mod segments;

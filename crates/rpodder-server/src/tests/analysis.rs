@@ -5,6 +5,8 @@
 //! tests that need it on are left out.
 #![cfg_attr(not(feature = "audio-analysis"), allow(unused_imports, dead_code))]
 
+#[cfg(feature = "audio-analysis")]
+mod copies;
 mod reports;
 #[cfg(feature = "audio-analysis")]
 mod worker;
@@ -176,7 +178,7 @@ async fn segments_disabled_by_config() {
     assert_eq!(
         body,
         json!({"status": "disabled", "reason": null, "analysed_duration_ms": null,
-               "algo_version": null, "segments": []})
+               "algo_version": null, "segments": [], "copy": null})
     );
 }
 

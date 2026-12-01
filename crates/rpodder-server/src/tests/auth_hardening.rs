@@ -478,6 +478,7 @@ async fn basic_login_opens_a_session_while_the_credentials_hold() {
     let state = crate::state::AppState {
         db: app.db.clone(),
         config: std::sync::Arc::new(serde_json::from_value(json!({})).unwrap()),
+        copies: app.copies.clone(),
     };
     let refused = crate::routes::auth::login(
         axum::extract::State(state),
