@@ -168,7 +168,8 @@
             class="btn btn-secondary btn-sm data w-14">{player.rate}×</button>
           <span class="hidden md:inline-flex"><SkipPopover suffix="desktop" /></span>
           {#if label}
-            <span class="hidden md:inline text-xs text-ink-2 truncate max-w-40" title={label.title} aria-live="polite">{label.text}</span>
+            <!-- Shown from 2xl only: below that it starves the seek bar, and the popover repeats it. -->
+            <span class="sr-only 2xl:not-sr-only text-xs text-ink-2 truncate max-w-40" title={label.title} aria-live="polite">{label.text}</span>
           {/if}
           <div class="flex items-center gap-1">
             <button onclick={() => player.toggleMute()} aria-label={volumeLabel} title={volumeLabel}
