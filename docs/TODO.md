@@ -233,6 +233,7 @@ Goal: browser-based UI for managing subscriptions, discovering podcasts, and adm
 - [x] Admin panel: stats dashboard (users, devices, subscriptions, podcasts, episode actions)
 - [x] Admin panel: set/reset password per user
 - [x] Admin panel: send password reset email
+- [ ] Audio-analysis settings (daily caps, workers, rates…) stored in the DB and editable from `/admin`, with env/TOML as the default. To do after the ad-detection check with transcripts.
 
 ### 5.6 Password Management
 - [x] `POST /api/2/me/password` — change own password (SSO-friendly: old_password optional)

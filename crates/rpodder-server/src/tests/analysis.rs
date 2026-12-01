@@ -8,6 +8,7 @@
 #[cfg(feature = "audio-analysis")]
 mod copies;
 mod reports;
+mod requests;
 #[cfg(feature = "audio-analysis")]
 mod worker;
 
@@ -23,7 +24,7 @@ use rpodder_core::repo::{
     UserRepo,
 };
 use rpodder_core::types::{
-    AnalysisJob, Device, DeviceType, Episode, EpisodeSegment, JobOutcome, JobStatus,
+    AnalysisJob, Device, DeviceType, Episode, EpisodeSegment, JobOrigin, JobOutcome, JobStatus,
     NewFingerprint, PRIORITY_BACKFILL, PRIORITY_LOW, PRIORITY_PLAYING, Podcast, SegmentKind,
 };
 
@@ -145,7 +146,7 @@ fn settings() -> AnalysisSettings {
 async fn claim_and_finish(app: &TestApp, status: JobStatus, reason: &str) -> AnalysisJob {
     let repo = app.repo();
     let now = Utc::now();
-    let job = AnalysisRepo::claim_next(&repo, now, now + Duration::minutes(45), 4)
+    let job = AnalysisRepo::claim_next(&repo, now, now + Duration::minutes(45), PRIORITY_LOW, &[])
         .await
         .unwrap()
         .expect("a queued job");
@@ -256,11 +257,16 @@ async fn segments_enqueues_priority_one_and_starts_backfill() {
         .await
         .expect("job for the played episode");
     assert_eq!(first.priority, PRIORITY_PLAYING);
+    assert_eq!(
+        (first.origin, first.requested_by),
+        (JobOrigin::Playing, None)
+    );
     assert_eq!(first.sort_rank, 0);
     assert_eq!(first.status, JobStatus::Queued);
     for e in &eps[2..] {
         let backfill = job(&app, e.id).await.expect("backfill job");
         assert_eq!(backfill.priority, PRIORITY_BACKFILL);
+        assert_eq!(backfill.origin, JobOrigin::Backfill);
         assert_eq!(backfill.sort_rank, 1, "sort_rank = subscribers");
     }
     assert!(job(&app, eps[1].id).await.is_none());
@@ -712,7 +718,7 @@ async fn admin_analysis_requires_admin() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"], cfg!(feature = "audio-analysis"));
     assert_eq!(body["workers"], 1);
-    assert_eq!(body["daily_cap_bytes"], 2048i64 * 1024 * 1024);
+    assert_eq!(body["daily_cap_bytes"], Value::Null);
     assert_eq!(body["queued"], 0);
     assert_eq!(body["bytes_today"], 0);
     assert_eq!(body["recent_errors"], json!([]));
@@ -738,9 +744,18 @@ async fn admin_reanalyse_and_purge() {
     let eps = episodes(&app, &p, 3).await;
     let now = Utc::now();
     for e in &eps[..2] {
-        AnalysisRepo::enqueue(&repo, e.id, p.id, PRIORITY_BACKFILL, 0, now)
-            .await
-            .unwrap();
+        AnalysisRepo::enqueue(
+            &repo,
+            e.id,
+            p.id,
+            PRIORITY_BACKFILL,
+            0,
+            JobOrigin::Backfill,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
     }
     claim_and_finish(&app, JobStatus::Failed, "http_404").await;
     claim_and_finish(&app, JobStatus::Unsupported, "not_audio").await;
@@ -898,10 +913,11 @@ async fn ensure_tops_up_failed_backfill() {
     let now = Utc::now();
     let mut failed = None;
     for _ in 0..3 {
-        let job = AnalysisRepo::claim_next(&repo, now, now + Duration::minutes(45), 4)
-            .await
-            .unwrap()
-            .unwrap();
+        let job =
+            AnalysisRepo::claim_next(&repo, now, now + Duration::minutes(45), PRIORITY_LOW, &[])
+                .await
+                .unwrap()
+                .unwrap();
         let outcome = if failed.is_none() {
             failed = Some(job.episode_id);
             JobOutcome {

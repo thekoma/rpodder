@@ -19,6 +19,7 @@ Endpoints:
                    audio-analysis E2E (tests/docker/tests/12_segments.sh).
   /feed/jingle-b, /feed/jingle-c — one episode each, carrying only "spot2".
   /media/jingle-<feed>-<n>.wav — 8 kHz mono 16-bit WAV, 150 s, supports Range.
+  /feed/jingle-req — 6 episodes (ep1 oldest) of 150 s for 13_analysis_requests.sh.
   /feed/jingle-dai — 3 episodes with their own intro and outro (no clip shared
                    with a-c), for the dynamic-ad copy E2E. ep1 has a 20 s clip
                    spliced in at 60 s (170 s). /media/jingle-dai-<n>.wav answers
@@ -117,6 +118,9 @@ CLIP_SEEDS = {
 #                 ep4: spot2 at 80-96 s, no ad.
 #   feed b: spot2 at 30-46 s (programme seed 2001)
 #   feed c: spot2 at 50-66 s (programme seed 2002)
+#   feed req, ep 1-6 (analysis on request): like feed a, 150 s (2.4 MB, over the
+#                 1 MiB per-user cap of the E2E run); ads at 40/52/31 s in ep1-3,
+#                 spot2 at 80 s in ep4, ads at 45 s and 60 s in ep5 and ep6.
 #   feed dai, ep k: like feed a without the ad, with the clips dai_intro and
 #                 dai_outro (shared by its three episodes only). "splice" inserts
 #                 a clip (the file gets longer): ep1 has dai_unique after 60 s
@@ -132,9 +136,15 @@ JINGLE_EPISODES = {
     ("dai", 1): {"seed": 301, "lead": 0.2, "clips": "dai", "splice": ("dai_unique", 60.0)},
     ("dai", 2): {"seed": 302, "lead": 0.2, "clips": "dai"},
     ("dai", 3): {"seed": 303, "lead": 0.2, "clips": "dai"},
+    ("req", 1): {"seed": 401, "lead": 0.2, "ad": 40.0},
+    ("req", 2): {"seed": 402, "lead": 0.3, "ad": 52.0},
+    ("req", 3): {"seed": 403, "lead": 0.4, "ad": 31.0},
+    ("req", 4): {"seed": 404, "lead": 0.5, "spot2": 80.0},
+    ("req", 5): {"seed": 405, "lead": 0.3, "ad": 45.0},
+    ("req", 6): {"seed": 406, "lead": 0.4, "ad": 60.0},
 }
-JINGLE_FEED_TITLES = {"a": "Jingle A", "b": "Jingle B", "c": "Jingle C", "dai": "Jingle DAI"}
-JINGLE_FEED_EPISODES = {"a": 4, "b": 1, "c": 1, "dai": 3}
+JINGLE_FEED_TITLES = {"a": "Jingle A", "b": "Jingle B", "c": "Jingle C", "dai": "Jingle DAI", "req": "Jingle Requests"}
+JINGLE_FEED_EPISODES = {"a": 4, "b": 1, "c": 1, "dai": 3, "req": 6}
 DAI_SWITCH_SPLICE = ("dai_spot", 100.0)
 DAI_SWITCH_SECONDS = 175
 _jingle_cache = {}
@@ -389,13 +399,13 @@ class MockHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b'{"status":"fixed"}')
-        elif (m := re.fullmatch(r"/feed/jingle-(a|b|c|dai)", self.path)):
+        elif (m := re.fullmatch(r"/feed/jingle-(a|b|c|dai|req)", self.path)):
             self.handle_jingle_feed(m.group(1))
         elif self.path == "/dai/switch" or re.fullmatch(
             r"/(media/jingle-dai-|cdn/dai/)(\d+)(\.wav|/a\.wav)", self.path
         ):
             self.handle_dai(head=False)
-        elif (m := re.fullmatch(r"/media/jingle-(a|b|c)-(\d+)\.wav", self.path)) and (
+        elif (m := re.fullmatch(r"/media/jingle-(a|b|c|req)-(\d+)\.wav", self.path)) and (
             m.group(1), int(m.group(2))
         ) in JINGLE_EPISODES:
             self.handle_jingle_media(m.group(1), int(m.group(2)))

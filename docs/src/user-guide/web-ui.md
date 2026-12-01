@@ -74,6 +74,29 @@ If an episode can't play (the file is missing, or it is only available over plai
 
 Only one browser tab plays at a time: starting playback in another tab pauses the first.
 
+### Analysing episodes from the podcast page
+
+On a podcast you subscribe to, each episode that has an audio file has a **⋯** button. It opens a small menu:
+
+- **Analyse** looks for recurring segments in this episode now, instead of waiting until you play it.
+- **Analyse this and the next 5** does the same for this episode and the five dated episodes that follow it in the feed, which usually are the five rows above it. Episodes without a date, or that your apps know about but the feed doesn't list, are skipped.
+
+**Analyse** is greyed out, with the reason as its label, when the episode is already analysed or in the queue, or can't be analysed. **Analyse this and the next 5** stays available in those cases, because the later episodes may still need it. Analysis needs a few episodes to compare, so on a podcast you have just subscribed to the first results take a while.
+
+Every episode with an analysis state shows a small mark after its date. Hover it for the full text.
+
+| Mark | Meaning |
+|------|---------|
+| Breathing brass dot | Queued for analysis, or being analysed. The page refreshes by itself every 15 seconds for up to 15 minutes |
+| Hollow ring | Waiting: your daily analysis budget, or the server's daily download budget, is used up. The text says when it resumes (midnight UTC) |
+| Scissors with a number | Analysed; that many recurring segments were found. Scissors with 0 means none were found |
+| Scissors with a dash | Analysed, but the podcast needs 3 analysed episodes before it shows segments |
+| Small red square | Analysis failed or the episode can't be analysed (for example an unsupported format) |
+
+After you choose an entry, a message tells you what happened: "Analysis requested for 6 episodes", "Already in the analysis queue", "Already analysed", "Queued for after 02:00: your daily analysis budget is used up", "This episode can't be analysed", or an error such as "You already have 20 episodes waiting for analysis". You can have 20 episodes waiting at a time. Results are shared: everyone on the server who follows the podcast gets the markers, and nobody sees who asked.
+
+Tip: for an old episode, use **Analyse this and the next 5**. An episode is compared with its neighbours in time, so a show whose jingle changed over the years finds the old jingle only when episodes from the same period are analysed too.
+
 ### Segment markers
 
 When audio analysis is on, the player can show **skip markers for recurring segments**: audio that comes back in episode after episode of the same podcast, such as an intro or outro jingle or a repeated sponsor read. Markers are drawn on the seek bar and along the thin progress line of the compact bar:

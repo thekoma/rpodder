@@ -12,7 +12,48 @@ The feature is on by default and can be turned off with `RPODDER_AUDIO_ANALYSIS_
 4. Once a podcast has three analysed episodes, segments are derived and stored. Until then the player shows "Learning this podcast".
 5. Opening an episode in the web player moves it to the front of the queue, so the episode you are listening to is analysed first (limited to 10 such requests per user per hour).
 
-Only the fingerprints (about 365 KB per audio hour on SQLite) and the segment times are kept, for the newest 20 episodes of each podcast.
+Users can also ask for an episode to be analysed from the podcast page; see [Requests from the podcast page](#requests-from-the-podcast-page).
+
+Only the fingerprints (about 365 KB per audio hour on SQLite) and the segment times are kept; see [Fingerprints of old episodes](#fingerprints-of-old-episodes) for how many.
+
+## Requests from the podcast page
+
+Any user subscribed to a podcast can open the **⋯** menu of an episode on its page and choose **Analyse**, or **Analyse this and the next 5**. This is how a back catalogue gets analysed: rpodder never sweeps old episodes on its own.
+
+- The clicked episode is queued at priority 2 ("soon"). It starts at once, even before the start delay after a boot has passed. The next five dated episodes of the feed are queued at priority 4, in publication order, ahead of automatic backfill. Episodes that already have a job are left alone, and a request never promotes someone else's job.
+- A user can have at most 20 requested jobs waiting. Beyond that the request is refused with a message, and nothing is queued.
+- **Per-user daily cap**: `RPODDER_ANALYSIS_USER_DAILY_MB` (no cap by default: `-1`; `0` also means no cap) limits what one user's requests download per UTC day. A job that is over the cap isn't refused: it stays queued and no worker claims it until the UTC day changes, and the episode row says when it resumes. The instance cap (`RPODDER_ANALYSIS_DAILY_MB`) is checked first and holds every job except the one being played. If someone plays an episode that a capped user requested, it runs at once and the bytes are still charged to the requester.
+- The per-user count is kept in memory, so a restart resets it. The instance cap still holds, and it is the real defence.
+- Unsubscribing from a podcast that nobody else follows removes its queued jobs, requested ones included.
+
+Fairness: one user can put up to 20 jobs ahead of new episodes, and several users can use up the instance cap before new-episode analysis gets a turn; that analysis then waits for the next UTC day. Both daily caps are off by default, which suits a household or a small group of friends. On a larger or shared instance, set `RPODDER_ANALYSIS_USER_DAILY_MB` and `RPODDER_ANALYSIS_DAILY_MB` (for example 512 and 2048).
+
+### Priorities and origins
+
+Each job records why it exists (its origin). Workers claim the lowest priority number first, and within a priority the higher rank, then the oldest.
+
+| Priority | Name | Origin | Created when |
+|----------|------|--------|--------------|
+| 1 | playing | `playing` | A listener opens the episode in the web player |
+| 2 | soon | `request` | A user clicked **Analyse** or **Analyse this and the next 5** (the clicked episode) |
+| 3 | new | `new` | The feed updater finds a new episode |
+| 4 | backfill | `backfill`, `request`, `requeue` | A podcast enters analysis or is topped up; the "next 5" of a request; an admin re-analysis |
+| 5 | low | `requeue`, `playing` | Re-analysis after the analysis method changes; opening an episode beyond the hourly limit of 10 |
+
+Only requested jobs count against the per-user cap. Before the start delay after a boot has passed, only priorities 1 and 2 run. When the instance cap is reached, only priority 1 runs.
+
+## Fingerprints of old episodes
+
+An analysed episode keeps its fingerprint, so back-catalogue episodes can be used for later comparisons. Per podcast:
+
+- the newest `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` fingerprints (20 by default) are always kept;
+- older ones are kept too, up to 200, and removed once nothing has used them for 20 days. A fingerprint counts as used when it is loaded as a comparison candidate, or when a [copy request](#copies-with-different-ads) needs it. Plays don't count;
+- a cleanup runs every 30 minutes with the scheduler's full pass;
+- an episode is compared with its `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` neighbours nearest by release date, not with the whole set, so an old episode is compared with its own era. Cost per analysis stays about what it was with 20 episodes.
+
+At most 200 fingerprints is about 53 MB per podcast, reached only for podcasts whose back catalogue users dig into. Cleanup doesn't recompute segments of the neighbours: they stay as last derived until a neighbour is analysed again.
+
+A single old episode requested on its own is compared with the fingerprints nearest in date that exist, which may be years newer, so a jingle that changed in between may not be found. Use **Analyse this and the next 5** on old episodes, so they get neighbours from their own period.
 
 ## Copies with different ads
 
@@ -46,9 +87,9 @@ These are estimates for a Raspberry Pi 4 with SQLite; the Pi benchmark is still 
 - **Memory**: under 10 MB for decoding, plus about 116 KB per fingerprint compared.
 - **Network**: one download per episode, at most 2 MB/s per transfer and 2 GB per UTC day by default. Once the daily cap is reached, only the episode someone is playing is analysed until midnight UTC. The cap is checked when a worker claims a job, so with N workers it can be exceeded by up to N episodes (one episode with the default single worker).
 - **Backfill**: when a podcast enters analysis, 3 episodes are queued; later ones are queued as they are published. If some of them fail, up to 3 more are tried so the podcast does not stay in "learning" forever.
-- **Startup**: background analysis waits 10 seconds plus a random delay of up to 60 minutes after boot. Analysis of an episode being played starts at once.
+- **Startup**: background analysis waits 10 seconds plus a random delay of up to 60 minutes after boot. Analysis of an episode being played, and of an episode a user requested, starts at once.
 
-On a small machine, leave `RPODDER_ANALYSIS_WORKERS` at 1. On a large PostgreSQL instance with many podcasts, the daily cap is the main brake: lower `RPODDER_ANALYSIS_DAILY_MB`, or turn the feature off.
+On a small machine, leave `RPODDER_ANALYSIS_WORKERS` at 1. On a large PostgreSQL instance with many podcasts, the daily cap is the main brake: set `RPODDER_ANALYSIS_DAILY_MB` (off by default), or turn the feature off.
 
 ## Configuration
 
@@ -57,8 +98,9 @@ On a small machine, leave `RPODDER_ANALYSIS_WORKERS` at 1. On a large PostgreSQL
 | `RPODDER_AUDIO_ANALYSIS_ENABLED` | `true` | Instance switch |
 | `RPODDER_ANALYSIS_WORKERS` | `1` | Concurrent downloads and decodes (1 to 8) |
 | `RPODDER_ANALYSIS_BACKFILL_EPISODES` | `3` | Newest episodes queued when a podcast enters analysis |
-| `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` | `20` | Fingerprints kept per podcast (minimum 3) |
-| `RPODDER_ANALYSIS_DAILY_MB` | `2048` | Daily download cap, UTC day (`0` = no cap) |
+| `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` | `20` | Newest fingerprints always kept per podcast, and neighbours each episode is compared with (minimum 3) |
+| `RPODDER_ANALYSIS_DAILY_MB` | `-1` | Daily download cap, UTC day (`-1` or `0` = no cap) |
+| `RPODDER_ANALYSIS_USER_DAILY_MB` | `-1` | Daily download cap per user for analyses that user requested (`-1` or `0` = no cap) |
 | `RPODDER_ANALYSIS_MAX_RATE_KB` | `2048` | Rate per transfer in KB/s (`0` = no limit) |
 | `RPODDER_ANALYSIS_MAX_EPISODE_MB` | `512` | Give up on larger episodes |
 | `RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES` | `60` | Random start delay after boot |
@@ -98,11 +140,45 @@ rpodder analysis purge [--podcast URL]           # delete segments, fingerprints
 
 `reanalyse` and `purge` talk to the database directly, so they work whether or not the server is running. A running server picks the queued work up within about a minute. Purging does not recompute the segments other podcasts derived from the purged evidence; those are refreshed as those podcasts are analysed again.
 
+## Metrics
+
+With the metrics server on, these series describe analysis (see [Configuration](../getting-started/configuration.md#metrics)):
+
+- `rpodder_analysis_episodes_total{result,origin}`: finished jobs. `result` is `done`, `failed` or `unsupported`; `origin` is `playing`, `request`, `new`, `backfill` or `requeue`.
+- `rpodder_analysis_bytes_total{origin}`: bytes downloaded. `origin` is one of the five above, or `copy` for copy requests.
+- `rpodder_analysis_requests_total{result}`: calls to the request endpoint. `result` is `queued`, `deferred` (queued, but held by a cap), `already`, `unsupported` or `limited` (refused because 20 requested jobs were waiting). A `deferred` share above a few percent says a cap is too low.
+- `rpodder_analysis_jobs{status}` and `rpodder_segments{kind}` are unchanged.
+
+Series that used to have no labels now have them: `sum(rpodder_analysis_episodes_total)` and `sum(rpodder_analysis_bytes_total)` give the old values. No user is ever a label.
+
+### Wasted analyses
+
+To see how much requested analysis nobody listens to, count requested jobs that finished in a period and whose episode has had no play action since (substitute the dates; run it after the period plus a month has passed). Works on SQLite and PostgreSQL:
+
+```sql
+SELECT COUNT(*) AS analyses,
+       SUM(CASE WHEN NOT EXISTS (
+             SELECT 1 FROM episode_actions a
+              WHERE a.episode_id = j.episode_id
+                AND a.action = 'play'
+                AND a.timestamp >= j.updated_at
+           ) THEN 1 ELSE 0 END) AS never_played
+  FROM analysis_jobs j
+ WHERE j.status = 'done'
+   AND j.origin = 'request'
+   AND j.updated_at >= '2026-12-01'
+   AND j.updated_at <  '2026-12-31';
+```
+
+## Publisher limits
+
+rpodder has no per-host download limit. The default is one worker, so a publisher sees one download at a time from an instance. When a host answers `429` or a `5xx`, the job is retried after 10, 30 and then 90 minutes, then marked failed. A `403` (for example a publisher blocking the bot) is final: the episode is marked failed with no retry, and only an admin re-analysis queues it again. A user who requests an episode that failed earlier is told so and nothing is queued.
+
 ## Privacy
 
 - **Private feeds** (URLs with access tokens) are analysed, for their subscribers only. Their segments are shown only to subscribed users, and their fingerprints are never used as evidence for any other podcast, so one person's paid subscription can't influence what others see.
 - **No audio is stored**, cached or served. The player still plays the publisher's file directly.
-- **Logs** carry ids and reason codes, not feed or episode URLs. Request logs record the path of a request but no longer its query string.
+- **Requests** are shared: everyone sees that an episode is analysed, never who asked. The user who requested a job is kept only while it waits, and is never returned by the API. **Logs** carry ids and reason codes, not feed or episode URLs. Request logs record the path of a request but no longer its query string.
 - **The User-Agent** `rpodder-skipbot/<version> (+https://github.com/thekoma/rpodder/blob/main/docs/bot.md)` identifies the traffic and carries no user or server identifier. [docs/bot.md](https://github.com/thekoma/rpodder/blob/main/docs/bot.md) tells publishers what is fetched and how to opt out (block the User-Agent; a `403` ends analysis of that episode with no retry).
 - With `RPODDER_ALLOW_PRIVATE_FEEDS=true`, analysis reaches only enclosures of subscribed feeds, the same reach as the feed fetcher. By default, downloads to loopback, private and link-local addresses are refused.
 

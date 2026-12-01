@@ -156,8 +156,9 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_AUDIO_ANALYSIS_ENABLED` | `true` | Instance switch for recurring-segment analysis (needs the `audio-analysis` Cargo feature, on by default) |
 | `RPODDER_ANALYSIS_WORKERS` | `1` | Concurrent downloads and decodes (1-8) |
 | `RPODDER_ANALYSIS_BACKFILL_EPISODES` | `3` | Newest analysable episodes queued when a podcast enters analysis |
-| `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` | `20` | Fingerprints kept per podcast (minimum 3) |
-| `RPODDER_ANALYSIS_DAILY_MB` | `2048` | Daily download cap in MB (UTC day); `0` = no cap |
+| `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` | `20` | Newest fingerprints always kept per podcast, and how many neighbours each episode is compared with (minimum 3) |
+| `RPODDER_ANALYSIS_DAILY_MB` | `-1` | Daily download cap in MB (UTC day); `-1` or `0` = no cap |
+| `RPODDER_ANALYSIS_USER_DAILY_MB` | `-1` | Daily download cap per user, in MB, for analyses that user requested (UTC day, counted in memory); `-1` or `0` = no cap |
 | `RPODDER_ANALYSIS_MAX_RATE_KB` | `2048` | Per-transfer download rate in KB/s; `0` = no limit |
 | `RPODDER_ANALYSIS_MAX_EPISODE_MB` | `512` | Abort an episode download above this size |
 | `RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES` | `60` | Background analysis starts 10 s plus a random 0..N minutes after startup |

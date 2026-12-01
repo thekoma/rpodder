@@ -48,7 +48,7 @@ API specification: https://gpoddernet.readthedocs.io/en/latest/api/
 | GET | `/api/2/tag/{tag}/{count}.json` | Podcasts for a tag | TODO |
 | GET | `/api/2/data/podcast.json` | Podcast metadata | TODO |
 | GET | `/api/2/data/episode.json` | Episode metadata | TODO |
-| GET | `/api/2/data/podcast/episodes.json` | Episodes of a podcast; each has a `has_segments` boolean (see Recurring segments) | Done |
+| GET | `/api/2/data/podcast/episodes.json` | Episodes of a podcast; each has a `has_segments` boolean and, for subscribed callers with a session, an `analysis` object (see Recurring segments) | Done |
 | GET | `/suggestions/{count}.{format}` | Podcast suggestions for user | TODO |
 
 ## Phase 3 — Advanced Features
@@ -99,6 +99,7 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
 | GET | `/api/2/me/segments?podcast={url}&episode={url}` | Segments and analysis status for one episode (authenticated). Optional `duration_ms`, `copy_url` and `copy_bytes` ask for the segments moved onto the client's own copy of the file |
 | POST | `/api/2/me/segments/report` | Report a segment as wrongly marked: `{"segment_id": "…"}` → `{"reported": true}` (authenticated, idempotent) |
 | DELETE | `/api/2/me/segments/report` | Withdraw your report, same body → `{"reported": false}` |
+| POST | `/api/2/me/analysis/requests` | Queue an episode (and up to 5 following ones) for analysis: `{"podcast": "…", "episode": "…", "following": 0..5}` → `{"result": "queued\|already\|unsupported", "queued": n, "deferred": null\|{"reason", "resumes_at"}}` (authenticated, subscribed; `400`, `403`, `404`, `429` when 20 requested jobs already wait) |
 | GET | `/api/2/chapters/{username}.json` | Also returns segments as chapters (`Intro`, `Outro`, `Ad`), except ones you reported and suppressed ones; a `POST` that writes them back is ignored |
 | GET | `/api/admin/analysis` | Admin: queue, segment and download statistics, and the 10 most recently reported segments |
 | POST | `/api/admin/analysis/reanalyse?podcast={url}` | Admin: queue episodes again (all podcasts without `podcast`) |

@@ -87,10 +87,11 @@ assert_json_len() {
 
 # Poll until a condition is met (max 60s, incremental backoff: 1,2,3,4...)
 # Usage: wait_until "label" command_that_returns_0_on_success
+# Limit in seconds: WAIT_UNTIL_MAX (default 60), e.g. `WAIT_UNTIL_MAX=360 wait_until ...`.
 wait_until() {
   local label="$1"; shift
   local elapsed=0 delay=1
-  while [ $elapsed -lt 60 ]; do
+  while [ $elapsed -lt "${WAIT_UNTIL_MAX:-60}" ]; do
     if "$@" 2>/dev/null; then return 0; fi
     sleep "$delay"
     elapsed=$((elapsed + delay))

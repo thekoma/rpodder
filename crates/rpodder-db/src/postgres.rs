@@ -993,7 +993,7 @@ impl repo::EpisodeRepo for PgRepo {
             "SELECT id, podcast_id, guid, title, description, link,
                     released, duration, filesize, mimetype, content_hash, created_at, updated_at
              FROM episodes WHERE podcast_id = $1
-             ORDER BY released DESC NULLS LAST
+             ORDER BY released DESC NULLS LAST, created_at DESC, id DESC
              LIMIT $2 OFFSET $3",
         )
         .bind(podcast_id)

@@ -26,6 +26,47 @@ pub(crate) fn parse_job_status(
     })
 }
 
+/// A job's stored `origin`. Rows written before migration 009 (or by an old
+/// binary) have none and count as `Requeue`, with a warning.
+pub(crate) fn parse_job_origin(
+    origin: Option<&str>,
+    episode_id: uuid::Uuid,
+) -> rpodder_core::types::JobOrigin {
+    use rpodder_core::types::JobOrigin;
+    match origin.and_then(JobOrigin::parse) {
+        Some(o) => o,
+        None => {
+            tracing::warn!(%episode_id, origin = ?origin, "analysis job without a known origin; counted as requeue");
+            JobOrigin::Requeue
+        }
+    }
+}
+
+/// A job's stored `requested_by`; an unparsable value counts as none (the
+/// column has no foreign key and is only matched against the in-memory budget).
+pub(crate) fn parse_requested_by(
+    requested_by: Option<&str>,
+    episode_id: uuid::Uuid,
+) -> Option<uuid::Uuid> {
+    let raw = requested_by?;
+    match raw.parse() {
+        Ok(id) => Some(id),
+        Err(_) => {
+            tracing::warn!(%episode_id, "analysis job with an unparsable requested_by; ignored");
+            None
+        }
+    }
+}
+
+/// Whether a job outcome ends the job, so its requester is cleared.
+pub(crate) fn outcome_is_terminal(status: rpodder_core::types::JobStatus) -> bool {
+    use rpodder_core::types::JobStatus;
+    matches!(
+        status,
+        JobStatus::Done | JobStatus::Failed | JobStatus::Unsupported
+    )
+}
+
 pub(crate) fn parse_segment_kind(
     s: &str,
 ) -> rpodder_core::repo::Result<rpodder_core::types::SegmentKind> {
@@ -283,6 +324,10 @@ const MIGRATIONS: &[Migration] = migrations![
     "006_audio_analysis",
     "007_segment_reports",
     "008_segment_copies",
+    "009_analysis_jobs_origin",
+    "010_analysis_jobs_requested_by",
+    "011_fingerprints_last_used",
+    "012_analysis_requests_backfill",
 ];
 
 /// Database backend, determined from the connection URL.
@@ -456,6 +501,173 @@ mod tests {
             .unwrap();
             assert!(has_admin, "is_admin column should exist after migration");
         }
+    }
+
+    /// A database with every migration before 009 and the rows of an older
+    /// release: one podcast, four episodes with jobs at the old priorities
+    /// 1 to 4, and one fingerprint. Returns the pool and the episode ids in
+    /// priority order.
+    async fn sqlite_before_009() -> (sqlx::SqlitePool, Vec<String>) {
+        use crate::sqlite::uuid_str;
+        use crate::sqlite_analysis::ts;
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let Db::Sqlite(pool) = db else {
+            unreachable!("sqlite URL")
+        };
+        for m in MIGRATIONS.iter().filter(|m| m.name < "009") {
+            sqlx::raw_sql(m.sqlite).execute(&pool).await.unwrap();
+        }
+        let now = ts(chrono::Utc::now());
+        let podcast = uuid_str(&uuid::Uuid::now_v7());
+        sqlx::query("INSERT INTO podcasts (id) VALUES (?)")
+            .bind(&podcast)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut episodes = Vec::new();
+        for priority in 1..=4 {
+            let episode = uuid_str(&uuid::Uuid::now_v7());
+            sqlx::query("INSERT INTO episodes (id, podcast_id) VALUES (?, ?)")
+                .bind(&episode)
+                .bind(&podcast)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO analysis_jobs
+                     (episode_id, podcast_id, status, priority, not_before, enqueued_at, updated_at)
+                 VALUES (?, ?, 'queued', ?, ?, ?, ?)",
+            )
+            .bind(&episode)
+            .bind(&podcast)
+            .bind(priority)
+            .bind(&now)
+            .bind(&now)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+            episodes.push(episode);
+        }
+        sqlx::query(
+            "INSERT INTO episode_fingerprints
+                 (episode_id, podcast_id, algo_version, duration_ms, fingerprint, energy, analysed_at)
+             VALUES (?, ?, 1, 1000, x'00', x'00', ?)",
+        )
+        .bind(&episodes[0])
+        .bind(&podcast)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        (pool, episodes)
+    }
+
+    /// (priority, origin) of the given episodes' jobs, in order.
+    async fn sqlite_jobs(pool: &sqlx::SqlitePool, episodes: &[String]) -> Vec<(i64, String)> {
+        let mut out = Vec::new();
+        for episode in episodes {
+            let row: (i64, Option<String>) =
+                sqlx::query_as("SELECT priority, origin FROM analysis_jobs WHERE episode_id = ?")
+                    .bind(episode)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            out.push((row.0, row.1.unwrap_or_default()));
+        }
+        out
+    }
+
+    async fn sqlite_has_column(pool: &sqlx::SqlitePool, table: &str, column: &str) -> bool {
+        sqlx::query_scalar("SELECT COUNT(*) > 0 FROM pragma_table_info(?) WHERE name = ?")
+            .bind(table)
+            .bind(column)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    fn shifted() -> Vec<(i64, String)> {
+        [(1, "playing"), (3, "new"), (4, "backfill"), (5, "requeue")]
+            .into_iter()
+            .map(|(p, o)| (p, o.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn migrations_shift_priorities_once() {
+        let (pool, episodes) = sqlite_before_009().await;
+        let db = Db::Sqlite(pool.clone());
+        db.migrate().await.unwrap();
+        db.migrate().await.unwrap();
+
+        assert_eq!(sqlite_jobs(&pool, &episodes).await, shifted());
+        let (analysed_at, last_used_at): (String, Option<String>) = sqlx::query_as(
+            "SELECT analysed_at, last_used_at FROM episode_fingerprints WHERE episode_id = ?",
+        )
+        .bind(&episodes[0])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(last_used_at, Some(analysed_at));
+        let requested: Option<String> =
+            sqlx::query_scalar("SELECT requested_by FROM analysis_jobs WHERE episode_id = ?")
+                .bind(&episodes[1])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(requested, None);
+    }
+
+    #[tokio::test]
+    async fn migrations_down_then_up() {
+        let (pool, episodes) = sqlite_before_009().await;
+        let db = Db::Sqlite(pool.clone());
+        db.migrate().await.unwrap();
+        assert_eq!(sqlite_jobs(&pool, &episodes).await, shifted());
+
+        for down in [
+            include_str!("../../../migrations/sqlite/012_analysis_requests_backfill.down.sql"),
+            include_str!("../../../migrations/sqlite/011_fingerprints_last_used.down.sql"),
+            include_str!("../../../migrations/sqlite/010_analysis_jobs_requested_by.down.sql"),
+            include_str!("../../../migrations/sqlite/009_analysis_jobs_origin.down.sql"),
+        ] {
+            sqlx::raw_sql(down).execute(&pool).await.unwrap();
+        }
+        for (table, column) in [
+            ("analysis_jobs", "origin"),
+            ("analysis_jobs", "requested_by"),
+            ("episode_fingerprints", "last_used_at"),
+        ] {
+            assert!(
+                !sqlite_has_column(&pool, table, column).await,
+                "{column} dropped"
+            );
+        }
+        let priorities: Vec<i64> =
+            sqlx::query_scalar("SELECT priority FROM analysis_jobs ORDER BY priority")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(priorities, vec![1, 2, 3, 4], "back to the old scale");
+
+        db.migrate().await.unwrap();
+        for (table, column) in [
+            ("analysis_jobs", "origin"),
+            ("analysis_jobs", "requested_by"),
+            ("episode_fingerprints", "last_used_at"),
+        ] {
+            assert!(
+                sqlite_has_column(&pool, table, column).await,
+                "{column} added again"
+            );
+        }
+        assert_eq!(
+            sqlite_jobs(&pool, &episodes).await,
+            shifted(),
+            "shifted once"
+        );
     }
 
     #[tokio::test]

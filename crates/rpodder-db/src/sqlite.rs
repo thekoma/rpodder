@@ -1086,7 +1086,7 @@ impl repo::EpisodeRepo for SqliteRepo {
             "SELECT id, podcast_id, guid, title, description, link,
                     released, duration, filesize, mimetype, content_hash, created_at, updated_at
              FROM episodes WHERE podcast_id = ?
-             ORDER BY released DESC
+             ORDER BY released DESC, created_at DESC, id DESC
              LIMIT ? OFFSET ?",
         )
         .bind(uuid_str(&podcast_id))

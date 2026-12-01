@@ -426,12 +426,15 @@ pub trait FavoriteRepo: Send + Sync {
 pub trait AnalysisRepo: Send + Sync {
     // --- queue ---
     /// Insert a queued job unless the episode already has one. True if inserted.
+    #[allow(clippy::too_many_arguments)]
     fn enqueue(
         &self,
         episode_id: Uuid,
         podcast_id: Uuid,
         priority: i16,
         sort_rank: i64,
+        origin: JobOrigin,
+        requested_by: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> impl std::future::Future<Output = Result<bool>> + Send;
     /// Lower a queued job's priority number to `priority` if it is higher.
@@ -444,11 +447,14 @@ pub trait AnalysisRepo: Send + Sync {
     /// become failed/`crashed`; then claim the best queued (not_before <= now)
     /// or expired running job with priority <= `max_priority` (order priority,
     /// sort_rank DESC, enqueued_at), setting running, the lease, attempts + 1.
+    /// Jobs charged to a user in `excluded_users` are skipped unless they are
+    /// at `PRIORITY_PLAYING`.
     fn claim_next(
         &self,
         now: DateTime<Utc>,
         lease_until: DateTime<Utc>,
         max_priority: i16,
+        excluded_users: &[Uuid],
     ) -> impl std::future::Future<Output = Result<Option<AnalysisJob>>> + Send;
     /// Extend the lease while still running with this attempts token.
     fn renew_lease(
@@ -490,6 +496,16 @@ pub trait AnalysisRepo: Send + Sync {
         version: i16,
         now: DateTime<Utc>,
     ) -> impl std::future::Future<Output = Result<u64>> + Send;
+    /// The given episodes' jobs (absent ones are missing).
+    fn jobs_for_episodes(
+        &self,
+        episode_ids: &[Uuid],
+    ) -> impl std::future::Future<Output = Result<Vec<AnalysisJob>>> + Send;
+    /// Queued jobs charged to `user_id`.
+    fn queued_requests_for(
+        &self,
+        user_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<i64>> + Send;
     fn queued_or_running_for_podcast(
         &self,
         podcast_id: Uuid,
@@ -522,6 +538,14 @@ pub trait AnalysisRepo: Send + Sync {
     /// Newest episodes first ((released IS NULL), released DESC, created_at
     /// DESC) with their primary URL. `created_after`: only episodes created
     /// after it. `without_job`: only episodes that have no job.
+    /// Dated feed episodes newer than `episode_id` in the newest order, nearest
+    /// first, with their primary URL; empty when `episode_id` is undated.
+    fn episodes_after(
+        &self,
+        podcast_id: Uuid,
+        episode_id: Uuid,
+        limit: i64,
+    ) -> impl std::future::Future<Output = Result<Vec<EpisodeCandidate>>> + Send;
     fn episode_candidates(
         &self,
         podcast_id: Uuid,
@@ -533,13 +557,20 @@ pub trait AnalysisRepo: Send + Sync {
     fn drop_queued_for_unsubscribed(&self)
     -> impl std::future::Future<Output = Result<u64>> + Send;
     // --- fingerprints ---
-    /// Retained fingerprints of the podcast whose episode sorts newer than
-    /// `episode_id` (same order as `episode_candidates`).
-    fn newer_retained_count(
+    /// The `limit` retained fingerprints of the podcast nearest by release date
+    /// to `episode_id` (excluding its own); newest first when it is undated.
+    fn peer_fingerprints(
         &self,
         podcast_id: Uuid,
         episode_id: Uuid,
-    ) -> impl std::future::Future<Output = Result<i64>> + Send;
+        limit: i64,
+    ) -> impl std::future::Future<Output = Result<Vec<FingerprintMeta>>> + Send;
+    /// Set `last_used_at = now` on these fingerprints.
+    fn touch_fingerprints(
+        &self,
+        ids: &[i64],
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// One transaction: `Ok(None)` unless the job is still running with
     /// `claimed_attempts`; else replace the episode's fingerprint (cascading
     /// its postings and matches), insert this one and its postings.
@@ -577,12 +608,17 @@ pub trait AnalysisRepo: Send + Sync {
         &self,
         fp_id: i64,
     ) -> impl std::future::Future<Output = Result<Vec<MatchView>>> + Send;
-    /// One transaction: keep the newest `keep` fingerprints of the podcast.
+    /// One transaction, within each podcast (`podcast_id`, or every podcast
+    /// when `None`): keep the newest `keep` fingerprints by release order, and
+    /// of the others the `max - keep` most recently used; delete the rest, and
+    /// any outside the newest `keep` last used before `unused_before`.
     /// Returns (deleted ids, surviving fingerprints that were matched with them).
     fn prune_fingerprints(
         &self,
-        podcast_id: Uuid,
+        podcast_id: Option<Uuid>,
         keep: i64,
+        max: i64,
+        unused_before: DateTime<Utc>,
     ) -> impl std::future::Future<Output = Result<(Vec<i64>, Vec<i64>)>> + Send;
     // --- admin ---
     fn stats(
@@ -618,11 +654,11 @@ pub trait SegmentRepo: Send + Sync {
         &self,
         episode_id: Uuid,
     ) -> impl std::future::Future<Output = Result<Vec<EpisodeSegment>>> + Send;
-    /// The given episodes that have at least one segment of any kind.
-    fn episodes_with_segments(
+    /// Segment counts of the given episodes (episodes without any are absent).
+    fn segment_counts(
         &self,
         episode_ids: &[Uuid],
-    ) -> impl std::future::Future<Output = Result<std::collections::HashSet<Uuid>>> + Send;
+    ) -> impl std::future::Future<Output = Result<HashMap<Uuid, i64>>> + Send;
     /// Retained fingerprints of the podcast (the learning gate).
     fn analysed_count(
         &self,

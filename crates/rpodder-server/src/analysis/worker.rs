@@ -22,8 +22,9 @@ use rpodder_audio::time::{ALGO_VERSION, items_for_ms};
 use rpodder_core::error::AppError;
 use rpodder_core::repo::{AnalysisRepo, CopyRepo, EpisodeRepo, PodcastRepo, SegmentRepo};
 use rpodder_core::types::{
-    AnalysisJob, EpisodeSegment, FingerprintMatch, FingerprintMeta, JobOutcome, JobStatus,
-    MatchView, NewFingerprint, PRIORITY_LOW, PRIORITY_PLAYING, SegmentKind, is_analysable,
+    AnalysisJob, EpisodeSegment, FingerprintMatch, FingerprintMeta, JobOrigin, JobOutcome,
+    JobStatus, MatchView, NewFingerprint, PRIORITY_LOW, PRIORITY_PLAYING, PRIORITY_SOON,
+    SegmentKind, is_analysable,
 };
 use rpodder_db::Db;
 use rpodder_feed::MediaFetcher;
@@ -32,7 +33,10 @@ use super::copies;
 use super::copy_queue::CopyQueue;
 use super::pipeline::{Downloaded, PipelineError, download_and_fingerprint};
 use super::thread::AnalysisThread;
-use super::{AnalysisSettings, MATCH_LOCK, from_feed, metrics, podcast_is_private};
+use super::{
+    AnalysisSettings, FINGERPRINT_UNUSED_DAYS, MATCH_LOCK, MAX_FINGERPRINTS_PER_PODCAST, budget,
+    from_feed, metrics, podcast_is_private,
+};
 
 const P: AlgoParams = AlgoParams::V1;
 const LEASE_MINUTES: i64 = 45;
@@ -207,9 +211,16 @@ impl Worker {
             metrics::record_copy_result(result);
             return Ok(true);
         }
-        let max_priority = self.max_priority(now.date_naive()).await?;
+        let today = now.date_naive();
+        let max_priority = self.max_priority(today).await?;
+        // Jobs charged to a user over their daily cap wait for the next day.
+        let excluded = self
+            .s
+            .user_cap_bytes
+            .map(|cap| budget::over_cap(today, cap))
+            .unwrap_or_default();
         let claimed = with_repo!(&*self.db, |repo| {
-            AnalysisRepo::claim_next(&repo, now, now + lease(), max_priority).await
+            AnalysisRepo::claim_next(&repo, now, now + lease(), max_priority, &excluded).await
         })?;
         let Some(job) = claimed else {
             return Ok(false);
@@ -217,6 +228,7 @@ impl Worker {
         debug!(
             episode_id = %job.episode_id,
             priority = job.priority,
+            origin = job.origin.as_str(),
             attempts = job.attempts,
             "analysis job claimed"
         );
@@ -251,20 +263,19 @@ impl Worker {
         }
     }
 
-    /// Only the episode being played is analysed before the start delay and
-    /// once the daily cap is reached.
+    /// The highest priority number this worker may claim now (see
+    /// [`claim_ceiling`]).
     async fn max_priority(&self, today: NaiveDate) -> Result<i16, AppError> {
-        if tokio::time::Instant::now() < self.start_at {
-            return Ok(PRIORITY_PLAYING);
-        }
-        if let Some(cap) = self.s.daily_cap_bytes {
-            let used = with_repo!(&*self.db, |repo| AnalysisRepo::usage_for(&repo, today)
-                .await)?;
-            if used >= cap {
-                return Ok(PRIORITY_PLAYING);
+        let before_start = tokio::time::Instant::now() < self.start_at;
+        let capped = match self.s.daily_cap_bytes {
+            Some(cap) => {
+                with_repo!(&*self.db, |repo| AnalysisRepo::usage_for(&repo, today)
+                    .await)?
+                    >= cap
             }
-        }
-        Ok(PRIORITY_LOW)
+            None => false,
+        };
+        Ok(claim_ceiling(before_start, capped))
     }
 
     async fn process(&self, job: &AnalysisJob, clock: &Clock) -> anyhow::Result<()> {
@@ -279,7 +290,8 @@ impl Worker {
             &self.s,
         )
         .await;
-        self.account(&downloaded, clock).await?;
+        self.account(&downloaded, Some(job.origin), job.requested_by, clock)
+            .await?;
         let Downloaded {
             result,
             content_length,
@@ -374,11 +386,23 @@ impl Worker {
         }))
     }
 
-    pub(super) async fn account(&self, d: &Downloaded, clock: &Clock) -> Result<(), AppError> {
-        metrics::add_bytes(d.bytes);
+    /// Count a download: the bytes metric by `origin` (`None`: a copy
+    /// request), the instance's daily usage, and the requester's budget when
+    /// the origin is charged.
+    pub(super) async fn account(
+        &self,
+        d: &Downloaded,
+        origin: Option<JobOrigin>,
+        requested_by: Option<Uuid>,
+        clock: &Clock,
+    ) -> Result<(), AppError> {
+        metrics::add_bytes(d.bytes, origin);
         metrics::add_cpu(d.cpu);
         if d.bytes > 0 {
             let today = clock.now().date_naive();
+            if let (Some(user), true) = (requested_by, origin.is_some_and(JobOrigin::charged)) {
+                budget::add(user, today, d.bytes);
+            }
             with_repo!(&*self.db, |repo| AnalysisRepo::add_usage(
                 &repo, today, d.bytes
             )
@@ -398,7 +422,7 @@ impl Worker {
             AnalysisRepo::finish_job(&repo, job.episode_id, job.attempts, &outcome, now).await
         })?;
         if applied {
-            metrics::record_result(outcome.status);
+            metrics::record_result(outcome.status, job.origin);
         }
         info!(
             episode_id = %job.episode_id,
@@ -423,27 +447,17 @@ impl Worker {
         clock: &Clock,
     ) -> Result<Option<i64>, StepError> {
         let _guard = MATCH_LOCK.lock().await;
-        let db = &*self.db;
-        let newer = with_repo!(db, |repo| {
-            AnalysisRepo::newer_retained_count(&repo, target.podcast_id, target.episode_id).await
-        })?;
         let own = Arc::new(own);
         let postings = sample_postings(&own.fingerprint, &own.energy, &P);
-        let candidates = self.load_candidates(target, &postings).await?;
+        let candidates = self.load_candidates(target, &postings, clock).await?;
+        let peers: Vec<i64> = candidates
+            .iter()
+            .filter(|c| matches!(c.pairing, Pairing::Same))
+            .map(|c| c.other.meta.id)
+            .collect();
         let pairs = self.run_matching(own.clone(), candidates).await?;
 
-        if newer >= self.s.keep {
-            // Older than every retained episode: segments only, stored nothing else.
-            let current = with_repo!(db, |repo| {
-                AnalysisRepo::job_is_current(&repo, job.episode_id, job.attempts).await
-            })?;
-            if !current {
-                return Ok(None);
-            }
-            self.derive_transient(target, &own, &pairs, clock).await?;
-            return Ok(Some(own.duration_ms));
-        }
-
+        // Every analysed episode is stored, old ones included.
         let Some((fp_id, private)) = self
             .store_and_link(job, target, &own, &postings, &pairs, meta, clock)
             .await?
@@ -453,7 +467,7 @@ impl Worker {
         // The new fingerprint may change what a failed copy request would see.
         self.copies.forget(target.episode_id);
         let affected = self
-            .affected_after_prune(target, fp_id, private, &pairs)
+            .affected_after_prune(target, fp_id, private, &peers, &pairs, clock)
             .await?;
         self.recompute(&affected, clock).await?;
         Ok(Some(own.duration_ms))
@@ -503,25 +517,33 @@ impl Worker {
         Ok(Some((fp_id, private)))
     }
 
-    /// Prune the podcast to `keep` fingerprints and return the fingerprints
-    /// whose segments must be recomputed: the podcast's retained ones, the
-    /// cross-matched ones (unless the new one is private) and the partners
-    /// of the pruned ones, minus the pruned ones.
+    /// Prune the podcast (the newest `keep` stay, then the most recently
+    /// used up to [`MAX_FINGERPRINTS_PER_PODCAST`]; unused for
+    /// [`FINGERPRINT_UNUSED_DAYS`] goes) and return the fingerprints whose
+    /// segments must be recomputed: the new one, its same-podcast `peers`, the
+    /// cross-matched ones (unless the new one is private) and the partners of
+    /// the pruned ones, minus the pruned ones.
     async fn affected_after_prune(
         &self,
         target: &Target,
         fp_id: i64,
         private: bool,
+        peers: &[i64],
         pairs: &[PairRuns],
+        clock: &Clock,
     ) -> Result<BTreeSet<i64>, AppError> {
-        let db = &*self.db;
-        let (deleted, partners) = with_repo!(db, |repo| {
-            AnalysisRepo::prune_fingerprints(&repo, target.podcast_id, self.s.keep).await
+        let unused_before = clock.now() - chrono::Duration::days(FINGERPRINT_UNUSED_DAYS);
+        let (deleted, partners) = with_repo!(&*self.db, |repo| {
+            AnalysisRepo::prune_fingerprints(
+                &repo,
+                Some(target.podcast_id),
+                self.s.keep,
+                MAX_FINGERPRINTS_PER_PODCAST,
+                unused_before,
+            )
+            .await
         })?;
-        let retained = with_repo!(db, |repo| {
-            AnalysisRepo::fingerprints_for_podcast(&repo, target.podcast_id).await
-        })?;
-        let mut affected: BTreeSet<i64> = retained.iter().map(|m| m.id).collect();
+        let mut affected: BTreeSet<i64> = peers.iter().copied().collect();
         affected.insert(fp_id);
         if !private {
             // A private fingerprint never changes what other podcasts show.
@@ -539,20 +561,39 @@ impl Worker {
         Ok(affected)
     }
 
-    /// The podcast's other retained fingerprints, plus the cross-podcast
-    /// candidates the new episode's postings point at.
+    /// The `keep` retained fingerprints of the podcast nearest by release
+    /// date (its peers), plus the cross-podcast candidates the new episode's
+    /// postings point at. Every loaded fingerprint counts as used.
     async fn load_candidates(
         &self,
         target: &Target,
         postings: &[(u32, u32)],
+        clock: &Clock,
     ) -> Result<Vec<Candidate>, AppError> {
-        let db = &*self.db;
         let mut loaded: HashMap<i64, Arc<Other>> = HashMap::new();
-        let mut out = Vec::new();
-        let metas = with_repo!(db, |repo| {
-            AnalysisRepo::fingerprints_for_podcast(&repo, target.podcast_id).await
+        let mut out = self.load_peers(target, &mut loaded).await?;
+        out.extend(self.load_cross(target, postings, &mut loaded).await?);
+        let ids: Vec<i64> = loaded.keys().copied().collect();
+        if !ids.is_empty() {
+            let now = clock.now();
+            with_repo!(&*self.db, |repo| {
+                AnalysisRepo::touch_fingerprints(&repo, &ids, now).await
+            })?;
+        }
+        Ok(out)
+    }
+
+    async fn load_peers(
+        &self,
+        target: &Target,
+        loaded: &mut HashMap<i64, Arc<Other>>,
+    ) -> Result<Vec<Candidate>, AppError> {
+        let keep = self.s.keep;
+        let metas = with_repo!(&*self.db, |repo| {
+            AnalysisRepo::peer_fingerprints(&repo, target.podcast_id, target.episode_id, keep).await
         })?;
-        for meta in metas.iter().filter(|m| m.episode_id != target.episode_id) {
+        let mut out = Vec::new();
+        for meta in &metas {
             if let Some(other) = self.load_other(meta.id).await? {
                 loaded.insert(meta.id, other.clone());
                 out.push(Candidate {
@@ -561,7 +602,19 @@ impl Worker {
                 });
             }
         }
+        Ok(out)
+    }
 
+    /// Cross-podcast candidates, as before: other podcasts' fingerprints the
+    /// postings point at.
+    async fn load_cross(
+        &self,
+        target: &Target,
+        postings: &[(u32, u32)],
+        loaded: &mut HashMap<i64, Arc<Other>>,
+    ) -> Result<Vec<Candidate>, AppError> {
+        let db = &*self.db;
+        let mut out = Vec::new();
         let keys: Vec<i64> = postings
             .iter()
             .map(|(key, _)| i64::from(*key))
@@ -656,59 +709,16 @@ impl Worker {
         Ok(pairs)
     }
 
-    /// Segments of an episode older than every retained one, from the
-    /// in-memory runs; no fingerprint, postings or matches are stored.
-    async fn derive_transient(
-        &self,
-        target: &Target,
-        own: &Own,
-        pairs: &[PairRuns],
-        clock: &Clock,
-    ) -> Result<(), StepError> {
-        let own_private = podcast_is_private(&self.db, target.podcast_id).await?;
-        let evidence: Vec<Evidence> = pairs
-            .iter()
-            .filter(|p| {
-                // X17, as in `evidence_for`: a non-private episode ignores cross
-                // evidence from private fingerprints (not left to lookup_postings).
-                let cross = p.other.meta.podcast_id != target.podcast_id;
-                !(cross && p.other.meta.private && !own_private)
-            })
-            .flat_map(|p| {
-                let meta = &p.other.meta;
-                p.runs.iter().map(move |r| Evidence {
-                    start: r.a_start,
-                    end: r.a_end,
-                    other_episode: meta.episode_id,
-                    other_podcast: meta.podcast_id,
-                    cross: meta.podcast_id != target.podcast_id,
-                })
-            })
-            .collect();
-        let analysed = with_repo!(&*self.db, |repo| {
-            SegmentRepo::analysed_count(&repo, target.podcast_id).await
-        })?;
-        let job = DeriveJob {
-            episode_id: target.episode_id,
-            slots: Vec::new(),
-            item_count: own.fingerprint.len(),
-            duration_ms: own.duration_ms,
-            energy: own.energy.clone(),
-            evidence,
-            podcast_episode_count: usize::try_from(analysed + 1).unwrap_or(0),
-        };
-        self.derive_and_write(vec![job], clock).await
-    }
-
     /// Re-derive the segments of every fingerprint in `affected` from its
-    /// stored matches.
+    /// stored matches with its peers (the `keep` nearest by release date) and
+    /// with other podcasts. The jingle share is taken over the peers.
     pub(super) async fn recompute(
         &self,
         affected: &BTreeSet<i64>,
         clock: &Clock,
     ) -> Result<(), StepError> {
         let db = &*self.db;
-        let mut counts: HashMap<Uuid, usize> = HashMap::new();
+        let keep = self.s.keep;
         let mut jobs = Vec::new();
         for &fp_id in affected {
             let data = with_repo!(db, |repo| AnalysisRepo::load_fingerprint(&repo, fp_id)
@@ -717,17 +727,11 @@ impl Worker {
                 continue;
             };
             let views = with_repo!(db, |repo| AnalysisRepo::matches_for(&repo, fp_id).await)?;
-            let podcast_id = data.meta.podcast_id;
-            let count = match counts.get(&podcast_id) {
-                Some(n) => *n,
-                None => {
-                    let n = with_repo!(db, |repo| SegmentRepo::analysed_count(&repo, podcast_id)
-                        .await)?;
-                    let n = usize::try_from(n).unwrap_or(0);
-                    counts.insert(podcast_id, n);
-                    n
-                }
-            };
+            let (podcast_id, episode_id) = (data.meta.podcast_id, data.meta.episode_id);
+            let peers = with_repo!(db, |repo| {
+                AnalysisRepo::peer_fingerprints(&repo, podcast_id, episode_id, keep).await
+            })?;
+            let peer_episodes: HashSet<Uuid> = peers.iter().map(|m| m.episode_id).collect();
             let slots = with_repo!(db, |repo| CopyRepo::primary_slots(
                 &repo,
                 data.meta.episode_id
@@ -738,12 +742,25 @@ impl Worker {
                 slots,
                 item_count: data.fingerprint.len() / 4,
                 duration_ms: data.meta.duration_ms,
-                evidence: evidence_for(&data.meta, &views),
+                evidence: peer_evidence(&data.meta, &views, &peer_episodes),
                 energy: data.energy,
-                podcast_episode_count: count,
+                podcast_episode_count: peers.len() + 1,
             });
         }
         self.derive_and_write(jobs, clock).await
+    }
+
+    /// [`Self::recompute`] for tests, with the current time.
+    #[cfg(test)]
+    pub(crate) async fn recompute_for_tests(&self, affected: &BTreeSet<i64>) -> anyhow::Result<()> {
+        let clock = Clock {
+            base: Utc::now(),
+            started: Instant::now(),
+        };
+        self.recompute(affected, &clock).await.map_err(|e| match e {
+            StepError::Db(e) => anyhow::anyhow!(e),
+            StepError::Panic(msg) => anyhow::anyhow!(msg),
+        })
     }
 
     async fn derive_and_write(&self, jobs: Vec<DeriveJob>, clock: &Clock) -> Result<(), StepError> {
@@ -835,6 +852,34 @@ fn evidence_for(meta: &FingerprintMeta, views: &[MatchView]) -> Vec<Evidence> {
             })
         })
         .collect()
+}
+
+/// [`evidence_for`] restricted to the episode's peers: matches with other
+/// podcasts, and with same-podcast episodes in `peers` (episode ids).
+fn peer_evidence(
+    meta: &FingerprintMeta,
+    views: &[MatchView],
+    peers: &HashSet<Uuid>,
+) -> Vec<Evidence> {
+    let kept: Vec<MatchView> = views
+        .iter()
+        .filter(|v| v.other_podcast != meta.podcast_id || peers.contains(&v.other_episode))
+        .copied()
+        .collect();
+    evidence_for(meta, &kept)
+}
+
+/// The highest priority number a worker may claim: only playing jobs once
+/// the instance's daily cap is reached, playing and soon (requested) ones
+/// before the start delay ends, everything otherwise.
+fn claim_ceiling(before_start: bool, capped: bool) -> i16 {
+    if capped {
+        PRIORITY_PLAYING
+    } else if before_start {
+        PRIORITY_SOON
+    } else {
+        PRIORITY_LOW
+    }
 }
 
 fn segment_kind(kind: Kind) -> SegmentKind {
@@ -1024,6 +1069,49 @@ mod tests {
         );
         assert_eq!(codec.status, JobStatus::Unsupported);
         assert_eq!(codec.reason.as_deref(), Some("unsupported_codec"));
+    }
+
+    #[test]
+    fn claim_ceiling_soon_before_start() {
+        assert_eq!(claim_ceiling(true, false), PRIORITY_SOON);
+        assert_eq!(claim_ceiling(false, false), PRIORITY_LOW);
+    }
+
+    #[test]
+    fn claim_ceiling_playing_when_capped() {
+        assert_eq!(claim_ceiling(false, true), PRIORITY_PLAYING);
+        assert_eq!(claim_ceiling(true, true), PRIORITY_PLAYING);
+    }
+
+    #[test]
+    fn peer_evidence_keeps_cross_and_peer_matches_only() {
+        let podcast = Uuid::now_v7();
+        let meta = FingerprintMeta {
+            id: 1,
+            episode_id: Uuid::now_v7(),
+            podcast_id: podcast,
+            private: false,
+            algo_version: ALGO_VERSION,
+            duration_ms: 150_000,
+        };
+        let view = |other_episode, other_podcast| MatchView {
+            start: 10,
+            end: 90,
+            other_fp: 2,
+            other_episode,
+            other_podcast,
+            other_private: false,
+        };
+        let (peer, far, cross_episode) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let views = [
+            view(peer, podcast),
+            view(far, podcast),
+            view(cross_episode, Uuid::now_v7()),
+        ];
+        let evidence = peer_evidence(&meta, &views, &HashSet::from([peer]));
+        let others: Vec<Uuid> = evidence.iter().map(|e| e.other_episode).collect();
+        assert_eq!(others, vec![peer, cross_episode]);
+        assert!(!evidence[0].cross && evidence[1].cross);
     }
 
     #[test]

@@ -24,6 +24,8 @@ cd "$PROJECT_DIR"
 # start the background work at once (compose defaults stay 3 and 60).
 export RPODDER_ANALYSIS_BACKFILL_EPISODES=4
 export RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES=0
+# 1 MB per-user cap: one 2.4 MB requested episode uses it up (13_analysis_requests.sh).
+export RPODDER_ANALYSIS_USER_DAILY_MB=1
 
 PROFILES="${1:-all}"
 EXIT_CODE=0

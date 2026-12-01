@@ -16,11 +16,14 @@ use uuid::Uuid;
 
 use rpodder_audio::testkit::{FixtureEpisode, insert_clip, melody, podcast_a};
 use rpodder_core::repo::{AnalysisRepo, CopyRepo};
-use rpodder_core::types::{COPY_QUEUE_MAX, JobOutcome, JobStatus, PRIORITY_PLAYING, SegmentKind};
+use rpodder_core::types::{
+    COPY_QUEUE_MAX, JobOrigin, JobOutcome, JobStatus, PRIORITY_LOW, PRIORITY_PLAYING, SegmentKind,
+};
 use rpodder_core::url::normalize_url;
 
 use super::worker::{
-    Show, assert_has, drain, media_path, near, publish, rss, segments, settings, show, worker,
+    Show, age_fingerprint, assert_has, drain, last_used, media_path, near, publish, rss, segments,
+    settings, show, worker,
 };
 use super::{episode, podcast, subscribe};
 use crate::analysis::copy_queue::{CopyRequest, Pushed};
@@ -326,6 +329,25 @@ async fn copy_same_bytes_is_same_copy() {
     assert_eq!(fx.app.copies.len(), 0);
 }
 
+/// A copy request uses the analysed fingerprint, so it counts as used and is
+/// kept from the 20-day cleanup.
+#[tokio::test]
+async fn copy_request_touches_analysed_fingerprint() {
+    let fx = analysed(None).await;
+    age_fingerprint(&fx.app, fx.ep4_id, 30).await;
+    let before = Utc::now() - Duration::seconds(1);
+    fx.put("/cdn/a/ep4/b.wav", fx.with_ad(3001, 25.0));
+    let extra = format!(
+        "&duration_ms=175000&copy_url={}",
+        urlencoding::encode(&format!("{}/cdn/a/ep4/b.wav", fx.base))
+    );
+    let body = fx.get(&extra).await;
+    assert_eq!(copy_of(&body), ("pending", None), "{body}");
+    assert_eq!(drain(&fx.worker).await, 1);
+    let used = last_used(&fx.app, fx.ep4_id).await.expect("last used");
+    assert!(used >= before, "last used {used}, request at {before}");
+}
+
 /// A subscribed podcast with episode 1 analysed at 150 s (no fingerprint, no segments).
 async fn done_episode(app: &TestApp, alice: &TestUser) -> (String, String, Uuid) {
     let feed = "http://example.com/copies.xml";
@@ -335,11 +357,20 @@ async fn done_episode(app: &TestApp, alice: &TestUser) -> (String, String, Uuid)
     let repo = app.repo();
     let now = Utc::now();
     assert!(
-        AnalysisRepo::enqueue(&repo, e.id, p.id, PRIORITY_PLAYING, 0, now)
-            .await
-            .unwrap()
+        AnalysisRepo::enqueue(
+            &repo,
+            e.id,
+            p.id,
+            PRIORITY_PLAYING,
+            0,
+            JobOrigin::Playing,
+            None,
+            now
+        )
+        .await
+        .unwrap()
     );
-    let job = AnalysisRepo::claim_next(&repo, now, now + Duration::minutes(45), 4)
+    let job = AnalysisRepo::claim_next(&repo, now, now + Duration::minutes(45), PRIORITY_LOW, &[])
         .await
         .unwrap()
         .expect("a queued job");

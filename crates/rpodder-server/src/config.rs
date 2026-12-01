@@ -104,9 +104,9 @@ pub struct AppConfig {
     /// Fingerprints kept per podcast, at least 3 (default: 20).
     #[serde(default = "default_analysis_episodes_per_podcast")]
     pub analysis_episodes_per_podcast: u32,
-    /// Daily download cap in MB, per UTC day; 0 = no cap (default: 2048).
+    /// Daily download cap in MB, per UTC day; 0 or -1 = no cap (default: -1).
     #[serde(default = "default_analysis_daily_mb")]
-    pub analysis_daily_mb: u64,
+    pub analysis_daily_mb: i64,
     /// Per-transfer rate limit in KB/s; 0 = no limit (default: 2048).
     #[serde(default = "default_analysis_max_rate_kb")]
     pub analysis_max_rate_kb: u64,
@@ -117,6 +117,10 @@ pub struct AppConfig {
     /// startup (default: 60). The episode being played is analysed at once.
     #[serde(default = "default_analysis_start_delay_max_minutes")]
     pub analysis_start_delay_max_minutes: u64,
+    /// Daily download cap per user in MB, for analyses that user requested
+    /// (UTC day, counted in memory); 0 or -1 = no cap (default: -1).
+    #[serde(default = "default_analysis_user_daily_mb")]
+    pub analysis_user_daily_mb: i64,
 }
 
 fn default_database_url() -> String {
@@ -158,8 +162,8 @@ fn default_analysis_backfill_episodes() -> u32 {
 fn default_analysis_episodes_per_podcast() -> u32 {
     20
 }
-fn default_analysis_daily_mb() -> u64 {
-    2048
+fn default_analysis_daily_mb() -> i64 {
+    -1
 }
 fn default_analysis_max_rate_kb() -> u64 {
     2048
@@ -169,6 +173,9 @@ fn default_analysis_max_episode_mb() -> u64 {
 }
 fn default_analysis_start_delay_max_minutes() -> u64 {
     60
+}
+fn default_analysis_user_daily_mb() -> i64 {
+    -1
 }
 
 impl AppConfig {

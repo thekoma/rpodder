@@ -7,7 +7,7 @@
 //! The pool has a single connection: a method holding a transaction runs
 //! every query on that transaction, never on `self.pool`.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use uuid::Uuid;
@@ -18,13 +18,13 @@ use rpodder_core::types::*;
 
 use crate::sqlite::{SqliteRepo, uuid_str};
 use crate::{
-    ANALYSIS_BATCH, ANALYSIS_MAX_ATTEMPTS, analysis_db_err, parse_job_status, parse_segment_kind,
-    recent_reports_sql, suppressed_sql,
+    ANALYSIS_BATCH, ANALYSIS_MAX_ATTEMPTS, analysis_db_err, outcome_is_terminal, parse_job_origin,
+    parse_job_status, parse_requested_by, parse_segment_kind, recent_reports_sql, suppressed_sql,
 };
 
 /// "Newest first" over episodes aliased `e`. `julianday()` orders the mixed
 /// timestamp formats of `episodes` correctly; the time-sorted id breaks ties,
-/// so the claim, prune and newer-count queries agree on one order.
+/// so the candidate, peer and prune queries agree on one order.
 macro_rules! newest_order {
     () => {
         "(e.released IS NULL), julianday(e.released) DESC, julianday(e.created_at) DESC, e.id DESC"
@@ -34,7 +34,7 @@ macro_rules! newest_order {
 macro_rules! job_cols {
     () => {
         "episode_id, podcast_id, status, priority, sort_rank, attempts, not_before, lease_until,
-         reason, analysed_duration_ms, enqueued_at, updated_at"
+         reason, analysed_duration_ms, enqueued_at, updated_at, origin, requested_by"
     };
 }
 
@@ -96,14 +96,17 @@ struct JobRow {
     analysed_duration_ms: Option<i64>,
     enqueued_at: String,
     updated_at: String,
+    origin: Option<String>,
+    requested_by: Option<String>,
 }
 
 impl TryFrom<JobRow> for AnalysisJob {
     type Error = AppError;
 
     fn try_from(r: JobRow) -> Result<Self> {
+        let episode_id = parse_uuid(&r.episode_id)?;
         Ok(AnalysisJob {
-            episode_id: parse_uuid(&r.episode_id)?,
+            episode_id,
             podcast_id: parse_uuid(&r.podcast_id)?,
             status: parse_job_status(&r.status)?,
             priority: r.priority,
@@ -115,6 +118,8 @@ impl TryFrom<JobRow> for AnalysisJob {
             analysed_duration_ms: r.analysed_duration_ms,
             enqueued_at: parse_ts(&r.enqueued_at),
             updated_at: parse_ts(&r.updated_at),
+            origin: parse_job_origin(r.origin.as_deref(), episode_id),
+            requested_by: parse_requested_by(r.requested_by.as_deref(), episode_id),
         })
     }
 }
@@ -190,14 +195,16 @@ impl repo::AnalysisRepo for SqliteRepo {
         podcast_id: Uuid,
         priority: i16,
         sort_rank: i64,
+        origin: JobOrigin,
+        requested_by: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<bool> {
         let now_s = ts(now);
         let result = sqlx::query(
             "INSERT INTO analysis_jobs
                  (episode_id, podcast_id, status, priority, sort_rank, attempts, not_before,
-                  enqueued_at, updated_at)
-             VALUES (?, ?, 'queued', ?, ?, 0, ?, ?, ?)
+                  enqueued_at, updated_at, origin, requested_by)
+             VALUES (?, ?, 'queued', ?, ?, 0, ?, ?, ?, ?, ?)
              ON CONFLICT (episode_id) DO NOTHING",
         )
         .bind(uuid_str(&episode_id))
@@ -207,6 +214,8 @@ impl repo::AnalysisRepo for SqliteRepo {
         .bind(&now_s)
         .bind(&now_s)
         .bind(&now_s)
+        .bind(origin.as_str())
+        .bind(requested_by.as_ref().map(uuid_str))
         .execute(&self.pool)
         .await
         .map_err(sq_err)?;
@@ -232,6 +241,7 @@ impl repo::AnalysisRepo for SqliteRepo {
         now: DateTime<Utc>,
         lease_until: DateTime<Utc>,
         max_priority: i16,
+        excluded_users: &[Uuid],
     ) -> Result<Option<AnalysisJob>> {
         let now_s = ts(now);
         let mut tx = self.pool.begin().await.map_err(sq_err)?;
@@ -247,6 +257,8 @@ impl repo::AnalysisRepo for SqliteRepo {
         .await
         .map_err(sq_err)?;
         // The single pooled connection serialises claims; no lock clause.
+        // Jobs charged to an excluded (capped) user wait, unless promoted to
+        // playing.
         let row: Option<JobRow> = sqlx::query_as(concat!(
             "UPDATE analysis_jobs
              SET status = 'running', lease_until = ?, attempts = attempts + 1, updated_at = ?
@@ -255,6 +267,8 @@ impl repo::AnalysisRepo for SqliteRepo {
                  WHERE priority <= ?
                    AND ((status = 'queued' AND not_before <= ?)
                         OR (status = 'running' AND lease_until < ?))
+                   AND (priority = ? OR requested_by IS NULL
+                        OR requested_by NOT IN (SELECT value FROM json_each(?)))
                  ORDER BY priority, sort_rank DESC, enqueued_at, episode_id
                  LIMIT 1)
              RETURNING ",
@@ -265,6 +279,8 @@ impl repo::AnalysisRepo for SqliteRepo {
         .bind(max_priority)
         .bind(&now_s)
         .bind(&now_s)
+        .bind(PRIORITY_PLAYING)
+        .bind(uuid_json(excluded_users))
         .fetch_optional(&mut *tx)
         .await
         .map_err(sq_err)?;
@@ -315,7 +331,8 @@ impl repo::AnalysisRepo for SqliteRepo {
             "UPDATE analysis_jobs
              SET status = ?, reason = ?, not_before = COALESCE(?, not_before),
                  lease_until = NULL,
-                 analysed_duration_ms = COALESCE(?, analysed_duration_ms), updated_at = ?
+                 analysed_duration_ms = COALESCE(?, analysed_duration_ms), updated_at = ?,
+                 requested_by = CASE WHEN ? THEN NULL ELSE requested_by END
              WHERE episode_id = ? AND status = 'running' AND attempts = ?",
         )
         .bind(outcome.status.as_str())
@@ -323,6 +340,7 @@ impl repo::AnalysisRepo for SqliteRepo {
         .bind(outcome.not_before.map(ts))
         .bind(outcome.analysed_duration_ms)
         .bind(ts(now))
+        .bind(outcome_is_terminal(outcome.status))
         .bind(uuid_str(&episode_id))
         .bind(claimed_attempts)
         .execute(&self.pool)
@@ -385,7 +403,8 @@ impl repo::AnalysisRepo for SqliteRepo {
         let result = sqlx::query(
             "UPDATE analysis_jobs
              SET status = 'queued', priority = ?, sort_rank = 0, attempts = 0, reason = NULL,
-                 not_before = ?, lease_until = NULL, updated_at = ?
+                 not_before = ?, lease_until = NULL, updated_at = ?,
+                 origin = 'requeue', requested_by = NULL
              WHERE status = 'done'
                AND (EXISTS (SELECT 1 FROM episode_fingerprints f
                             WHERE f.episode_id = analysis_jobs.episode_id AND f.algo_version < ?)
@@ -402,6 +421,33 @@ impl repo::AnalysisRepo for SqliteRepo {
         .await
         .map_err(sq_err)?;
         Ok(result.rows_affected())
+    }
+
+    async fn jobs_for_episodes(&self, episode_ids: &[Uuid]) -> Result<Vec<AnalysisJob>> {
+        if episode_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<JobRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            job_cols!(),
+            " FROM analysis_jobs WHERE episode_id IN (SELECT value FROM json_each(?))"
+        ))
+        .bind(uuid_json(episode_ids))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(sq_err)?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    async fn queued_requests_for(&self, user_id: Uuid) -> Result<i64> {
+        let (n,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM analysis_jobs WHERE status = 'queued' AND requested_by = ?",
+        )
+        .bind(uuid_str(&user_id))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(sq_err)?;
+        Ok(n)
     }
 
     async fn queued_or_running_for_podcast(&self, podcast_id: Uuid) -> Result<i64> {
@@ -478,6 +524,46 @@ impl repo::AnalysisRepo for SqliteRepo {
         Ok(())
     }
 
+    async fn episodes_after(
+        &self,
+        podcast_id: Uuid,
+        episode_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<EpisodeCandidate>> {
+        // The reverse of `newest_order!()` among dated episodes, starting just
+        // above the given one; an undated one matches nothing (`t.released`).
+        let sql = format!(
+            "SELECT e.id, e.mimetype,
+                    (SELECT eu.url FROM episode_urls eu WHERE eu.episode_id = e.id
+                     ORDER BY eu.\"order\" LIMIT 1) AS url
+             FROM episodes e JOIN episodes t ON t.id = ?
+             WHERE e.podcast_id = ? AND e.released IS NOT NULL AND t.released IS NOT NULL
+               AND {from_feed}
+               AND (julianday(e.released), julianday(e.created_at), e.id)
+                   > (julianday(t.released), julianday(t.created_at), t.id)
+             ORDER BY julianday(e.released), julianday(e.created_at), e.id
+             LIMIT ?",
+            from_feed = crate::FROM_FEED_SQL
+        );
+        let rows =
+            sqlx::query_as::<_, (String, Option<String>, Option<String>)>(sqlx::AssertSqlSafe(sql))
+                .bind(uuid_str(&episode_id))
+                .bind(uuid_str(&podcast_id))
+                .bind(limit.max(0))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(sq_err)?;
+        rows.into_iter()
+            .map(|(id, mimetype, url)| {
+                Ok(EpisodeCandidate {
+                    id: parse_uuid(&id)?,
+                    mimetype,
+                    url,
+                })
+            })
+            .collect()
+    }
+
     async fn episode_candidates(
         &self,
         podcast_id: Uuid,
@@ -550,25 +636,52 @@ impl repo::AnalysisRepo for SqliteRepo {
 
     // --- fingerprints ---
 
-    async fn newer_retained_count(&self, podcast_id: Uuid, episode_id: Uuid) -> Result<i64> {
-        let episode_s = uuid_str(&episode_id);
-        let (n,): (i64,) = sqlx::query_as(concat!(
-            "WITH ranked AS (
-                 SELECT e.id, ROW_NUMBER() OVER (ORDER BY ",
+    async fn peer_fingerprints(
+        &self,
+        podcast_id: Uuid,
+        episode_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<FingerprintMeta>> {
+        // Nearest by release date to the episode `t`; with `t` undated (or
+        // unknown) the distance is 0 for all, which leaves the newest order.
+        let rows: Vec<FingerprintRow> = sqlx::query_as(concat!(
+            "SELECT f.id, f.episode_id, f.podcast_id, f.private, f.algo_version, f.duration_ms
+             FROM episode_fingerprints f
+             JOIN episodes e ON e.id = f.episode_id
+             LEFT JOIN episodes t ON t.id = ?
+             WHERE f.podcast_id = ? AND f.episode_id <> ?
+             ORDER BY (e.released IS NULL),
+                      CASE WHEN t.released IS NULL THEN 0
+                           ELSE ABS(julianday(e.released) - julianday(t.released)) END,
+                      ",
             newest_order!(),
-            ") AS rn
-                 FROM episodes e
-                 WHERE e.id = ?
-                    OR e.id IN (SELECT episode_id FROM episode_fingerprints WHERE podcast_id = ?))
-             SELECT COUNT(*) FROM ranked r JOIN ranked t ON t.id = ? WHERE r.rn < t.rn"
+            "
+             LIMIT ?"
         ))
-        .bind(&episode_s)
+        .bind(uuid_str(&episode_id))
         .bind(uuid_str(&podcast_id))
-        .bind(&episode_s)
-        .fetch_one(&self.pool)
+        .bind(uuid_str(&episode_id))
+        .bind(limit.max(0))
+        .fetch_all(&self.pool)
         .await
         .map_err(sq_err)?;
-        Ok(n)
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    async fn touch_fingerprints(&self, ids: &[i64], now: DateTime<Utc>) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE episode_fingerprints SET last_used_at = ?
+             WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(ts(now))
+        .bind(int_json(ids))
+        .execute(&self.pool)
+        .await
+        .map_err(sq_err)?;
+        Ok(())
     }
 
     async fn store_fingerprint(
@@ -601,8 +714,8 @@ impl repo::AnalysisRepo for SqliteRepo {
         let (fp_id,): (i64,) = sqlx::query_as(
             "INSERT INTO episode_fingerprints
                  (episode_id, podcast_id, private, algo_version, duration_ms, content_length,
-                  etag, fingerprint, energy, analysed_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  etag, fingerprint, energy, analysed_at, last_used_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              RETURNING id",
         )
         .bind(&episode_s)
@@ -614,6 +727,7 @@ impl repo::AnalysisRepo for SqliteRepo {
         .bind(&fp.etag)
         .bind(&fp.fingerprint)
         .bind(&fp.energy)
+        .bind(ts(now))
         .bind(ts(now))
         .fetch_one(&mut *tx)
         .await
@@ -775,25 +889,50 @@ impl repo::AnalysisRepo for SqliteRepo {
 
     async fn prune_fingerprints(
         &self,
-        podcast_id: Uuid,
+        podcast_id: Option<Uuid>,
         keep: i64,
+        max: i64,
+        unused_before: DateTime<Utc>,
     ) -> Result<(Vec<i64>, Vec<i64>)> {
-        let mut tx = self.pool.begin().await.map_err(sq_err)?;
-        let doomed: Vec<(i64,)> = sqlx::query_as(concat!(
-            "SELECT id FROM (
-                 SELECT f.id, ROW_NUMBER() OVER (ORDER BY ",
-            newest_order!(),
-            ") AS rn
+        let keep = keep.max(0);
+        // Within each podcast: the newest `keep` by release order (`rn`) stay;
+        // of the older ones, the `max - keep` most recently used (`lru`) stay
+        // unless unused since `unused_before`. Text comparison of
+        // `last_used_at` is chronological (all written through `ts`).
+        let podcast_filter = if podcast_id.is_some() {
+            "WHERE f.podcast_id = ?"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "WITH ranked AS (
+                 SELECT f.id, f.podcast_id, f.last_used_at,
+                        ROW_NUMBER() OVER (PARTITION BY f.podcast_id ORDER BY {newest}) AS rn
                  FROM episode_fingerprints f JOIN episodes e ON e.id = f.episode_id
-                 WHERE f.podcast_id = ?) ranked
-             WHERE rn > ?
-             ORDER BY id"
-        ))
-        .bind(uuid_str(&podcast_id))
-        .bind(keep.max(0))
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(sq_err)?;
+                 {podcast_filter}
+             ), older AS (
+                 SELECT id, last_used_at,
+                        ROW_NUMBER() OVER (PARTITION BY podcast_id
+                                           ORDER BY (last_used_at IS NULL), last_used_at DESC,
+                                                    id DESC) AS lru
+                 FROM ranked WHERE rn > ?
+             )
+             SELECT id FROM older WHERE lru > ? OR last_used_at < ?
+             ORDER BY id",
+            newest = newest_order!()
+        );
+        let mut tx = self.pool.begin().await.map_err(sq_err)?;
+        let mut q = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql));
+        if let Some(p) = podcast_id {
+            q = q.bind(uuid_str(&p));
+        }
+        let doomed = q
+            .bind(keep)
+            .bind((max - keep).max(0))
+            .bind(ts(unused_before))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(sq_err)?;
         let doomed: Vec<i64> = doomed.into_iter().map(|(id,)| id).collect();
         if doomed.is_empty() {
             tx.rollback().await.map_err(sq_err)?;
@@ -904,7 +1043,8 @@ impl repo::AnalysisRepo for SqliteRepo {
              SET status = 'queued', priority = ?,
                  sort_rank = COALESCE((SELECT p.subscribers FROM podcasts p
                                        WHERE p.id = analysis_jobs.podcast_id), 0),
-                 attempts = 0, reason = NULL, not_before = ?, lease_until = NULL, updated_at = ?
+                 attempts = 0, reason = NULL, not_before = ?, lease_until = NULL, updated_at = ?,
+                 origin = 'requeue', requested_by = NULL
              WHERE ((status = 'done'
                      AND EXISTS (SELECT 1 FROM episode_fingerprints f
                                  WHERE f.episode_id = analysis_jobs.episode_id))
@@ -1048,19 +1188,22 @@ impl repo::SegmentRepo for SqliteRepo {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    async fn episodes_with_segments(&self, episode_ids: &[Uuid]) -> Result<HashSet<Uuid>> {
+    async fn segment_counts(&self, episode_ids: &[Uuid]) -> Result<HashMap<Uuid, i64>> {
         if episode_ids.is_empty() {
-            return Ok(HashSet::new());
+            return Ok(HashMap::new());
         }
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT DISTINCT episode_id FROM episode_segments
-             WHERE episode_id IN (SELECT value FROM json_each(?))",
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT episode_id, COUNT(*) FROM episode_segments
+             WHERE episode_id IN (SELECT value FROM json_each(?))
+             GROUP BY episode_id",
         )
         .bind(uuid_json(episode_ids))
         .fetch_all(&self.pool)
         .await
         .map_err(sq_err)?;
-        rows.into_iter().map(|(id,)| parse_uuid(&id)).collect()
+        rows.into_iter()
+            .map(|(id, n)| Ok((parse_uuid(&id)?, n)))
+            .collect()
     }
 
     async fn analysed_count(&self, podcast_id: Uuid) -> Result<i64> {

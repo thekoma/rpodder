@@ -17,8 +17,8 @@ use rpodder_core::repo::{
 };
 use rpodder_core::types::{
     AnalysisJob, COPY_MIN_SEGMENT_MS, COPY_QUEUE_MAX, COPY_SLOT_CONFIDENCE, COPY_TOLERANCE_MS,
-    Episode, EpisodeCopy, EpisodeSegment, JobStatus, MAX_COPY_DURATION_MS, MAX_COPY_URL_LEN,
-    PRIORITY_LOW, PRIORITY_PLAYING, Podcast, SegmentKind, is_analysable,
+    Episode, EpisodeCopy, EpisodeSegment, JobOrigin, JobStatus, MAX_COPY_DURATION_MS,
+    MAX_COPY_URL_LEN, PRIORITY_LOW, PRIORITY_PLAYING, Podcast, SegmentKind, is_analysable,
 };
 use rpodder_core::url::normalize_url;
 
@@ -157,7 +157,8 @@ pub async fn me_segments(
         return Ok(Json(SegmentsResponse::disabled()));
     }
     let user_id = auth_user.0.id;
-    let (podcast, episode) = find_episode(&state, user_id, &params).await?;
+    let (podcast, episode) =
+        find_episode(&state, user_id, &params.podcast, &params.episode).await?;
     start_backfill(&state, &podcast).await?;
 
     let job = with_repo!(state, |repo| {
@@ -369,24 +370,24 @@ pub(crate) async fn report_states(
 
 /// The podcast and episode the request names. Unknown ones are 404, and so
 /// is a private feed (by any of its addresses) the user doesn't subscribe to.
-async fn find_episode(
+pub(crate) async fn find_episode(
     state: &AppState,
     user_id: Uuid,
-    params: &SegmentsQuery,
+    podcast_url: &str,
+    episode_url: &str,
 ) -> Result<(Podcast, Episode), StatusCode> {
-    let podcast_url = normalize_url(&params.podcast);
-    let episode_url = normalize_url(&params.episode);
     let podcast = with_repo!(state, |repo| {
-        PodcastRepo::find_by_url(&repo, &podcast_url).await
+        PodcastRepo::find_by_url(&repo, &normalize_url(podcast_url)).await
     })
     .map_err(internal)?
     .ok_or(StatusCode::NOT_FOUND)?;
     let episode = with_repo!(state, |repo| {
-        EpisodeRepo::find_by_url(&repo, podcast.id, &episode_url).await
+        EpisodeRepo::find_by_url(&repo, podcast.id, &normalize_url(episode_url)).await
     })
     .map_err(internal)?
     .ok_or(StatusCode::NOT_FOUND)?;
-    let private = analysis::feed_is_private(&state.db, &params.podcast, podcast.id)
+    // The raw URL: a tokenized address the client sent counts as private.
+    let private = analysis::feed_is_private(&state.db, podcast_url, podcast.id)
         .await
         .map_err(internal)?;
     if private {
@@ -403,7 +404,7 @@ async fn find_episode(
 
 /// Whether the episode's primary URL (what the worker downloads) can be
 /// analysed.
-async fn episode_is_analysable(
+pub(crate) async fn episode_is_analysable(
     state: &AppState,
     episode: &Episode,
     requested_url: &str,
@@ -418,7 +419,7 @@ async fn episode_is_analysable(
 }
 
 /// A subscribed podcast seen for the first time gets its backfill queued.
-async fn start_backfill(state: &AppState, podcast: &Podcast) -> Result<(), StatusCode> {
+pub(crate) async fn start_backfill(state: &AppState, podcast: &Podcast) -> Result<(), StatusCode> {
     // Nothing is analysed before the feed was read.
     if podcast.subscribers == 0 || podcast.last_update.is_none() {
         return Ok(());
@@ -465,7 +466,17 @@ async fn status_without_job(
         PRIORITY_LOW
     };
     with_repo!(state, |repo| {
-        AnalysisRepo::enqueue(&repo, episode.id, podcast.id, priority, 0, Utc::now()).await
+        AnalysisRepo::enqueue(
+            &repo,
+            episode.id,
+            podcast.id,
+            priority,
+            0,
+            JobOrigin::Playing,
+            None,
+            Utc::now(),
+        )
+        .await
     })
     .map_err(internal)?;
     analysis::notify_work();

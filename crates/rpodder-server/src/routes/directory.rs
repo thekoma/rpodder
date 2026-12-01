@@ -1,5 +1,5 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -10,6 +10,8 @@ use rpodder_core::privacy::is_likely_private_url;
 use rpodder_core::repo::{EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo, TagRepo};
 use rpodder_core::url::normalize_url;
 
+use crate::middleware::auth::AuthUser;
+use crate::routes::analysis_requests::{AnalysisView, analysis_views};
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -291,6 +293,9 @@ pub struct EpisodeListItem {
     pub media: Option<bool>,
     /// Audio analysis found recurring segments (intro, outro, ads) in it.
     pub has_segments: bool,
+    /// The episode's analysis, for an authenticated subscriber (the web UI).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<AnalysisView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -308,6 +313,7 @@ pub struct PodcastEpisodesResponse {
 
 pub async fn podcast_episodes(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
     headers: HeaderMap,
     Query(params): Query<PodcastEpisodesQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
@@ -372,8 +378,13 @@ pub async fn podcast_episodes(
     })
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let with_segments =
-        episodes_with_visible_segments(&state, &headers, &params.url, podcast.id, &episode_ids)
-            .await?;
+        visible_segment_counts(&state, &headers, &params.url, podcast.id, &episode_ids).await?;
+    let listed: Vec<(&rpodder_core::types::Episode, Option<&str>)> = episodes
+        .iter()
+        .map(|e| (e, urls.get(&e.id).map(String::as_str)))
+        .collect();
+    let caller = auth_user.map(|Extension(AuthUser(user))| user);
+    let mut analysis = episode_analysis(&state, &headers, caller, &podcast, &listed).await?;
 
     let episode_items: Vec<EpisodeListItem> = episodes
         .into_iter()
@@ -396,7 +407,8 @@ pub async fn podcast_episodes(
                 mimetype: e.mimetype,
                 url,
                 media,
-                has_segments: with_segments.contains(&e.id),
+                has_segments: with_segments.contains_key(&e.id),
+                analysis: analysis.remove(&e.id),
             }
         })
         .collect();
@@ -411,17 +423,17 @@ pub async fn podcast_episodes(
     }))
 }
 
-/// The given episodes with detected segments that this caller may know
+/// Segment counts of the given episodes that this caller may know
 /// about: none when analysis is off (no query runs), and none of a private
 /// feed (by any of its addresses) unless the caller is logged in and
 /// subscribed.
-async fn episodes_with_visible_segments(
+async fn visible_segment_counts(
     state: &AppState,
     headers: &HeaderMap,
     feed_url: &str,
     podcast_id: uuid::Uuid,
     episode_ids: &[uuid::Uuid],
-) -> Result<std::collections::HashSet<uuid::Uuid>, StatusCode> {
+) -> Result<std::collections::HashMap<uuid::Uuid, i64>, StatusCode> {
     if !crate::analysis::enabled(&state.config) || episode_ids.is_empty() {
         return Ok(Default::default());
     }
@@ -441,9 +453,42 @@ async fn episodes_with_visible_segments(
         }
     }
     with_repo!(state, |repo| {
-        SegmentRepo::episodes_with_segments(&repo, episode_ids).await
+        SegmentRepo::segment_counts(&repo, episode_ids).await
     })
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// The `analysis` object of each listed episode: only when analysis is on and
+/// the caller subscribes to the podcast. The caller is the user the auth
+/// layer resolved (private directory), else the session cookie's user only:
+/// Basic Auth on the public route is ignored here, so gpodder clients pay no
+/// password check for a field the web UI uses.
+async fn episode_analysis(
+    state: &AppState,
+    headers: &HeaderMap,
+    caller: Option<rpodder_core::types::User>,
+    podcast: &rpodder_core::types::Podcast,
+    listed: &[(&rpodder_core::types::Episode, Option<&str>)],
+) -> Result<std::collections::HashMap<uuid::Uuid, AnalysisView>, StatusCode> {
+    if !crate::analysis::enabled(&state.config) || listed.is_empty() {
+        return Ok(Default::default());
+    }
+    let caller = match caller {
+        Some(user) => Some(user),
+        None => crate::middleware::auth::session_user(state, headers).await,
+    };
+    let Some(user) = caller else {
+        return Ok(Default::default());
+    };
+    let subscribed = with_repo!(state, |repo| {
+        SubscriptionRepo::is_subscribed(&repo, user.id, podcast.id).await
+    })
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !subscribed {
+        return Ok(Default::default());
+    }
+    let s = crate::analysis::AnalysisSettings::from(&*state.config);
+    analysis_views(state, &s, chrono::Utc::now().date_naive(), podcast, listed).await
 }
 
 // ---------------------------------------------------------------------------

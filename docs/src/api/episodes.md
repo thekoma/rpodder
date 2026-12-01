@@ -138,7 +138,7 @@ GET /api/2/me/segments?podcast={feed_url}&episode={episode_url}
 GET /api/2/me/segments?podcast={feed_url}&episode={episode_url}&duration_ms={ms}&copy_url={url}&copy_bytes={bytes}
 ```
 
-Requires authentication (Basic auth, session cookie or SSO session). Both URLs are normalized as everywhere else. `episode` is any URL stored for the episode. Asking for an episode that has not been analysed queues it ahead of the background work (limited to 10 such requests per user per hour; beyond that it is queued at the lowest priority).
+Requires authentication (Basic auth, session cookie or SSO session). Both URLs are normalized as everywhere else. `episode` is any URL stored for the episode. Asking for an episode that has not been analysed queues it ahead of the background work (priority 1; limited to 10 such requests per user per hour, beyond that it is queued at priority 5, the lowest). Priorities: 1 playing, 2 requested episode, 3 new episode, 4 backfill and "the next 5" of a request, 5 low.
 
 Returns `404` for an unknown podcast or episode, and for a private-looking feed URL the user is not subscribed to.
 
@@ -236,6 +236,60 @@ A segment you reported comes back with `reported_by_me: true` and is left out of
 ### `has_segments` in the episode list
 
 `GET /api/2/data/podcast/episodes.json` (see [Directory & Search](directory.md)) returns a boolean `has_segments` on each episode. It is `true` when the episode has at least one stored segment, analysis is enabled, and either the feed is not private-looking or the caller is authenticated and subscribed. Otherwise it is `false`.
+
+### Analysis state in the episode list
+
+For an authenticated, subscribed caller identified by the session cookie (or by any credentials when the directory is behind login), each episode of `GET /api/2/data/podcast/episodes.json` also has an `analysis` object. It is left out for anonymous callers, non-subscribers, Basic-auth callers on a public directory, and when analysis is off.
+
+```json
+"analysis": {"state": "done", "analysable": true, "segments": 3}
+```
+
+| Field | Description |
+|-------|-------------|
+| `state` | `none` (no job), `queued`, `running`, `waiting`, `learning`, `done`, `failed` or `unsupported` |
+| `analysable` | `false` when the episode isn't in the feed or isn't audio |
+| `segments` | Number of stored segments, for `learning` and `done` |
+| `reason` | For `failed` and `unsupported`, the reason code; for `waiting`, `user_cap` or `instance_cap` |
+| `resumes_at` | For `waiting`, the next 00:00 UTC (RFC 3339) |
+
+`waiting` means a queued job is held until the next UTC day because the instance cap (`instance_cap`) or the daily cap of the user who asked (`user_cap`) is used up. `learning` means analysed, with fewer than 3 analysed episodes in the podcast.
+
+### Requesting analysis
+
+```
+POST /api/2/me/analysis/requests
+```
+
+Queues an episode, and optionally the next ones, for analysis. Requires authentication and a subscription to the podcast.
+
+```json
+{"podcast": "https://example.com/feed.xml", "episode": "https://example.com/ep12.mp3", "following": 5}
+```
+
+`following` is optional (default 0) and is an integer from 0 to 5: how many later dated episodes of the feed to queue too. The clicked episode is queued at priority 2 and the following ones at priority 4. Episodes that already have a job are left alone, and the request does not promote an existing job.
+
+**Response** (`200`):
+
+```json
+{"result": "queued", "queued": 6, "deferred": null}
+```
+
+| Field | Description |
+|-------|-------------|
+| `result` | `queued` (at least one job was added), `already` (nothing to add: all have jobs), or `unsupported` (the clicked episode can't be analysed and nothing else was queued) |
+| `queued` | Number of jobs added |
+| `deferred` | `null`, or `{"reason": "user_cap" \| "instance_cap", "resumes_at": "<RFC 3339>"}` when the jobs are held until the next UTC day by a daily cap |
+
+**Errors**:
+
+| Status | Meaning |
+|--------|---------|
+| `400` | Body isn't a JSON object with string `podcast` and `episode`, or `following` isn't an integer from 0 to 5 |
+| `401` | Not authenticated |
+| `403` | The podcast is public and the user isn't subscribed |
+| `404` | Analysis is off, the podcast or episode is unknown, or the feed is private and the user isn't subscribed |
+| `429` | The user already has 20 requested jobs waiting. Nothing is queued |
 
 ### Chapters mirror
 

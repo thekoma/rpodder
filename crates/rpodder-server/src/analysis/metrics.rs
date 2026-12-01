@@ -5,13 +5,18 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use rpodder_core::types::{AnalysisStats, JobStatus};
+use rpodder_core::types::{AnalysisStats, JobOrigin, JobStatus};
 
-static BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes downloaded, by job origin ([`JobOrigin::ALL`] order), then copies.
+static BYTES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const COPY_BYTES: usize = 5;
 static CPU_MICROS: AtomicU64 = AtomicU64::new(0);
-static DONE: AtomicU64 = AtomicU64::new(0);
-static FAILED: AtomicU64 = AtomicU64::new(0);
-static UNSUPPORTED: AtomicU64 = AtomicU64::new(0);
+/// Ended jobs by result (done, failed, unsupported) and origin.
+static EPISODES: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+const RESULTS: [&str; 3] = ["done", "failed", "unsupported"];
+/// Analysis requests from the podcast page, by result.
+static REQUESTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const REQUEST_RESULTS: [&str; 5] = ["queued", "deferred", "already", "unsupported", "limited"];
 static DURATION_MICROS: AtomicU64 = AtomicU64::new(0);
 static DURATION_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -28,10 +33,12 @@ fn micros(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
-/// Bytes downloaded by the workers.
+/// Bytes downloaded by the workers, for a job of `origin` (`None`: a copy
+/// request).
 #[cfg_attr(not(feature = "audio-analysis"), allow(dead_code))]
-pub fn add_bytes(bytes: i64) {
-    BYTES.fetch_add(u64::try_from(bytes).unwrap_or(0), Ordering::Relaxed);
+pub fn add_bytes(bytes: i64, origin: Option<JobOrigin>) {
+    let slot = origin.map_or(COPY_BYTES, JobOrigin::index);
+    BYTES[slot].fetch_add(u64::try_from(bytes).unwrap_or(0), Ordering::Relaxed);
 }
 
 /// CPU time of the analysis threads.
@@ -40,16 +47,23 @@ pub fn add_cpu(d: Duration) {
     CPU_MICROS.fetch_add(micros(d), Ordering::Relaxed);
 }
 
-/// A job ended (a retry is not an end).
+/// A job of `origin` ended (a retry is not an end).
 #[cfg_attr(not(feature = "audio-analysis"), allow(dead_code))]
-pub fn record_result(status: JobStatus) {
-    let counter = match status {
-        JobStatus::Done => &DONE,
-        JobStatus::Failed => &FAILED,
-        JobStatus::Unsupported => &UNSUPPORTED,
+pub fn record_result(status: JobStatus, origin: JobOrigin) {
+    let result = match status {
+        JobStatus::Done => 0,
+        JobStatus::Failed => 1,
+        JobStatus::Unsupported => 2,
         JobStatus::Queued | JobStatus::Running => return,
     };
-    counter.fetch_add(1, Ordering::Relaxed);
+    EPISODES[result][origin.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// An analysis request ended with `result` (an unknown result is not counted).
+pub fn record_request(result: &str) {
+    if let Some(i) = REQUEST_RESULTS.iter().position(|r| *r == result) {
+        REQUESTS[i].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// A copy request ended with `result` (an unknown result is not counted).
@@ -131,11 +145,14 @@ pub fn render(out: &mut String, stats: &AnalysisStats, reports: i64) {
         "counter",
         "Bytes downloaded for audio analysis",
     );
-    let _ = writeln!(
-        out,
-        "rpodder_analysis_bytes_total {}",
-        BYTES.load(Ordering::Relaxed)
-    );
+    let origins = JobOrigin::ALL.iter().map(|o| o.as_str()).chain(["copy"]);
+    for (origin, counter) in origins.zip(&BYTES) {
+        let _ = writeln!(
+            out,
+            "rpodder_analysis_bytes_total{{origin=\"{origin}\"}} {}",
+            counter.load(Ordering::Relaxed)
+        );
+    }
     header(
         out,
         "rpodder_analysis_cpu_seconds_total",
@@ -151,16 +168,28 @@ pub fn render(out: &mut String, stats: &AnalysisStats, reports: i64) {
         out,
         "rpodder_analysis_episodes_total",
         "counter",
-        "Analysis jobs ended, by result",
+        "Analysis jobs ended, by result and origin",
     );
-    for (result, counter) in [
-        ("done", &DONE),
-        ("failed", &FAILED),
-        ("unsupported", &UNSUPPORTED),
-    ] {
+    for (result, by_origin) in RESULTS.iter().zip(&EPISODES) {
+        for (origin, counter) in JobOrigin::ALL.iter().zip(by_origin) {
+            let _ = writeln!(
+                out,
+                "rpodder_analysis_episodes_total{{result=\"{result}\",origin=\"{}\"}} {}",
+                origin.as_str(),
+                counter.load(Ordering::Relaxed)
+            );
+        }
+    }
+    header(
+        out,
+        "rpodder_analysis_requests_total",
+        "counter",
+        "Analysis requests from the podcast page, by result",
+    );
+    for (result, counter) in REQUEST_RESULTS.iter().zip(&REQUESTS) {
         let _ = writeln!(
             out,
-            "rpodder_analysis_episodes_total{{result=\"{result}\"}} {}",
+            "rpodder_analysis_requests_total{{result=\"{result}\"}} {}",
             counter.load(Ordering::Relaxed)
         );
     }
@@ -210,9 +239,12 @@ mod tests {
 
     #[test]
     fn renders_gauges_and_counters() {
-        record_result(JobStatus::Done);
-        record_result(JobStatus::Queued);
+        record_result(JobStatus::Done, JobOrigin::Request);
+        record_result(JobStatus::Queued, JobOrigin::Request);
         record_copy_result("matched");
+        record_request("limited");
+        record_request("nonsense");
+        add_bytes(10, None);
         let stats = AnalysisStats {
             queued: 2,
             ad: 3,
@@ -227,7 +259,29 @@ mod tests {
         assert!(out.contains("rpodder_segments{kind=\"ad\"} 3\n"), "{out}");
         assert!(out.contains("rpodder_segment_reports 7\n"), "{out}");
         assert!(
-            out.contains("rpodder_analysis_episodes_total{result=\"done\"} "),
+            out.contains("rpodder_analysis_episodes_total{result=\"done\",origin=\"request\"} "),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "rpodder_analysis_episodes_total{result=\"unsupported\",origin=\"requeue\"} "
+            ),
+            "{out}"
+        );
+        for result in REQUEST_RESULTS {
+            assert!(
+                out.contains(&format!(
+                    "rpodder_analysis_requests_total{{result=\"{result}\"}} "
+                )),
+                "{out}"
+            );
+        }
+        assert!(
+            out.contains("rpodder_analysis_bytes_total{origin=\"copy\"} "),
+            "{out}"
+        );
+        assert!(
+            out.contains("rpodder_analysis_bytes_total{origin=\"playing\"} "),
             "{out}"
         );
         assert!(

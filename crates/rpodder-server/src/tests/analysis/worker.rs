@@ -9,16 +9,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::{Router, body::Bytes, routing::get};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 use rpodder_audio::testkit::{FixtureEpisode, podcast_a, spot2_podcast, steady_tone, wav_bytes};
+use rpodder_audio::time::{ALGO_VERSION, HOP, item_count};
 use rpodder_core::repo::{AnalysisRepo, EpisodeRepo, PodcastRepo, SegmentRepo};
 use rpodder_core::types::{
-    EpisodeSegment, JobStatus, PRIORITY_BACKFILL, PRIORITY_LOW, PRIORITY_NEW, PRIORITY_PLAYING,
-    Podcast, SegmentKind,
+    AnalysisJob, EpisodeSegment, FingerprintMatch, JobOrigin, JobOutcome, JobStatus,
+    NewFingerprint, PRIORITY_BACKFILL, PRIORITY_LOW, PRIORITY_NEW, PRIORITY_PLAYING, PRIORITY_SOON,
+    Podcast, REQUEST_RANK, SegmentKind,
 };
 use rpodder_core::url::normalize_url;
 use rpodder_db::Db;
@@ -26,7 +28,9 @@ use rpodder_feed::{FeedFetcher, MediaFetcher};
 
 use super::super::{TestApp, TestUser};
 use crate::analysis::copy_queue::CopyQueue;
-use crate::analysis::{AnalysisSettings, scheduler, thread::AnalysisThread, worker::Worker};
+use crate::analysis::{
+    AnalysisSettings, budget, scheduler, thread::AnalysisThread, worker::Worker,
+};
 use crate::state::AppState;
 
 const TOKEN_QUERY: &str = "?token=0123456789abcdef0123456789abcdef";
@@ -151,6 +155,7 @@ pub(super) fn settings(keep: i64, backfill: i64) -> AnalysisSettings {
         backfill,
         keep,
         daily_cap_bytes: None,
+        user_cap_bytes: None,
         max_rate_bytes: None,
         max_episode_bytes: 64 * 1024 * 1024,
         start_delay_max: std::time::Duration::ZERO,
@@ -178,11 +183,31 @@ pub(super) async fn drain(w: &Worker) -> usize {
     n
 }
 
+/// The origin a job of `priority` would usually have.
+fn origin_for(priority: i16) -> JobOrigin {
+    match priority {
+        PRIORITY_PLAYING => JobOrigin::Playing,
+        PRIORITY_SOON => JobOrigin::Request,
+        PRIORITY_NEW => JobOrigin::New,
+        PRIORITY_BACKFILL => JobOrigin::Backfill,
+        _ => JobOrigin::Requeue,
+    }
+}
+
 async fn enqueue(app: &TestApp, podcast: &Podcast, episode_id: Uuid, priority: i16) {
-    let inserted =
-        AnalysisRepo::enqueue(&app.repo(), episode_id, podcast.id, priority, 0, Utc::now())
-            .await
-            .unwrap();
+    let origin = origin_for(priority);
+    let inserted = AnalysisRepo::enqueue(
+        &app.repo(),
+        episode_id,
+        podcast.id,
+        priority,
+        0,
+        origin,
+        None,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     assert!(inserted);
 }
 
@@ -269,9 +294,10 @@ async fn worker_end_to_end() {
     let text = crate::routes::health::metrics(axum::extract::State(state))
         .await
         .unwrap();
-    assert!(metric(&text, "rpodder_analysis_episodes_total{result=\"done\"}") >= 4.0);
+    let done_backfill = "rpodder_analysis_episodes_total{result=\"done\",origin=\"backfill\"}";
+    assert!(metric(&text, done_backfill) >= 4.0);
     assert!(metric(&text, "rpodder_analysis_jobs{status=\"done\"}") >= 4.0);
-    assert!(metric(&text, "rpodder_analysis_bytes_total") > 0.0);
+    assert!(metric(&text, "rpodder_analysis_bytes_total{origin=\"backfill\"}") > 0.0);
 
     // Re-analysing everything recomputes the same segments with the same ids.
     let mut before: Vec<Vec<Uuid>> = Vec::new();
@@ -289,8 +315,10 @@ async fn worker_end_to_end() {
     }
 }
 
+/// An episode older than the newest `keep` is stored like any other (there
+/// is no transient path any more), matched against its nearest peers.
 #[tokio::test]
-async fn worker_transient_old_episode() {
+async fn old_episode_is_stored_not_transient() {
     let app = TestApp::new().await;
     let alice = app.create_user("alice").await;
     let eps = podcast_a();
@@ -310,15 +338,15 @@ async fn worker_transient_old_episode() {
         SegmentRepo::analysed_count(&repo, podcast.id)
             .await
             .unwrap(),
-        3
+        4
     );
     let retained = AnalysisRepo::fingerprints_for_podcast(&repo, podcast.id)
         .await
         .unwrap();
-    assert!(retained.iter().all(|m| m.episode_id != ids[0]));
+    assert!(retained.iter().any(|m| m.episode_id == ids[0]));
     let ep1 = segments(&app, ids[0]).await;
-    assert_has(&ep1, SegmentKind::Intro, eps[0].intro, "transient ep1");
-    assert_has(&ep1, SegmentKind::Ad, eps[0].ad.unwrap(), "transient ep1");
+    assert_has(&ep1, SegmentKind::Intro, eps[0].intro, "old ep1");
+    assert_has(&ep1, SegmentKind::Ad, eps[0].ad.unwrap(), "old ep1");
     let job = AnalysisRepo::job_for_episode(&repo, ids[0])
         .await
         .unwrap()
@@ -326,6 +354,9 @@ async fn worker_transient_old_episode() {
     assert_eq!(job.status, JobStatus::Done);
 }
 
+/// With `keep = 2`, ep1 is outside the newest two once ep3 is stored; unused
+/// for 20 days, it is pruned when ep4 arrives (ep4's peers are ep3 and ep2,
+/// so ep1 is not touched), and its partners are recomputed without it.
 #[tokio::test]
 async fn worker_prune_recomputes_partners() {
     let app = TestApp::new().await;
@@ -334,7 +365,7 @@ async fn worker_prune_recomputes_partners() {
     let a = show("a", &eps);
     let base = serve_site(std::slice::from_ref(&a), HashMap::new()).await;
     let (podcast, ids) = publish(&app, &alice, &base, &a, "").await;
-    let w = worker(&app.db, settings(3, 0), Arc::new(CopyQueue::default()));
+    let w = worker(&app.db, settings(2, 0), Arc::new(CopyQueue::default()));
 
     enqueue(&app, &podcast, ids[0], PRIORITY_PLAYING).await;
     enqueue(&app, &podcast, ids[1], PRIORITY_NEW).await;
@@ -355,7 +386,8 @@ async fn worker_prune_recomputes_partners() {
         "ep2 before",
     );
 
-    // ep4 arrives: ep1's fingerprint is pruned (keep 3).
+    // ep1 has not been used for a month; ep4 arrives.
+    age_fingerprint(&app, ids[0], 30).await;
     enqueue(&app, &podcast, ids[3], PRIORITY_LOW).await;
     assert_eq!(drain(&w).await, 1);
     let repo = app.repo();
@@ -366,7 +398,7 @@ async fn worker_prune_recomputes_partners() {
     assert!(retained.iter().all(|m| m.episode_id != ids[0]));
 
     // Its partners lost its evidence: the ad of ep2 and ep3 now recurs in
-    // one other retained episode only.
+    // one peer only.
     let ep2 = segments(&app, ids[1]).await;
     let ep3 = segments(&app, ids[2]).await;
     assert!(
@@ -387,6 +419,38 @@ async fn worker_prune_recomputes_partners() {
         ep1.iter().map(key).collect::<Vec<_>>(),
         ep1_before.iter().map(key).collect::<Vec<_>>()
     );
+}
+
+/// The SQLite pool of a test app (fixture setup the repo traits don't cover).
+fn sqlite_pool(app: &TestApp) -> sqlx::SqlitePool {
+    match &*app.db {
+        Db::Sqlite(pool) => pool.clone(),
+        _ => panic!("expected sqlite"),
+    }
+}
+
+/// Set the episode's fingerprint as last used `days` ago.
+pub(super) async fn age_fingerprint(app: &TestApp, episode_id: Uuid, days: i64) {
+    let at = (Utc::now() - Duration::days(days)).to_rfc3339_opts(SecondsFormat::Micros, true);
+    sqlx::query("UPDATE episode_fingerprints SET last_used_at = ? WHERE episode_id = ?")
+        .bind(at)
+        .bind(episode_id.to_string())
+        .execute(&sqlite_pool(app))
+        .await
+        .unwrap();
+}
+
+/// When the episode's fingerprint was last used.
+pub(super) async fn last_used(app: &TestApp, episode_id: Uuid) -> Option<DateTime<Utc>> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT last_used_at FROM episode_fingerprints WHERE episode_id = ?")
+            .bind(episode_id.to_string())
+            .fetch_optional(&sqlite_pool(app))
+            .await
+            .unwrap();
+    row.and_then(|(at,)| at)
+        .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+        .map(|at| at.with_timezone(&Utc))
 }
 
 // ---------------------------------------------------------------------------
@@ -666,7 +730,7 @@ async fn worker_daily_cap_only_priority_one() {
         .unwrap();
     assert_eq!(waiting.status, JobStatus::Queued);
 
-    // Before the start delay, likewise only priority 1.
+    // Before the start delay, only priorities 1 and 2.
     let early = Worker::new(
         app.db.clone(),
         Arc::new(settings(20, 0)),
@@ -827,4 +891,288 @@ async fn worker_purge_during_job_writes_nothing() {
             "segments written after the purge"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Analysis on request (docs/specs/analysis-requests-phase1.md)
+// ---------------------------------------------------------------------------
+
+/// Enqueue a job with an explicit origin and requester.
+async fn enqueue_as(
+    app: &TestApp,
+    podcast: &Podcast,
+    episode_id: Uuid,
+    (priority, origin): (i16, JobOrigin),
+    requested_by: Option<Uuid>,
+) {
+    let inserted = AnalysisRepo::enqueue(
+        &app.repo(),
+        episode_id,
+        podcast.id,
+        priority,
+        REQUEST_RANK,
+        origin,
+        requested_by,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(inserted);
+}
+
+async fn job_of(app: &TestApp, episode_id: Uuid) -> AnalysisJob {
+    AnalysisRepo::job_for_episode(&app.repo(), episode_id)
+        .await
+        .unwrap()
+        .expect("job kept")
+}
+
+fn early_worker(app: &TestApp, s: AnalysisSettings) -> Worker {
+    Worker::new(
+        app.db.clone(),
+        Arc::new(s),
+        MediaFetcher::with_private("rpodder-test", true),
+        AnalysisThread::spawn("test-analysis").unwrap(),
+        tokio::time::Instant::now() + std::time::Duration::from_secs(3600),
+        Arc::new(CopyQueue::default()),
+    )
+}
+
+#[tokio::test]
+async fn soon_job_claimed_before_start_delay() {
+    let app = TestApp::new().await;
+    let alice = app.create_user("alice").await;
+    let urls = vec![status_server(404).await, status_server(404).await];
+    let (podcast, ids) = podcast_with(&app, &alice, &urls).await;
+    let request = (PRIORITY_SOON, JobOrigin::Request);
+    enqueue_as(&app, &podcast, ids[0], request, Some(alice.user.id)).await;
+    enqueue_as(&app, &podcast, ids[1], (PRIORITY_NEW, JobOrigin::New), None).await;
+
+    let early = early_worker(&app, settings(20, 0));
+    assert!(early.run_once(Utc::now()).await.unwrap());
+    assert!(
+        !early.run_once(Utc::now()).await.unwrap(),
+        "a new episode waits for the start delay"
+    );
+    assert_job(&job_of(&app, ids[0]).await, JobStatus::Failed, "http_404");
+    assert_eq!(job_of(&app, ids[1]).await.status, JobStatus::Queued);
+}
+
+#[tokio::test]
+async fn capped_user_jobs_not_claimed_others_are() {
+    let app = TestApp::new().await;
+    let alice = app.create_user("alice").await;
+    let bob = app.create_user("bob").await;
+    let mut urls = Vec::new();
+    for _ in 0..3 {
+        urls.push(status_server(404).await);
+    }
+    let (podcast, ids) = podcast_with(&app, &alice, &urls).await;
+    budget::add(alice.user.id, Utc::now().date_naive(), 5_000);
+    let request = (PRIORITY_SOON, JobOrigin::Request);
+    enqueue_as(&app, &podcast, ids[0], request, Some(alice.user.id)).await;
+    enqueue_as(&app, &podcast, ids[1], request, Some(bob.user.id)).await;
+    let backfill = (PRIORITY_BACKFILL, JobOrigin::Backfill);
+    enqueue_as(&app, &podcast, ids[2], backfill, None).await;
+
+    let mut capped = settings(20, 0);
+    capped.user_cap_bytes = Some(1_000);
+    let w = worker(&app.db, capped, Arc::new(CopyQueue::default()));
+    assert!(w.run_once(Utc::now()).await.unwrap());
+    assert!(w.run_once(Utc::now()).await.unwrap());
+    assert!(
+        !w.run_once(Utc::now()).await.unwrap(),
+        "alice's request waits for the next day"
+    );
+    assert_eq!(job_of(&app, ids[0]).await.status, JobStatus::Queued);
+    assert_eq!(job_of(&app, ids[1]).await.status, JobStatus::Failed);
+    assert_eq!(job_of(&app, ids[2]).await.status, JobStatus::Failed);
+
+    // Played by someone, it is promoted and runs despite the cap.
+    assert!(
+        AnalysisRepo::promote(&app.repo(), ids[0], PRIORITY_PLAYING)
+            .await
+            .unwrap()
+    );
+    assert!(w.run_once(Utc::now()).await.unwrap());
+    assert_eq!(job_of(&app, ids[0]).await.status, JobStatus::Failed);
+}
+
+#[tokio::test]
+async fn charged_bytes_counted_uncharged_not() {
+    let app = TestApp::new().await;
+    let alice = app.create_user("alice").await;
+    let bob = app.create_user("bob").await;
+    let wav = wav_bytes(&steady_tone(440.0, 10.0), 8_000);
+    let len = i64::try_from(wav.len()).unwrap();
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", wav.len());
+    let body = Arc::new(wav);
+    let mut urls = Vec::new();
+    for _ in 0..3 {
+        urls.push(raw_server(head.clone(), body.clone(), 0, Arc::default()).await);
+    }
+    let (podcast, ids) = podcast_with(&app, &alice, &urls).await;
+    let request = (PRIORITY_SOON, JobOrigin::Request);
+    enqueue_as(&app, &podcast, ids[0], request, Some(alice.user.id)).await;
+    let backfill = (PRIORITY_BACKFILL, JobOrigin::Backfill);
+    enqueue_as(&app, &podcast, ids[1], backfill, None).await;
+    // A requester on a job whose origin is not charged: not counted.
+    let playing = (PRIORITY_PLAYING, JobOrigin::Playing);
+    enqueue_as(&app, &podcast, ids[2], playing, Some(bob.user.id)).await;
+
+    let w = worker(&app.db, settings(20, 0), Arc::new(CopyQueue::default()));
+    assert_eq!(drain(&w).await, 3);
+    let today = Utc::now().date_naive();
+    assert_eq!(budget::used(alice.user.id, today), len);
+    assert_eq!(budget::used(bob.user.id, today), 0);
+    let usage = AnalysisRepo::usage_for(&app.repo(), today).await.unwrap();
+    assert_eq!(usage, 3 * len, "the instance counts every download");
+    // The requester is cleared when the job ends.
+    assert_eq!(job_of(&app, ids[0]).await.requested_by, None);
+}
+
+/// Seed `n` fingerprints of one podcast, released a day apart (index 0 the
+/// oldest), each stored through a claimed job as the worker does. 150 s of
+/// loud audio: no silent hop, so segment edges are not snapped.
+async fn seed_fingerprints(
+    app: &TestApp,
+    user: &TestUser,
+    n: usize,
+) -> (Podcast, Vec<(Uuid, i64)>) {
+    let (podcast, _) = podcast_with(app, user, &[]).await;
+    let repo = app.repo();
+    let samples = 150 * 11_025u64;
+    let items = item_count(samples);
+    let hops = usize::try_from(samples / u64::from(HOP)).unwrap();
+    let first = Utc::now() - Duration::days(1000);
+    let done = JobOutcome {
+        status: JobStatus::Done,
+        reason: None,
+        not_before: None,
+        analysed_duration_ms: Some(150_000),
+    };
+    let mut out = Vec::new();
+    for i in 0..n {
+        let url = format!("http://seed.example/{}/{i}.mp3", podcast.id);
+        let (mut e, _) = EpisodeRepo::get_or_create_for_url(&repo, podcast.id, &url)
+            .await
+            .unwrap();
+        e.mimetype = Some("audio/mpeg".to_string());
+        e.guid = Some(format!("seed-{i}"));
+        e.released = Some(first + Duration::days(i64::try_from(i).unwrap()));
+        EpisodeRepo::update(&repo, &e).await.unwrap();
+        let backfill = (PRIORITY_BACKFILL, JobOrigin::Backfill);
+        enqueue_as(app, &podcast, e.id, backfill, None).await;
+        // After the enqueue: the job is claimable from its `not_before`.
+        let now = Utc::now();
+        let job =
+            AnalysisRepo::claim_next(&repo, now, now + Duration::minutes(45), PRIORITY_LOW, &[])
+                .await
+                .unwrap()
+                .expect("the job just queued");
+        assert_eq!(job.episode_id, e.id);
+        let fp = NewFingerprint {
+            episode_id: e.id,
+            podcast_id: podcast.id,
+            private: false,
+            algo_version: ALGO_VERSION,
+            duration_ms: 150_000,
+            content_length: None,
+            etag: None,
+            fingerprint: vec![0; items * 4],
+            energy: vec![80; hops],
+        };
+        let fp_id = AnalysisRepo::store_fingerprint(&repo, &fp, &[], job.attempts, now)
+            .await
+            .unwrap()
+            .expect("stored");
+        AnalysisRepo::finish_job(&repo, e.id, job.attempts, &done, now)
+            .await
+            .unwrap();
+        out.push((e.id, fp_id));
+    }
+    (podcast, out)
+}
+
+/// `n` fingerprints; the newest matches the next `keep - 1` newest over the
+/// same intro range (items 0..100), so the intro recurs only among the
+/// newest `keep`. Compared with every other fingerprint the share is
+/// (keep − 1)/(n − 1): no intro. Compared with its `keep` peers it is
+/// (keep − 1)/keep: an intro.
+async fn peer_count_case(n: usize, keep: usize) {
+    let app = TestApp::new().await;
+    let alice = app.create_user("alice").await;
+    let (_, fps) = seed_fingerprints(&app, &alice, n).await;
+    let (newest_episode, newest_fp) = fps[n - 1];
+    let matches: Vec<FingerprintMatch> = fps[n - keep..n - 1]
+        .iter()
+        .map(|(_, fp)| FingerprintMatch {
+            fp_a: newest_fp,
+            fp_b: *fp,
+            a_start: 0,
+            a_end: 100,
+            b_start: 0,
+            b_end: 100,
+        })
+        .collect();
+    AnalysisRepo::replace_matches(&app.repo(), newest_fp, &matches)
+        .await
+        .unwrap();
+    let has_intro = |segs: Vec<EpisodeSegment>| segs.iter().any(|s| s.kind == SegmentKind::Intro);
+    let target = std::collections::BTreeSet::from([newest_fp]);
+
+    let global = settings(i64::try_from(n - 1).unwrap(), 0);
+    let w = worker(&app.db, global, Arc::new(CopyQueue::default()));
+    w.recompute_for_tests(&target).await.unwrap();
+    assert!(
+        !has_intro(segments(&app, newest_episode).await),
+        "{n} fingerprints: an intro shared by {keep} is no jingle over all of them"
+    );
+
+    let peers = settings(i64::try_from(keep).unwrap(), 0);
+    let w = worker(&app.db, peers, Arc::new(CopyQueue::default()));
+    w.recompute_for_tests(&target).await.unwrap();
+    let segs = segments(&app, newest_episode).await;
+    assert!(
+        segs.iter().any(|s| s.kind == SegmentKind::Intro),
+        "{n} fingerprints, keep {keep}: [{}]",
+        describe(&segs)
+    );
+}
+
+#[tokio::test]
+async fn recompute_uses_peer_count() {
+    peer_count_case(25, 5).await;
+}
+
+#[tokio::test]
+async fn recompute_uses_peer_count_with_200_fingerprints() {
+    peer_count_case(200, 20).await;
+}
+
+#[tokio::test]
+async fn full_pass_cleanup_prunes_unused_old_fingerprints() {
+    let app = TestApp::new().await;
+    let alice = app.create_user("alice").await;
+    let (podcast, fps) = seed_fingerprints(&app, &alice, 6).await;
+    // Outside the newest 3: the two oldest unused for a month, the third
+    // used yesterday.
+    age_fingerprint(&app, fps[0].0, 30).await;
+    age_fingerprint(&app, fps[1].0, 30).await;
+    age_fingerprint(&app, fps[2].0, 1).await;
+    // The newest 3 stay however long ago they were used.
+    age_fingerprint(&app, fps[5].0, 30).await;
+
+    scheduler::full_pass(&app.db, &settings(3, 0), Utc::now())
+        .await
+        .unwrap();
+    let left: std::collections::HashSet<Uuid> =
+        AnalysisRepo::fingerprints_for_podcast(&app.repo(), podcast.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.episode_id)
+            .collect();
+    let expected: std::collections::HashSet<Uuid> = fps[2..].iter().map(|(e, _)| *e).collect();
+    assert_eq!(left, expected);
 }

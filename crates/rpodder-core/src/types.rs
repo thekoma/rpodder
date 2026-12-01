@@ -437,11 +437,82 @@ impl SegmentKind {
     }
 }
 
-/// Job priorities: a lower number is claimed first.
+/// Job priorities: a lower number is claimed first
+/// (docs/specs/analysis-requests-phase1.md).
 pub const PRIORITY_PLAYING: i16 = 1;
-pub const PRIORITY_NEW: i16 = 2;
-pub const PRIORITY_BACKFILL: i16 = 3;
-pub const PRIORITY_LOW: i16 = 4;
+/// An explicit "Analyse" from the podcast page.
+pub const PRIORITY_SOON: i16 = 2;
+pub const PRIORITY_NEW: i16 = 3;
+/// Automatic backfill, and the episodes after a requested one.
+pub const PRIORITY_BACKFILL: i16 = 4;
+pub const PRIORITY_LOW: i16 = 5;
+
+/// `sort_rank` of requested jobs: above any subscriber count, so a request runs
+/// before automatic backfill at the same priority; minus the index keeps "the
+/// next 5" in podcast order.
+pub const REQUEST_RANK: i64 = 1_000_000_000;
+
+/// Why an analysis job exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobOrigin {
+    /// The episode is being played (`/me/segments`).
+    Playing,
+    /// A user asked for it from the podcast page.
+    Request,
+    /// A new episode of a subscribed podcast.
+    New,
+    /// The newest episodes when a podcast enters analysis.
+    Backfill,
+    /// Queued again by an admin or an algorithm change.
+    Requeue,
+}
+
+impl JobOrigin {
+    pub const ALL: [JobOrigin; 5] = [
+        JobOrigin::Playing,
+        JobOrigin::Request,
+        JobOrigin::New,
+        JobOrigin::Backfill,
+        JobOrigin::Requeue,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobOrigin::Playing => "playing",
+            JobOrigin::Request => "request",
+            JobOrigin::New => "new",
+            JobOrigin::Backfill => "backfill",
+            JobOrigin::Requeue => "requeue",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "playing" => Some(JobOrigin::Playing),
+            "request" => Some(JobOrigin::Request),
+            "new" => Some(JobOrigin::New),
+            "backfill" => Some(JobOrigin::Backfill),
+            "requeue" => Some(JobOrigin::Requeue),
+            _ => None,
+        }
+    }
+
+    /// Whether the downloaded bytes count against the requester's daily cap.
+    pub fn charged(self) -> bool {
+        matches!(self, JobOrigin::Request)
+    }
+
+    /// Position in [`JobOrigin::ALL`], for per-origin counters.
+    pub fn index(self) -> usize {
+        match self {
+            JobOrigin::Playing => 0,
+            JobOrigin::Request => 1,
+            JobOrigin::New => 2,
+            JobOrigin::Backfill => 3,
+            JobOrigin::Requeue => 4,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AnalysisJob {
@@ -457,6 +528,10 @@ pub struct AnalysisJob {
     pub analysed_duration_ms: Option<i64>,
     pub enqueued_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub origin: JobOrigin,
+    /// The user charged for the download; cleared when the job ends. Never
+    /// returned to any client.
+    pub requested_by: Option<Uuid>,
 }
 
 /// How a claimed job ends. `Queued` means "retry at `not_before`".
@@ -626,6 +701,21 @@ pub fn is_analysable(mimetype: Option<&str>, url: Option<&str>) -> bool {
 #[cfg(test)]
 mod analysis_tests {
     use super::*;
+
+    #[test]
+    fn job_origin_round_trip() {
+        for (i, o) in JobOrigin::ALL.into_iter().enumerate() {
+            assert_eq!(JobOrigin::parse(o.as_str()), Some(o));
+            assert_eq!(o.index(), i);
+        }
+        assert_eq!(JobOrigin::parse("ahead"), None);
+    }
+
+    #[test]
+    fn only_request_is_charged() {
+        let charged: Vec<_> = JobOrigin::ALL.into_iter().filter(|o| o.charged()).collect();
+        assert_eq!(charged, vec![JobOrigin::Request]);
+    }
 
     #[test]
     fn is_analysable_cases() {

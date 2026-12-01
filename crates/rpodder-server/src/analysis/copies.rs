@@ -99,6 +99,15 @@ async fn run(w: &Worker, req: &CopyRequest, clock: &Clock) -> Result<Processed, 
     let Some(meta) = metas.into_iter().find(|m| m.episode_id == episode.id) else {
         return Ok(("failed", remembered("failed")));
     };
+    // A copy in use keeps the analysed fingerprint from the unused cleanup.
+    let now = clock.now();
+    with_repo!(db, |repo| AnalysisRepo::touch_fingerprints(
+        &repo,
+        &[meta.id],
+        now
+    )
+    .await)
+    .map_err(db_error)?;
     let data = with_repo!(db, |repo| AnalysisRepo::load_fingerprint(&repo, meta.id)
         .await)
     .map_err(db_error)?;
@@ -139,7 +148,9 @@ async fn run(w: &Worker, req: &CopyRequest, clock: &Clock) -> Result<Processed, 
     // 5. Download.
     let downloaded =
         download_and_fingerprint(&w.fetcher, &w.thread, &url, req.mime.as_deref(), &w.s).await;
-    w.account(&downloaded, clock).await.map_err(db_error)?;
+    w.account(&downloaded, None, None, clock)
+        .await
+        .map_err(db_error)?;
     let fingerprinted = match downloaded.result {
         Ok(f) => f,
         Err(e) => {

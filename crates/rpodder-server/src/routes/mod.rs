@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod analysis_admin;
+pub mod analysis_requests;
 pub mod auth;
 pub mod chapters;
 pub mod devices;

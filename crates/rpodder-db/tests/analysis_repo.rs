@@ -7,7 +7,7 @@
 //! global operations (`claim_next`, `stats`, `purge(None)`, …) see only the
 //! test's own rows. Without the variable the PostgreSQL half is skipped.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
@@ -45,6 +45,9 @@ trait Raw {
     async fn count(&self, sql: String) -> i64;
     async fn set_created_at(&self, episode: Uuid, at: DateTime<Utc>, style: Style);
     async fn migrate_again(&self);
+    /// The backend's `.down.sql` files of migrations 012 to 009, in that order.
+    async fn run_request_downs(&self);
+    async fn column_exists(&self, table: &str, column: &str) -> bool;
 }
 
 impl Raw for SqliteRepo {
@@ -77,6 +80,26 @@ impl Raw for SqliteRepo {
     async fn migrate_again(&self) {
         Db::Sqlite(self.pool.clone()).migrate().await.unwrap();
     }
+
+    async fn run_request_downs(&self) {
+        for down in [
+            include_str!("../../../migrations/sqlite/012_analysis_requests_backfill.down.sql"),
+            include_str!("../../../migrations/sqlite/011_fingerprints_last_used.down.sql"),
+            include_str!("../../../migrations/sqlite/010_analysis_jobs_requested_by.down.sql"),
+            include_str!("../../../migrations/sqlite/009_analysis_jobs_origin.down.sql"),
+        ] {
+            sqlx::raw_sql(down).execute(&self.pool).await.unwrap();
+        }
+    }
+
+    async fn column_exists(&self, table: &str, column: &str) -> bool {
+        sqlx::query_scalar("SELECT COUNT(*) > 0 FROM pragma_table_info(?) WHERE name = ?")
+            .bind(table)
+            .bind(column)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
 }
 
 impl Raw for PgRepo {
@@ -104,6 +127,29 @@ impl Raw for PgRepo {
 
     async fn migrate_again(&self) {
         Db::Postgres(self.pool.clone()).migrate().await.unwrap();
+    }
+
+    async fn run_request_downs(&self) {
+        for down in [
+            include_str!("../../../migrations/postgresql/012_analysis_requests_backfill.down.sql"),
+            include_str!("../../../migrations/postgresql/011_fingerprints_last_used.down.sql"),
+            include_str!("../../../migrations/postgresql/010_analysis_jobs_requested_by.down.sql"),
+            include_str!("../../../migrations/postgresql/009_analysis_jobs_origin.down.sql"),
+        ] {
+            sqlx::raw_sql(down).execute(&self.pool).await.unwrap();
+        }
+    }
+
+    async fn column_exists(&self, table: &str, column: &str) -> bool {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) > 0 FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
     }
 }
 
@@ -213,7 +259,6 @@ both!(
     episode_candidates_order_and_filters,
     drop_queued_for_unsubscribed_rules,
     store_fingerprint_rules,
-    newer_retained_count_rules,
     prune_returns_deleted_and_partners,
     lookup_postings_rules,
     matches_both_orientations,
@@ -236,6 +281,20 @@ both!(
     copies_cascade_with_fingerprint,
     primary_slots_concatenates,
     analysed_content_length_reads_fingerprint,
+    enqueue_stores_origin_and_requester,
+    claim_next_skips_excluded_users_except_playing,
+    finish_job_clears_requester_on_terminal_only,
+    requeue_sets_origin_requeue,
+    jobs_for_episodes_returns_listed,
+    episodes_after_ascending_ties_and_undated,
+    peer_fingerprints_nearest_by_release,
+    peer_fingerprints_undated_target_newest_first,
+    prune_keeps_newest_then_recently_used,
+    prune_removes_unused_outside_newest,
+    prune_all_podcasts_when_none,
+    segment_counts_counts_per_episode,
+    list_for_podcast_breaks_ties_by_created_at,
+    migrations_down_then_up_on_existing_rows,
 );
 
 // ---------------------------------------------------------------------------
@@ -254,6 +313,11 @@ fn mins(m: i64) -> Duration {
 
 fn year(y: i32) -> Option<DateTime<Utc>> {
     Some(Utc.with_ymd_and_hms(y, 6, 1, 0, 0, 0).unwrap())
+}
+
+/// An `unused_before` that no fingerprint is older than.
+fn long_ago() -> DateTime<Utc> {
+    t0() - Duration::days(3_650)
 }
 
 fn day() -> NaiveDate {
@@ -298,7 +362,7 @@ async fn job<R: Repo>(r: &R, episode: Uuid) -> AnalysisJob {
 }
 
 async fn claim<R: Repo>(r: &R, now: DateTime<Utc>, max_priority: i16) -> Option<AnalysisJob> {
-    r.claim_next(now, now + mins(LEASE_MIN), max_priority)
+    r.claim_next(now, now + mins(LEASE_MIN), max_priority, &[])
         .await
         .unwrap()
 }
@@ -341,9 +405,17 @@ async fn run_job<R: Repo>(
     at: DateTime<Utc>,
 ) -> i32 {
     assert!(
-        r.enqueue(ep.id, ep.podcast_id, PRIORITY_PLAYING, 0, at)
-            .await
-            .unwrap()
+        r.enqueue(
+            ep.id,
+            ep.podcast_id,
+            PRIORITY_PLAYING,
+            0,
+            JobOrigin::Playing,
+            None,
+            at
+        )
+        .await
+        .unwrap()
     );
     let j = claim(r, at, PRIORITY_PLAYING).await.expect("claimable");
     assert_eq!(j.episode_id, ep.id);
@@ -365,20 +437,40 @@ async fn fingerprint<R: Repo>(
     version: i16,
     postings: &[(i64, i32)],
 ) -> i64 {
+    fingerprint_at(r, ep, private, version, postings, t0()).await
+}
+
+/// `fingerprint` at `at`, which is also the stored `last_used_at`.
+async fn fingerprint_at<R: Repo>(
+    r: &R,
+    ep: &Episode,
+    private: bool,
+    version: i16,
+    postings: &[(i64, i32)],
+    at: DateTime<Utc>,
+) -> i64 {
     assert!(
-        r.enqueue(ep.id, ep.podcast_id, PRIORITY_PLAYING, 0, t0())
-            .await
-            .unwrap()
+        r.enqueue(
+            ep.id,
+            ep.podcast_id,
+            PRIORITY_PLAYING,
+            0,
+            JobOrigin::Playing,
+            None,
+            at
+        )
+        .await
+        .unwrap()
     );
-    let j = claim(r, t0(), PRIORITY_PLAYING).await.expect("claimable");
+    let j = claim(r, at, PRIORITY_PLAYING).await.expect("claimable");
     assert_eq!(j.episode_id, ep.id);
     let id = r
-        .store_fingerprint(&new_fp(ep, private, version), postings, j.attempts, t0())
+        .store_fingerprint(&new_fp(ep, private, version), postings, j.attempts, at)
         .await
         .unwrap()
         .expect("job is current");
     assert!(
-        r.finish_job(ep.id, j.attempts, &outcome(JobStatus::Done, None), t0())
+        r.finish_job(ep.id, j.attempts, &outcome(JobStatus::Done, None), at)
             .await
             .unwrap()
     );
@@ -483,14 +575,30 @@ async fn enqueue_promote_and_delete<R: Repo>(r: &R) {
     let e = episode(r, p.id, year(2024)).await;
 
     assert!(
-        r.enqueue(e.id, p.id, PRIORITY_BACKFILL, 2, t0())
-            .await
-            .unwrap()
+        r.enqueue(
+            e.id,
+            p.id,
+            PRIORITY_BACKFILL,
+            2,
+            JobOrigin::Backfill,
+            None,
+            t0()
+        )
+        .await
+        .unwrap()
     );
     assert!(
-        !r.enqueue(e.id, p.id, PRIORITY_PLAYING, 0, t0() + mins(1))
-            .await
-            .unwrap(),
+        !r.enqueue(
+            e.id,
+            p.id,
+            PRIORITY_PLAYING,
+            0,
+            JobOrigin::Playing,
+            None,
+            t0() + mins(1)
+        )
+        .await
+        .unwrap(),
         "a second enqueue changes nothing"
     );
     let j = job(r, e.id).await;
@@ -516,9 +624,17 @@ async fn enqueue_promote_and_delete<R: Repo>(r: &R) {
 
     let other = episode(r, p.id, year(2023)).await;
     assert!(
-        r.enqueue(other.id, p.id, PRIORITY_LOW, 0, t0())
-            .await
-            .unwrap()
+        r.enqueue(
+            other.id,
+            p.id,
+            PRIORITY_LOW,
+            0,
+            JobOrigin::Requeue,
+            None,
+            t0()
+        )
+        .await
+        .unwrap()
     );
     let claimed = claim(r, t0(), PRIORITY_LOW).await.unwrap();
     assert_eq!(claimed.episode_id, e.id);
@@ -533,7 +649,15 @@ async fn enqueue_promote_and_delete<R: Repo>(r: &R) {
     assert!(r.job_for_episode(other.id).await.unwrap().is_some());
 
     let missing = r
-        .enqueue(Uuid::now_v7(), p.id, PRIORITY_NEW, 0, t0())
+        .enqueue(
+            Uuid::now_v7(),
+            p.id,
+            PRIORITY_NEW,
+            0,
+            JobOrigin::New,
+            None,
+            t0(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -549,21 +673,61 @@ async fn claim_order_and_max_priority<R: Repo>(r: &R) {
         eps.push(episode(r, p.id, year(2024)).await);
     }
     let [a, b, c, d, e] = [&eps[0], &eps[1], &eps[2], &eps[3], &eps[4]];
-    r.enqueue(a.id, p.id, PRIORITY_BACKFILL, 5, t0())
-        .await
-        .unwrap();
-    r.enqueue(b.id, p.id, PRIORITY_BACKFILL, 10, t0())
-        .await
-        .unwrap();
-    r.enqueue(c.id, p.id, PRIORITY_NEW, 0, t0() + mins(1))
-        .await
-        .unwrap();
-    r.enqueue(d.id, p.id, PRIORITY_BACKFILL, 10, t0() - mins(1))
-        .await
-        .unwrap();
-    r.enqueue(e.id, p.id, PRIORITY_LOW, 100, t0())
-        .await
-        .unwrap();
+    r.enqueue(
+        a.id,
+        p.id,
+        PRIORITY_BACKFILL,
+        5,
+        JobOrigin::Backfill,
+        None,
+        t0(),
+    )
+    .await
+    .unwrap();
+    r.enqueue(
+        b.id,
+        p.id,
+        PRIORITY_BACKFILL,
+        10,
+        JobOrigin::Backfill,
+        None,
+        t0(),
+    )
+    .await
+    .unwrap();
+    r.enqueue(
+        c.id,
+        p.id,
+        PRIORITY_NEW,
+        0,
+        JobOrigin::New,
+        None,
+        t0() + mins(1),
+    )
+    .await
+    .unwrap();
+    r.enqueue(
+        d.id,
+        p.id,
+        PRIORITY_BACKFILL,
+        10,
+        JobOrigin::Backfill,
+        None,
+        t0() - mins(1),
+    )
+    .await
+    .unwrap();
+    r.enqueue(
+        e.id,
+        p.id,
+        PRIORITY_LOW,
+        100,
+        JobOrigin::Requeue,
+        None,
+        t0(),
+    )
+    .await
+    .unwrap();
 
     let now = t0() + mins(2);
     assert!(claim(r, now, PRIORITY_PLAYING).await.is_none());
@@ -602,7 +766,9 @@ async fn claim_order_and_max_priority<R: Repo>(r: &R) {
 async fn claim_reclaims_expired_lease_then_crashes<R: Repo>(r: &R) {
     let p = podcast(r, 1).await;
     let e = episode(r, p.id, year(2024)).await;
-    r.enqueue(e.id, p.id, PRIORITY_NEW, 0, t0()).await.unwrap();
+    r.enqueue(e.id, p.id, PRIORITY_NEW, 0, JobOrigin::New, None, t0())
+        .await
+        .unwrap();
 
     assert_eq!(claim(r, t0(), PRIORITY_LOW).await.unwrap().attempts, 1);
     assert!(
@@ -627,7 +793,9 @@ async fn concurrent_claims_never_share_a_job<R: Repo>(r: &R) {
     let mut expected = HashSet::new();
     for _ in 0..4 {
         let e = episode(r, p.id, year(2024)).await;
-        r.enqueue(e.id, p.id, PRIORITY_NEW, 0, t0()).await.unwrap();
+        r.enqueue(e.id, p.id, PRIORITY_NEW, 0, JobOrigin::New, None, t0())
+            .await
+            .unwrap();
         expected.insert(e.id);
     }
     let (a, b, c, d, e, f) = tokio::join!(
@@ -650,7 +818,9 @@ async fn concurrent_claims_never_share_a_job<R: Repo>(r: &R) {
 async fn lease_token_checks<R: Repo>(r: &R) {
     let p = podcast(r, 1).await;
     let e = episode(r, p.id, year(2024)).await;
-    r.enqueue(e.id, p.id, PRIORITY_NEW, 0, t0()).await.unwrap();
+    r.enqueue(e.id, p.id, PRIORITY_NEW, 0, JobOrigin::New, None, t0())
+        .await
+        .unwrap();
     assert_eq!(claim(r, t0(), PRIORITY_LOW).await.unwrap().attempts, 1);
 
     assert!(r.renew_lease(e.id, 1, t0() + mins(60)).await.unwrap());
@@ -683,7 +853,9 @@ async fn lease_token_checks<R: Repo>(r: &R) {
 async fn finish_job_rules<R: Repo>(r: &R) {
     let p = podcast(r, 1).await;
     let e = episode(r, p.id, year(2024)).await;
-    r.enqueue(e.id, p.id, PRIORITY_NEW, 0, t0()).await.unwrap();
+    r.enqueue(e.id, p.id, PRIORITY_NEW, 0, JobOrigin::New, None, t0())
+        .await
+        .unwrap();
     claim(r, t0(), PRIORITY_LOW).await.unwrap();
 
     assert!(
@@ -740,21 +912,37 @@ async fn reset_running_rules<R: Repo>(r: &R) {
         episode(r, p.id, year(2024)).await,
     ];
     // b reaches its 3rd attempt through two expired one-minute leases.
-    r.enqueue(b.id, p.id, PRIORITY_PLAYING, 0, t0())
-        .await
-        .unwrap();
+    r.enqueue(
+        b.id,
+        p.id,
+        PRIORITY_PLAYING,
+        0,
+        JobOrigin::Playing,
+        None,
+        t0(),
+    )
+    .await
+    .unwrap();
     for (at, attempts) in [(0, 1), (2, 2), (4, 3)] {
         let now = t0() + mins(at);
         let j = r
-            .claim_next(now, now + mins(1), PRIORITY_PLAYING)
+            .claim_next(now, now + mins(1), PRIORITY_PLAYING, &[])
             .await
             .unwrap()
             .unwrap();
         assert_eq!((j.episode_id, j.attempts), (b.id, attempts));
     }
-    r.enqueue(a.id, p.id, PRIORITY_PLAYING, 0, t0() + mins(4))
-        .await
-        .unwrap();
+    r.enqueue(
+        a.id,
+        p.id,
+        PRIORITY_PLAYING,
+        0,
+        JobOrigin::Playing,
+        None,
+        t0() + mins(4),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         claim(r, t0() + mins(4), PRIORITY_PLAYING)
             .await
@@ -762,9 +950,17 @@ async fn reset_running_rules<R: Repo>(r: &R) {
             .episode_id,
         a.id
     );
-    r.enqueue(c.id, p.id, PRIORITY_NEW, 0, t0() + mins(4))
-        .await
-        .unwrap();
+    r.enqueue(
+        c.id,
+        p.id,
+        PRIORITY_NEW,
+        0,
+        JobOrigin::New,
+        None,
+        t0() + mins(4),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(r.reset_running(t0() + mins(6)).await.unwrap(), 2);
     let ja = job(r, a.id).await;
@@ -806,9 +1002,17 @@ async fn requeue_outdated_rules<R: Repo>(r: &R) {
     )
     .await
     .unwrap();
-    r.enqueue(failed.id, p.id, PRIORITY_PLAYING, 0, t0())
-        .await
-        .unwrap();
+    r.enqueue(
+        failed.id,
+        p.id,
+        PRIORITY_PLAYING,
+        0,
+        JobOrigin::Playing,
+        None,
+        t0(),
+    )
+    .await
+    .unwrap();
     let j = claim(r, t0(), PRIORITY_PLAYING).await.unwrap();
     r.store_fingerprint(&new_fp(&failed, false, 0), &[], j.attempts, t0())
         .await
@@ -850,10 +1054,10 @@ async fn queued_or_running_counts<R: Repo>(r: &R) {
     run_job(r, &done, JobStatus::Done, None, t0()).await;
     run_job(r, &failed, JobStatus::Failed, Some("http_404"), t0()).await;
     run_job(r, &running, JobStatus::Running, None, t0()).await;
-    r.enqueue(queued.id, p.id, PRIORITY_NEW, 0, t0())
+    r.enqueue(queued.id, p.id, PRIORITY_NEW, 0, JobOrigin::New, None, t0())
         .await
         .unwrap();
-    r.enqueue(other.id, q.id, PRIORITY_NEW, 0, t0())
+    r.enqueue(other.id, q.id, PRIORITY_NEW, 0, JobOrigin::New, None, t0())
         .await
         .unwrap();
 
@@ -969,7 +1173,7 @@ async fn episode_candidates_order_and_filters<R: Repo>(r: &R) {
         vec![old.id, undated_newer.id, undated_older.id]
     );
 
-    r.enqueue(old.id, p.id, PRIORITY_NEW, 0, t0())
+    r.enqueue(old.id, p.id, PRIORITY_NEW, 0, JobOrigin::New, None, t0())
         .await
         .unwrap();
     assert_eq!(
@@ -1002,12 +1206,28 @@ async fn drop_queued_for_unsubscribed_rules<R: Repo>(r: &R) {
     let other = episode(r, kept.id, year(2024)).await;
 
     run_job(r, &running, JobStatus::Running, None, t0()).await;
-    r.enqueue(queued.id, gone.id, PRIORITY_NEW, 0, t0())
-        .await
-        .unwrap();
-    r.enqueue(other.id, kept.id, PRIORITY_NEW, 0, t0())
-        .await
-        .unwrap();
+    r.enqueue(
+        queued.id,
+        gone.id,
+        PRIORITY_NEW,
+        0,
+        JobOrigin::New,
+        None,
+        t0(),
+    )
+    .await
+    .unwrap();
+    r.enqueue(
+        other.id,
+        kept.id,
+        PRIORITY_NEW,
+        0,
+        JobOrigin::New,
+        None,
+        t0(),
+    )
+    .await
+    .unwrap();
     r.mark_analysis_started(gone.id, t0()).await.unwrap();
     r.mark_analysis_started(kept.id, t0()).await.unwrap();
 
@@ -1032,9 +1252,17 @@ async fn store_fingerprint_rules<R: Repo>(r: &R) {
     let a = episode(r, p.id, year(2023)).await;
     let b = episode(r, p.id, year(2024)).await;
 
-    r.enqueue(a.id, p.id, PRIORITY_PLAYING, 0, t0())
-        .await
-        .unwrap();
+    r.enqueue(
+        a.id,
+        p.id,
+        PRIORITY_PLAYING,
+        0,
+        JobOrigin::Playing,
+        None,
+        t0(),
+    )
+    .await
+    .unwrap();
     let ja = claim(r, t0(), PRIORITY_PLAYING).await.unwrap();
     assert!(
         r.store_fingerprint(&new_fp(&a, false, 1), &[(1, 1)], ja.attempts + 1, t0())
@@ -1086,9 +1314,17 @@ async fn store_fingerprint_rules<R: Repo>(r: &R) {
     assert_eq!(data.energy, expected.energy);
     assert!(r.load_fingerprint(a1 + 1_000).await.unwrap().is_none());
 
-    r.enqueue(b.id, p.id, PRIORITY_PLAYING, 0, t0())
-        .await
-        .unwrap();
+    r.enqueue(
+        b.id,
+        p.id,
+        PRIORITY_PLAYING,
+        0,
+        JobOrigin::Playing,
+        None,
+        t0(),
+    )
+    .await
+    .unwrap();
     let jb = claim(r, t0(), PRIORITY_PLAYING).await.unwrap();
     assert_eq!(jb.episode_id, b.id);
     let b1 = r
@@ -1141,26 +1377,6 @@ async fn store_fingerprint_rules<R: Repo>(r: &R) {
     assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
 }
 
-async fn newer_retained_count_rules<R: Repo>(r: &R) {
-    let p = podcast(r, 1).await;
-    let e1 = episode(r, p.id, year(2020)).await;
-    let e2 = episode(r, p.id, year(2021)).await;
-    let e3 = episode(r, p.id, year(2022)).await;
-    let e4 = episode(r, p.id, None).await;
-    for e in [&e1, &e3, &e4] {
-        fingerprint(r, e, false, 1, &[]).await;
-    }
-    // Newest first: e3, e2, e1, then e4 (no release date).
-    assert_eq!(r.newer_retained_count(p.id, e3.id).await.unwrap(), 0);
-    assert_eq!(r.newer_retained_count(p.id, e2.id).await.unwrap(), 1);
-    assert_eq!(r.newer_retained_count(p.id, e1.id).await.unwrap(), 1);
-    assert_eq!(r.newer_retained_count(p.id, e4.id).await.unwrap(), 2);
-    assert_eq!(
-        r.newer_retained_count(p.id, Uuid::now_v7()).await.unwrap(),
-        0
-    );
-}
-
 async fn prune_returns_deleted_and_partners<R: Repo>(r: &R) {
     let p = podcast(r, 1).await;
     let q = podcast(r, 1).await;
@@ -1201,7 +1417,11 @@ async fn prune_returns_deleted_and_partners<R: Repo>(r: &R) {
     .await
     .unwrap();
 
-    let (mut deleted, partners) = r.prune_fingerprints(p.id, 2).await.unwrap();
+    // max = keep: every fingerprint past the newest 2 goes, however recent.
+    let (mut deleted, partners) = r
+        .prune_fingerprints(Some(p.id), 2, 2, long_ago())
+        .await
+        .unwrap();
     deleted.sort_unstable();
     let mut expected_deleted = vec![f1, f4];
     expected_deleted.sort_unstable();
@@ -1233,12 +1453,17 @@ async fn prune_returns_deleted_and_partners<R: Repo>(r: &R) {
     assert_eq!(r.analysed_count(p.id).await.unwrap(), 2);
     assert_eq!(r.analysed_count(q.id).await.unwrap(), 1);
     assert_eq!(
-        r.prune_fingerprints(p.id, 2).await.unwrap(),
+        r.prune_fingerprints(Some(p.id), 2, 2, long_ago())
+            .await
+            .unwrap(),
         (vec![], vec![])
     );
     assert_eq!(
-        r.prune_fingerprints(p.id, 20).await.unwrap(),
-        (vec![], vec![])
+        r.prune_fingerprints(Some(p.id), 20, 200, t0())
+            .await
+            .unwrap(),
+        (vec![], vec![]),
+        "fewer than keep: nothing goes, even if unused"
     );
 }
 
@@ -1406,22 +1631,22 @@ async fn segments_rules<R: Repo>(r: &R) {
 
     let ids = [e1.id, e2.id, e3.id];
     assert_eq!(
-        r.episodes_with_segments(&ids).await.unwrap(),
-        HashSet::from([e1.id])
+        r.segment_counts(&ids).await.unwrap(),
+        HashMap::from([(e1.id, 1)])
     );
-    assert!(r.episodes_with_segments(&[]).await.unwrap().is_empty());
+    assert!(r.segment_counts(&[]).await.unwrap().is_empty());
     r.replace_for_episode(e2.id, &[seg(e2.id, 0, 5_000, SegmentKind::Unknown, 1)])
         .await
         .unwrap();
     assert_eq!(
-        r.episodes_with_segments(&ids).await.unwrap(),
-        HashSet::from([e1.id, e2.id])
+        r.segment_counts(&ids).await.unwrap(),
+        HashMap::from([(e1.id, 1), (e2.id, 1)])
     );
     r.replace_for_episode(e1.id, &[]).await.unwrap();
     assert!(segments(r, e1.id).await.is_empty());
     assert_eq!(
-        r.episodes_with_segments(&ids).await.unwrap(),
-        HashSet::from([e2.id])
+        r.segment_counts(&ids).await.unwrap(),
+        HashMap::from([(e2.id, 1)])
     );
 
     assert_eq!(r.analysed_count(p.id).await.unwrap(), 0);
@@ -1460,7 +1685,7 @@ async fn requeue_scope<R: Repo>(r: &R) {
     .await;
     run_job(r, &other, JobStatus::Failed, Some("too_large"), t0()).await;
     run_job(r, &running, JobStatus::Running, None, t0()).await;
-    r.enqueue(queued.id, p.id, PRIORITY_NEW, 0, t0())
+    r.enqueue(queued.id, p.id, PRIORITY_NEW, 0, JobOrigin::New, None, t0())
         .await
         .unwrap();
 
@@ -1510,7 +1735,9 @@ async fn purge_one_and_all<R: Repo>(r: &R) {
     r.replace_for_episode(e1.id, &[seg(e1.id, 0, 9_000, SegmentKind::Intro, 1)])
         .await
         .unwrap();
-    r.enqueue(e2.id, p.id, PRIORITY_NEW, 0, t0()).await.unwrap();
+    r.enqueue(e2.id, p.id, PRIORITY_NEW, 0, JobOrigin::New, None, t0())
+        .await
+        .unwrap();
     r.replace_for_episode(e3.id, &[seg(e3.id, 0, 9_000, SegmentKind::Intro, 1)])
         .await
         .unwrap();
@@ -1606,9 +1833,17 @@ async fn stats_rules<R: Repo>(r: &R) {
     .await;
     run_job(r, &running, JobStatus::Running, None, t0() + mins(8)).await;
     for e in &queued {
-        r.enqueue(e.id, e.podcast_id, PRIORITY_NEW, 0, t0())
-            .await
-            .unwrap();
+        r.enqueue(
+            e.id,
+            e.podcast_id,
+            PRIORITY_NEW,
+            0,
+            JobOrigin::New,
+            None,
+            t0(),
+        )
+        .await
+        .unwrap();
     }
     r.replace_for_episode(
         done.id,
@@ -2278,4 +2513,782 @@ async fn analysed_content_length_reads_fingerprint<R: Repo>(r: &R) {
     ))
     .await;
     assert_eq!(r.analysed_content_length(e.id).await.unwrap(), None);
+}
+
+// ---------------------------------------------------------------------------
+// Analysis on request (docs/specs/analysis-requests-phase1.md)
+// ---------------------------------------------------------------------------
+
+fn date(y: i32, m: u32, d: u32) -> Option<DateTime<Utc>> {
+    Some(Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap())
+}
+
+fn episode_ids(metas: Vec<FingerprintMeta>) -> Vec<Uuid> {
+    metas.into_iter().map(|m| m.episode_id).collect()
+}
+
+fn candidate_ids(c: Vec<EpisodeCandidate>) -> Vec<Uuid> {
+    c.into_iter().map(|c| c.id).collect()
+}
+
+async fn fingerprint_ids<R: Repo>(r: &R, podcast: Uuid) -> Vec<i64> {
+    let mut ids: Vec<i64> = r
+        .fingerprints_for_podcast(podcast)
+        .await
+        .unwrap()
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn sorted(mut v: Vec<i64>) -> Vec<i64> {
+    v.sort_unstable();
+    v
+}
+
+async fn enqueue_stores_origin_and_requester<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let u = user(r, false).await;
+    let other = user(r, false).await;
+    let asked = episode(r, p.id, year(2024)).await;
+    let auto = episode(r, p.id, year(2023)).await;
+
+    assert!(
+        r.enqueue(
+            asked.id,
+            p.id,
+            PRIORITY_SOON,
+            REQUEST_RANK,
+            JobOrigin::Request,
+            Some(u),
+            t0()
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        r.enqueue(
+            auto.id,
+            p.id,
+            PRIORITY_BACKFILL,
+            1,
+            JobOrigin::Backfill,
+            None,
+            t0()
+        )
+        .await
+        .unwrap()
+    );
+    let j = job(r, asked.id).await;
+    assert_eq!(
+        (j.origin, j.requested_by, j.priority, j.sort_rank),
+        (JobOrigin::Request, Some(u), PRIORITY_SOON, REQUEST_RANK)
+    );
+    let j = job(r, auto.id).await;
+    assert_eq!((j.origin, j.requested_by), (JobOrigin::Backfill, None));
+
+    // A second enqueue changes nothing: no promotion, no new requester.
+    assert!(
+        !r.enqueue(
+            auto.id,
+            p.id,
+            PRIORITY_SOON,
+            REQUEST_RANK,
+            JobOrigin::Request,
+            Some(other),
+            t0()
+        )
+        .await
+        .unwrap()
+    );
+    let j = job(r, auto.id).await;
+    assert_eq!(
+        (j.origin, j.requested_by, j.priority),
+        (JobOrigin::Backfill, None, PRIORITY_BACKFILL)
+    );
+
+    // queued_requests_for counts the user's queued jobs only.
+    assert_eq!(r.queued_requests_for(u).await.unwrap(), 1);
+    assert_eq!(r.queued_requests_for(other).await.unwrap(), 0);
+    assert_eq!(
+        claim(r, t0(), PRIORITY_SOON).await.unwrap().episode_id,
+        asked.id
+    );
+    assert_eq!(
+        r.queued_requests_for(u).await.unwrap(),
+        0,
+        "running is not queued"
+    );
+
+    // Rows from before migration 009 (NULL) or with an unknown value count as requeue.
+    r.exec(format!(
+        "UPDATE analysis_jobs SET origin = NULL WHERE episode_id = '{}'",
+        auto.id
+    ))
+    .await;
+    assert_eq!(job(r, auto.id).await.origin, JobOrigin::Requeue);
+    r.exec(format!(
+        "UPDATE analysis_jobs SET origin = 'ahead' WHERE episode_id = '{}'",
+        auto.id
+    ))
+    .await;
+    assert_eq!(job(r, auto.id).await.origin, JobOrigin::Requeue);
+
+    // Every origin round-trips.
+    for o in JobOrigin::ALL {
+        let e = episode(r, p.id, year(2020)).await;
+        r.enqueue(e.id, p.id, PRIORITY_LOW, 0, o, None, t0())
+            .await
+            .unwrap();
+        assert_eq!(job(r, e.id).await.origin, o);
+    }
+}
+
+async fn claim_next_skips_excluded_users_except_playing<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let capped = user(r, false).await;
+    let free = user(r, false).await;
+    let bystander = user(r, false).await;
+    let asked = episode(r, p.id, year(2024)).await; // capped, soon
+    let promoted = episode(r, p.id, year(2023)).await; // capped, then playing
+    let automatic = episode(r, p.id, year(2022)).await; // nobody, new
+    let free_next = episode(r, p.id, year(2021)).await; // free, backfill
+
+    r.enqueue(
+        asked.id,
+        p.id,
+        PRIORITY_SOON,
+        REQUEST_RANK,
+        JobOrigin::Request,
+        Some(capped),
+        t0(),
+    )
+    .await
+    .unwrap();
+    r.enqueue(
+        promoted.id,
+        p.id,
+        PRIORITY_SOON,
+        REQUEST_RANK,
+        JobOrigin::Request,
+        Some(capped),
+        t0(),
+    )
+    .await
+    .unwrap();
+    assert!(r.promote(promoted.id, PRIORITY_PLAYING).await.unwrap());
+    r.enqueue(
+        automatic.id,
+        p.id,
+        PRIORITY_NEW,
+        0,
+        JobOrigin::New,
+        None,
+        t0(),
+    )
+    .await
+    .unwrap();
+    r.enqueue(
+        free_next.id,
+        p.id,
+        PRIORITY_BACKFILL,
+        REQUEST_RANK - 1,
+        JobOrigin::Request,
+        Some(free),
+        t0(),
+    )
+    .await
+    .unwrap();
+
+    let excluded = [bystander, capped];
+    let mut claimed = Vec::new();
+    while let Some(j) = r
+        .claim_next(t0(), t0() + mins(LEASE_MIN), PRIORITY_LOW, &excluded)
+        .await
+        .unwrap()
+    {
+        claimed.push(j.episode_id);
+    }
+    assert_eq!(
+        claimed,
+        vec![promoted.id, automatic.id, free_next.id],
+        "the capped user's soon job waits; promoted to playing it does not"
+    );
+    assert_eq!(job(r, asked.id).await.status, JobStatus::Queued);
+
+    // An empty list excludes nobody.
+    let j = r
+        .claim_next(t0(), t0() + mins(LEASE_MIN), PRIORITY_LOW, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j.episode_id, asked.id);
+}
+
+async fn finish_job_clears_requester_on_terminal_only<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let u = user(r, false).await;
+    for status in [JobStatus::Done, JobStatus::Failed, JobStatus::Unsupported] {
+        let e = episode(r, p.id, year(2024)).await;
+        r.enqueue(
+            e.id,
+            p.id,
+            PRIORITY_SOON,
+            REQUEST_RANK,
+            JobOrigin::Request,
+            Some(u),
+            t0(),
+        )
+        .await
+        .unwrap();
+        let j = claim(r, t0(), PRIORITY_SOON).await.unwrap();
+        assert_eq!((j.episode_id, j.requested_by), (e.id, Some(u)));
+        assert!(
+            r.finish_job(e.id, j.attempts, &outcome(status, Some("x")), t0())
+                .await
+                .unwrap()
+        );
+        let j = job(r, e.id).await;
+        assert_eq!(j.status, status);
+        assert_eq!(j.requested_by, None, "{status:?} clears the requester");
+        assert_eq!(j.origin, JobOrigin::Request, "the origin stays");
+    }
+
+    let e = episode(r, p.id, year(2024)).await;
+    r.enqueue(
+        e.id,
+        p.id,
+        PRIORITY_SOON,
+        REQUEST_RANK,
+        JobOrigin::Request,
+        Some(u),
+        t0(),
+    )
+    .await
+    .unwrap();
+    let j = claim(r, t0(), PRIORITY_SOON).await.unwrap();
+    let retry = JobOutcome {
+        status: JobStatus::Queued,
+        reason: Some("network".to_string()),
+        not_before: Some(t0() + mins(10)),
+        analysed_duration_ms: None,
+    };
+    assert!(r.finish_job(e.id, j.attempts, &retry, t0()).await.unwrap());
+    assert_eq!(job(r, e.id).await.requested_by, Some(u), "a retry keeps it");
+    assert_eq!(r.queued_requests_for(u).await.unwrap(), 1);
+    let j = claim(r, t0() + mins(10), PRIORITY_SOON).await.unwrap();
+    assert_eq!(j.requested_by, Some(u));
+    assert!(
+        r.finish_job(
+            e.id,
+            j.attempts,
+            &outcome(JobStatus::Done, None),
+            t0() + mins(11)
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(job(r, e.id).await.requested_by, None);
+}
+
+async fn requeue_sets_origin_requeue<R: Repo>(r: &R) {
+    let p = podcast(r, 2).await;
+    let u = user(r, false).await;
+    let done_fp = episode(r, p.id, year(2021)).await;
+    let failed = episode(r, p.id, year(2022)).await;
+    let outdated = episode(r, p.id, year(2023)).await;
+
+    fingerprint(r, &done_fp, false, 1, &[]).await;
+    run_job(r, &failed, JobStatus::Failed, Some("http_404"), t0()).await;
+    fingerprint(r, &outdated, false, 0, &[]).await;
+    // Finishing cleared the requester; put one back to see the requeues clear it.
+    for e in [&done_fp, &failed, &outdated] {
+        r.exec(format!(
+            "UPDATE analysis_jobs SET origin = 'request', requested_by = '{u}' WHERE episode_id = '{}'",
+            e.id
+        ))
+        .await;
+    }
+
+    assert_eq!(r.requeue_outdated(1, t0() + mins(1)).await.unwrap(), 1);
+    let j = job(r, outdated.id).await;
+    assert_eq!(
+        (j.status, j.priority, j.origin, j.requested_by),
+        (JobStatus::Queued, PRIORITY_LOW, JobOrigin::Requeue, None)
+    );
+
+    assert_eq!(r.requeue(Some(p.id), t0() + mins(2)).await.unwrap(), 2);
+    for e in [&done_fp, &failed] {
+        let j = job(r, e.id).await;
+        assert_eq!(
+            (j.status, j.priority, j.sort_rank, j.origin, j.requested_by),
+            (
+                JobStatus::Queued,
+                PRIORITY_BACKFILL,
+                2,
+                JobOrigin::Requeue,
+                None
+            )
+        );
+    }
+    assert_eq!(r.queued_requests_for(u).await.unwrap(), 0);
+}
+
+async fn jobs_for_episodes_returns_listed<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let q = podcast(r, 1).await;
+    let u = user(r, false).await;
+    let a = episode(r, p.id, year(2022)).await;
+    let b = episode(r, p.id, year(2023)).await;
+    let without_job = episode(r, p.id, year(2024)).await;
+    let elsewhere = episode(r, q.id, year(2024)).await;
+    r.enqueue(a.id, p.id, PRIORITY_NEW, 0, JobOrigin::New, None, t0())
+        .await
+        .unwrap();
+    r.enqueue(
+        b.id,
+        p.id,
+        PRIORITY_SOON,
+        REQUEST_RANK,
+        JobOrigin::Request,
+        Some(u),
+        t0(),
+    )
+    .await
+    .unwrap();
+    r.enqueue(
+        elsewhere.id,
+        q.id,
+        PRIORITY_NEW,
+        0,
+        JobOrigin::New,
+        None,
+        t0(),
+    )
+    .await
+    .unwrap();
+
+    let mut jobs = r
+        .jobs_for_episodes(&[b.id, without_job.id, a.id])
+        .await
+        .unwrap();
+    jobs.sort_by_key(|j| j.episode_id);
+    let mut expected = vec![
+        (a.id, JobOrigin::New, None, PRIORITY_NEW),
+        (b.id, JobOrigin::Request, Some(u), PRIORITY_SOON),
+    ];
+    expected.sort_by_key(|e| e.0);
+    assert_eq!(
+        jobs.iter()
+            .map(|j| (j.episode_id, j.origin, j.requested_by, j.priority))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(r.jobs_for_episodes(&[]).await.unwrap().is_empty());
+    assert!(
+        r.jobs_for_episodes(&[without_job.id])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn episodes_after_ascending_ties_and_undated<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let q = podcast(r, 1).await;
+    let e2020 = episode(r, p.id, year(2020)).await;
+    // Three episodes released together: created_at, then id, breaks the tie.
+    let tie_late = episode(r, p.id, year(2021)).await;
+    let tie_early = episode(r, p.id, year(2021)).await;
+    let tie_early_2 = episode(r, p.id, year(2021)).await;
+    let e2022 = episode(r, p.id, year(2022)).await;
+    let e2023 = episode(r, p.id, year(2023)).await;
+    let undated = episode(r, p.id, None).await;
+    let elsewhere = episode(r, q.id, date(2020, 12, 1)).await;
+    let at = |h: u32| Utc.with_ymd_and_hms(2026, 1, 2, h, 0, 0).unwrap();
+    // Mixed formats on SQLite: the order must not come from text comparison.
+    r.set_created_at(tie_late.id, at(13), Style::Space).await;
+    r.set_created_at(tie_early.id, at(9), Style::Default).await;
+    r.set_created_at(tie_early_2.id, at(9), Style::Default)
+        .await;
+    r.enqueue(e2022.id, p.id, PRIORITY_NEW, 0, JobOrigin::New, None, t0())
+        .await
+        .unwrap();
+
+    let after = |e: Uuid, n: i64| r.episodes_after(p.id, e, n);
+    let all = after(e2020.id, 10).await.unwrap();
+    let urls = EpisodeRepo::primary_urls(r, &[tie_early.id]).await.unwrap();
+    assert_eq!(all[0].url, urls.get(&tie_early.id).cloned(), "primary URL");
+    assert_eq!(all[0].mimetype.as_deref(), Some("audio/mpeg"));
+    assert_eq!(
+        candidate_ids(all),
+        vec![
+            tie_early.id,
+            tie_early_2.id,
+            tie_late.id,
+            e2022.id,
+            e2023.id
+        ],
+        "nearest first; jobs included; undated and other podcasts left out"
+    );
+    assert_eq!(
+        candidate_ids(after(tie_early.id, 2).await.unwrap()),
+        vec![tie_early_2.id, tie_late.id]
+    );
+    assert_eq!(
+        candidate_ids(after(tie_late.id, 5).await.unwrap()),
+        vec![e2022.id, e2023.id]
+    );
+    assert!(
+        after(e2023.id, 5).await.unwrap().is_empty(),
+        "nothing newer"
+    );
+    assert!(
+        after(undated.id, 5).await.unwrap().is_empty(),
+        "undated target"
+    );
+    assert!(after(e2020.id, 0).await.unwrap().is_empty());
+    assert!(after(Uuid::now_v7(), 5).await.unwrap().is_empty());
+    assert!(!candidate_ids(after(e2020.id, 10).await.unwrap()).contains(&elsewhere.id));
+}
+
+async fn peer_fingerprints_nearest_by_release<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let q = podcast(r, 1).await;
+    let target = episode(r, p.id, date(2020, 6, 1)).await;
+    let may = episode(r, p.id, date(2020, 5, 1)).await; // 31 days
+    let july = episode(r, p.id, date(2020, 7, 15)).await; // 44 days
+    let march = episode(r, p.id, date(2020, 3, 1)).await; // 92 days
+    let next_year = episode(r, p.id, date(2021, 1, 1)).await; // 214 days
+    let old = episode(r, p.id, date(2018, 6, 1)).await;
+    let ancient = episode(r, p.id, date(2010, 6, 1)).await;
+    let undated = episode(r, p.id, None).await;
+    let elsewhere = episode(r, q.id, date(2020, 6, 2)).await;
+    for e in [
+        &target, &may, &july, &march, &next_year, &old, &ancient, &undated, &elsewhere,
+    ] {
+        fingerprint(r, e, false, 1, &[]).await;
+    }
+
+    let peers = episode_ids(r.peer_fingerprints(p.id, target.id, 3).await.unwrap());
+    assert_eq!(peers, vec![may.id, july.id, march.id]);
+    let peers = episode_ids(r.peer_fingerprints(p.id, target.id, 20).await.unwrap());
+    assert_eq!(
+        peers,
+        vec![
+            may.id,
+            july.id,
+            march.id,
+            next_year.id,
+            old.id,
+            ancient.id,
+            undated.id
+        ],
+        "own fingerprint and other podcasts left out, undated last"
+    );
+    let metas = r.peer_fingerprints(p.id, target.id, 1).await.unwrap();
+    assert_eq!(metas[0].podcast_id, p.id);
+    assert!(
+        r.peer_fingerprints(p.id, target.id, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // An episode without a fingerprint of its own still gets its neighbours.
+    let unanalysed = episode(r, p.id, date(2010, 7, 1)).await;
+    let peers = episode_ids(r.peer_fingerprints(p.id, unanalysed.id, 2).await.unwrap());
+    assert_eq!(peers, vec![ancient.id, old.id]);
+}
+
+async fn peer_fingerprints_undated_target_newest_first<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let target = episode(r, p.id, None).await;
+    let e2018 = episode(r, p.id, year(2018)).await;
+    let e2021 = episode(r, p.id, year(2021)).await;
+    let e2020 = episode(r, p.id, year(2020)).await;
+    let undated_old = episode(r, p.id, None).await;
+    let undated_new = episode(r, p.id, None).await;
+    let day = |d: u32| Utc.with_ymd_and_hms(2026, 1, d, 0, 0, 0).unwrap();
+    r.set_created_at(undated_old.id, day(1), Style::Default)
+        .await;
+    r.set_created_at(undated_new.id, day(2), Style::Default)
+        .await;
+    r.set_created_at(target.id, day(3), Style::Default).await;
+    for e in [&target, &e2018, &e2021, &e2020, &undated_old, &undated_new] {
+        fingerprint(r, e, false, 1, &[]).await;
+    }
+    let newest_first = vec![e2021.id, e2020.id, e2018.id, undated_new.id, undated_old.id];
+    assert_eq!(
+        episode_ids(r.peer_fingerprints(p.id, target.id, 20).await.unwrap()),
+        newest_first
+    );
+    assert_eq!(
+        episode_ids(r.peer_fingerprints(p.id, target.id, 2).await.unwrap()),
+        vec![e2021.id, e2020.id]
+    );
+    // An unknown episode excludes nothing and also gets the newest order.
+    assert_eq!(
+        episode_ids(r.peer_fingerprints(p.id, Uuid::now_v7(), 20).await.unwrap()),
+        vec![
+            e2021.id,
+            e2020.id,
+            e2018.id,
+            target.id,
+            undated_new.id,
+            undated_old.id
+        ]
+    );
+}
+
+async fn prune_keeps_newest_then_recently_used<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let mut eps = Vec::new();
+    for y in 2001..=2006 {
+        eps.push(episode(r, p.id, year(y)).await);
+    }
+    let mut fps = Vec::new();
+    for e in &eps {
+        fps.push(fingerprint(r, e, false, 1, &[]).await);
+    }
+    let [f1, f2, f3, f4, f5, f6] = [fps[0], fps[1], fps[2], fps[3], fps[4], fps[5]];
+    r.touch_fingerprints(&[], t0() + mins(9)).await.unwrap();
+    r.touch_fingerprints(&[f1], t0() + mins(3)).await.unwrap();
+    r.touch_fingerprints(&[f3], t0() + mins(2)).await.unwrap();
+    r.replace_matches(f6, &[fp_match(f6, f2, (0, 9), (0, 9))])
+        .await
+        .unwrap();
+
+    // keep 2 (f6, f5, newest by release), then max - keep = 2 of the older ones
+    // by last use: f1 (+3 min), f3 (+2 min). f4 and f2 (stored at t0) go.
+    let (deleted, partners) = r
+        .prune_fingerprints(Some(p.id), 2, 4, long_ago())
+        .await
+        .unwrap();
+    assert_eq!(deleted, sorted(vec![f2, f4]));
+    assert_eq!(partners, vec![f6]);
+    assert_eq!(fingerprint_ids(r, p.id).await, sorted(vec![f1, f3, f5, f6]));
+    assert_eq!(
+        r.prune_fingerprints(Some(p.id), 2, 4, long_ago())
+            .await
+            .unwrap(),
+        (vec![], vec![])
+    );
+    // A smaller max drops the least recently used of the older ones.
+    let (deleted, _) = r
+        .prune_fingerprints(Some(p.id), 2, 3, long_ago())
+        .await
+        .unwrap();
+    assert_eq!(deleted, vec![f3]);
+}
+
+async fn prune_removes_unused_outside_newest<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e0 = episode(r, p.id, year(2000)).await;
+    let e1 = episode(r, p.id, year(2001)).await;
+    let e2 = episode(r, p.id, year(2002)).await;
+    let e3 = episode(r, p.id, year(2003)).await;
+    let e4 = episode(r, p.id, year(2004)).await;
+    let e5 = episode(r, p.id, year(2005)).await;
+    let late = episode(r, p.id, year(1999)).await;
+    let f0 = fingerprint(r, &e0, false, 1, &[]).await;
+    let f1 = fingerprint(r, &e1, false, 1, &[(1, 1)]).await;
+    let f2 = fingerprint(r, &e2, false, 1, &[]).await;
+    let f3 = fingerprint(r, &e3, false, 1, &[]).await;
+    let f4 = fingerprint(r, &e4, false, 1, &[]).await;
+    let f5 = fingerprint(r, &e5, false, 1, &[]).await;
+    // Stored 40 days later: a new fingerprint is "used" when stored.
+    let f_late = fingerprint_at(r, &late, false, 1, &[], t0() + Duration::days(40)).await;
+    r.touch_fingerprints(&[f2], t0() + Duration::days(30))
+        .await
+        .unwrap();
+    // A row from before migration 012 ran: no last use. It is never "unused
+    // since", and ranks last by use.
+    r.exec(format!(
+        "UPDATE episode_fingerprints SET last_used_at = NULL WHERE id = {f0}"
+    ))
+    .await;
+
+    // keep 2 (f5, f4) whatever their use; f1 and f3 unused since t0.
+    let cutoff = t0() + Duration::days(20);
+    let (deleted, partners) = r
+        .prune_fingerprints(Some(p.id), 2, 200, cutoff)
+        .await
+        .unwrap();
+    assert_eq!(deleted, sorted(vec![f1, f3]));
+    assert!(partners.is_empty());
+    assert_eq!(
+        fingerprint_ids(r, p.id).await,
+        sorted(vec![f0, f2, f4, f5, f_late])
+    );
+    assert_eq!(
+        r.count(format!(
+            "SELECT COUNT(*) FROM fingerprint_postings WHERE fp_id = {f1}"
+        ))
+        .await,
+        0
+    );
+    // max - keep = 2 of the older ones: f_late (+40 d), f2 (+30 d); NULL ranks last.
+    let (deleted, _) = r
+        .prune_fingerprints(Some(p.id), 2, 4, cutoff)
+        .await
+        .unwrap();
+    assert_eq!(deleted, vec![f0]);
+}
+
+async fn prune_all_podcasts_when_none<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let q = podcast(r, 1).await;
+    let mut by_podcast = Vec::new();
+    for pod in [&p, &q] {
+        let mut fps = Vec::new();
+        for y in [2001, 2002, 2003] {
+            let e = episode(r, pod.id, year(y)).await;
+            fps.push(fingerprint(r, &e, false, 1, &[]).await);
+        }
+        by_podcast.push(fps);
+    }
+    let (p_fps, q_fps) = (&by_podcast[0], &by_podcast[1]);
+
+    let (deleted, _) = r
+        .prune_fingerprints(Some(p.id), 1, 1, long_ago())
+        .await
+        .unwrap();
+    assert_eq!(
+        deleted,
+        sorted(vec![p_fps[0], p_fps[1]]),
+        "one podcast only"
+    );
+    assert_eq!(fingerprint_ids(r, q.id).await, sorted(q_fps.clone()));
+
+    // None: each podcast keeps its own newest (ranked per podcast).
+    let (deleted, _) = r.prune_fingerprints(None, 1, 1, long_ago()).await.unwrap();
+    assert_eq!(deleted, sorted(vec![q_fps[0], q_fps[1]]));
+    assert_eq!(fingerprint_ids(r, p.id).await, vec![p_fps[2]]);
+    assert_eq!(fingerprint_ids(r, q.id).await, vec![q_fps[2]]);
+    assert_eq!(
+        r.prune_fingerprints(None, 1, 1, t0() + Duration::days(365))
+            .await
+            .unwrap(),
+        (vec![], vec![]),
+        "the newest keep are never removed for age"
+    );
+}
+
+async fn segment_counts_counts_per_episode<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let three = episode(r, p.id, year(2022)).await;
+    let one = episode(r, p.id, year(2023)).await;
+    let none = episode(r, p.id, year(2024)).await;
+    r.replace_for_episode(
+        three.id,
+        &[
+            seg(three.id, 0, 9_000, SegmentKind::Intro, 1),
+            seg(three.id, 40_000, 60_000, SegmentKind::Ad, 1),
+            seg(three.id, 140_000, 149_000, SegmentKind::Outro, 1),
+        ],
+    )
+    .await
+    .unwrap();
+    r.replace_for_episode(one.id, &[seg(one.id, 0, 5_000, SegmentKind::Unknown, 1)])
+        .await
+        .unwrap();
+    assert_eq!(
+        r.segment_counts(&[three.id, one.id, none.id, Uuid::now_v7(), one.id])
+            .await
+            .unwrap(),
+        HashMap::from([(three.id, 3), (one.id, 1)])
+    );
+}
+
+async fn list_for_podcast_breaks_ties_by_created_at<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let first = episode(r, p.id, year(2024)).await;
+    let second = episode(r, p.id, year(2024)).await;
+    let third = episode(r, p.id, year(2024)).await;
+    let at = |h: u32| Utc.with_ymd_and_hms(2026, 1, 2, h, 0, 0).unwrap();
+    // created_at against the insertion order, so the id cannot explain the result.
+    r.set_created_at(first.id, at(12), Style::Default).await;
+    r.set_created_at(second.id, at(8), Style::Default).await;
+    r.set_created_at(third.id, at(10), Style::Default).await;
+
+    let mut seen = Vec::new();
+    for offset in [0, 2] {
+        let page = EpisodeRepo::list_for_podcast(r, p.id, 2, offset)
+            .await
+            .unwrap();
+        seen.extend(page.into_iter().map(|e| e.id));
+    }
+    assert_eq!(seen, vec![first.id, third.id, second.id]);
+}
+
+/// 009–012 on a database with jobs and a fingerprint: the down files restore
+/// the four-level scale, and running the migrations again shifts once. On
+/// PostgreSQL this is the only run of 012 against existing rows.
+async fn migrations_down_then_up_on_existing_rows<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let analysed = episode(r, p.id, year(2020)).await;
+    fingerprint(r, &analysed, false, 1, &[]).await;
+    let levels = [
+        (PRIORITY_PLAYING, JobOrigin::Playing),
+        (PRIORITY_NEW, JobOrigin::New),
+        (PRIORITY_BACKFILL, JobOrigin::Backfill),
+        (PRIORITY_LOW, JobOrigin::Requeue),
+    ];
+    let mut eps = Vec::new();
+    for (priority, origin) in levels {
+        let e = episode(r, p.id, year(2024)).await;
+        r.enqueue(e.id, p.id, priority, 0, origin, None, t0())
+            .await
+            .unwrap();
+        eps.push(e);
+    }
+    let columns = [
+        ("analysis_jobs", "origin"),
+        ("analysis_jobs", "requested_by"),
+        ("episode_fingerprints", "last_used_at"),
+    ];
+
+    r.run_request_downs().await;
+    for (table, column) in columns {
+        assert!(!r.column_exists(table, column).await, "{column} dropped");
+    }
+    let mut old = Vec::new();
+    for e in &eps {
+        old.push(
+            r.count(format!(
+                "SELECT CAST(priority AS BIGINT) FROM analysis_jobs WHERE episode_id = '{}'",
+                e.id
+            ))
+            .await,
+        );
+    }
+    assert_eq!(old, vec![1, 2, 3, 4], "back to the old scale");
+
+    r.migrate_again().await;
+    for (table, column) in columns {
+        assert!(r.column_exists(table, column).await, "{column} added again");
+    }
+    let mut jobs = Vec::new();
+    for e in &eps {
+        let j = job(r, e.id).await;
+        jobs.push((j.priority, j.origin));
+    }
+    assert_eq!(jobs, levels.to_vec(), "shifted once, origins derived");
+    assert_eq!(
+        r.count(
+            "SELECT COUNT(*) FROM episode_fingerprints WHERE last_used_at = analysed_at"
+                .to_string()
+        )
+        .await,
+        1
+    );
+    r.migrate_again().await;
+    assert_eq!(
+        job(r, eps[1].id).await.priority,
+        PRIORITY_NEW,
+        "a re-run shifts nothing"
+    );
 }

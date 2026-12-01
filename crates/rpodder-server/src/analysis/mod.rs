@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use rpodder_core::error::AppError;
 use rpodder_core::privacy::is_likely_private_url;
-use rpodder_core::types::{Episode, Podcast};
+use rpodder_core::types::{Episode, Podcast, is_analysable};
 use rpodder_db::Db;
 
 use crate::config::AppConfig;
@@ -36,6 +36,7 @@ macro_rules! with_repo {
     };
 }
 
+pub mod budget;
 pub mod copy_queue;
 pub mod limiter;
 pub mod metrics;
@@ -58,10 +59,14 @@ pub struct AnalysisSettings {
     pub workers: usize,
     /// Newest analysable episodes queued when a podcast enters analysis.
     pub backfill: i64,
-    /// Fingerprints kept per podcast (at least 3).
+    /// Newest fingerprints always kept per podcast, and how many neighbours
+    /// each episode is compared with (at least 3).
     pub keep: i64,
     /// Daily download cap; `None` = no cap.
     pub daily_cap_bytes: Option<i64>,
+    /// Daily download cap per user, for analyses that user requested; `None`
+    /// = no cap.
+    pub user_cap_bytes: Option<i64>,
     /// Per-transfer rate limit in bytes per second; `None` = no limit.
     pub max_rate_bytes: Option<u64>,
     /// Downloads above this size are aborted.
@@ -70,20 +75,34 @@ pub struct AnalysisSettings {
     pub start_delay_max: Duration,
 }
 
+/// Fingerprints kept per podcast at most: the newest `keep`, plus the most
+/// recently used of the older ones.
+#[cfg_attr(not(feature = "audio-analysis"), allow(dead_code))]
+pub const MAX_FINGERPRINTS_PER_PODCAST: i64 = 200;
+/// A fingerprint outside the newest `keep` unused for this long is removed.
+#[cfg_attr(not(feature = "audio-analysis"), allow(dead_code))]
+pub const FINGERPRINT_UNUSED_DAYS: i64 = 20;
+/// The most queued requested jobs one user may have.
+pub const REQUEST_QUEUE_MAX: i64 = 20;
+
 const MAX_WORKERS: usize = 8;
 /// The learning gate needs 3 analysed episodes, so fewer are never kept.
 const MIN_KEEP: u32 = 3;
 const MIB: u64 = 1024 * 1024;
 
+/// A daily cap in MB as bytes; 0 or a negative value (the default -1) means no cap.
+fn cap_bytes(mb: i64) -> Option<i64> {
+    (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
+}
+
 impl From<&AppConfig> for AnalysisSettings {
     fn from(cfg: &AppConfig) -> Self {
-        let daily = cfg.analysis_daily_mb.saturating_mul(MIB);
         Self {
             workers: cfg.analysis_workers.clamp(1, MAX_WORKERS),
             backfill: i64::from(cfg.analysis_backfill_episodes),
             keep: i64::from(cfg.analysis_episodes_per_podcast.max(MIN_KEEP)),
-            daily_cap_bytes: (cfg.analysis_daily_mb > 0)
-                .then(|| i64::try_from(daily).unwrap_or(i64::MAX)),
+            daily_cap_bytes: cap_bytes(cfg.analysis_daily_mb),
+            user_cap_bytes: cap_bytes(cfg.analysis_user_daily_mb),
             max_rate_bytes: (cfg.analysis_max_rate_kb > 0)
                 .then(|| cfg.analysis_max_rate_kb.saturating_mul(1024)),
             max_episode_bytes: cfg.analysis_max_episode_mb.max(1).saturating_mul(MIB),
@@ -184,6 +203,25 @@ pub fn from_feed(podcast: &Podcast, episode: &Episode) -> bool {
         && (episode.mimetype.is_some() || episode.guid.is_some() || episode.released.is_some())
 }
 
+/// Whether the episode can be analysed: it came from a feed read and its
+/// primary URL (no fallback) is audio.
+pub fn episode_analysable(podcast: &Podcast, episode: &Episode, primary: Option<&str>) -> bool {
+    primary.is_some()
+        && from_feed(podcast, episode)
+        && is_analysable(episode.mimetype.as_deref(), primary)
+}
+
+/// When jobs held by a daily cap resume: the next 00:00 UTC after `today`,
+/// in RFC 3339.
+pub fn resumes_at(today: chrono::NaiveDate) -> String {
+    today
+        .succ_opt()
+        .unwrap_or(today)
+        .and_time(chrono::NaiveTime::MIN)
+        .and_utc()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
 /// Take the podcasts waiting for the scheduler.
 #[cfg_attr(not(feature = "audio-analysis"), allow(dead_code))]
 fn take_pending() -> Vec<Uuid> {
@@ -231,6 +269,7 @@ pub async fn start(
         backfill = settings.backfill,
         keep = settings.keep,
         daily_cap_bytes = settings.daily_cap_bytes,
+        user_cap_bytes = settings.user_cap_bytes,
         max_rate_bytes = settings.max_rate_bytes,
         max_episode_bytes = settings.max_episode_bytes,
         start_in_secs = delay.as_secs(),
@@ -274,14 +313,33 @@ mod tests {
         assert_eq!(s.daily_cap_bytes, None);
         assert_eq!(s.max_rate_bytes, None);
         assert_eq!(s.max_episode_bytes, MIB);
+        assert_eq!(
+            AnalysisSettings::from(&config(serde_json::json!({"analysis_user_daily_mb": 0})))
+                .user_cap_bytes,
+            None
+        );
 
         let d = AnalysisSettings::from(&config(serde_json::json!({})));
         assert_eq!(d.workers, 1);
         assert_eq!(d.backfill, 3);
         assert_eq!(d.keep, 20);
-        assert_eq!(d.daily_cap_bytes, Some(2048 * 1024 * 1024));
+        // No daily caps unless configured (-1 by default).
+        assert_eq!(d.daily_cap_bytes, None);
+        assert_eq!(d.user_cap_bytes, None);
+        let capped = AnalysisSettings::from(&config(serde_json::json!({
+            "analysis_daily_mb": 2048,
+            "analysis_user_daily_mb": -1,
+        })));
+        assert_eq!(capped.daily_cap_bytes, Some(2048 * 1024 * 1024));
+        assert_eq!(capped.user_cap_bytes, None);
         assert_eq!(d.max_rate_bytes, Some(2048 * 1024));
         assert_eq!(d.max_episode_bytes, 512 * MIB);
         assert_eq!(d.start_delay_max, Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn resumes_at_next_utc_midnight() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        assert_eq!(resumes_at(day), "2027-01-01T00:00:00Z");
     }
 }

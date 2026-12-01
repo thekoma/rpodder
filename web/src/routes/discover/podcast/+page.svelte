@@ -2,12 +2,16 @@
   import {
     ArrowLeft, Copy, Check, Plus, BookmarkCheck, RefreshCw, Globe, Download, ExternalLink, ChevronLeft, ChevronRight,
   } from '@lucide/svelte';
-  import { getPodcastEpisodes, forceUpdateSingleFeed, type PodcastEpisodesResponse } from '#lib/api.js';
+  import { getPodcastEpisodes, forceUpdateSingleFeed, requestAnalysis, type EpisodeListItem, type PodcastEpisodesResponse } from '#lib/api.js';
   import { auth, isAuthError, sessionExpired } from '#lib/auth.svelte.js';
   import { browser } from '$app/env';
   import { page } from '$app/state';
   import PlayButton from '#lib/components/PlayButton.svelte';
   import Cover from '#lib/components/Cover.svelte';
+  import EpisodeMenu from '#lib/components/EpisodeMenu.svelte';
+  import AnalysisMark from '#lib/components/AnalysisMark.svelte';
+  import { menuItems, requestToast, rowMark, shouldRefresh } from '#lib/analysisState.js';
+  import { POLL_MAX_MS, POLL_MS } from '#lib/segments.js';
   import { podcastPositions } from '#lib/positions.js';
   import { isPlayable, isSafeMediaUrl, normalizeUrl, type KnownPosition } from '#lib/playerLogic.js';
   import { shownProgress } from '#lib/progress.svelte.js';
@@ -35,8 +39,15 @@
   let checkingFeed = $state(false);
   let recheckTimer: ReturnType<typeof setTimeout> | undefined;
   let lastUrl = '';
+  // Every fetch of the episode list takes a number; only the one started last may apply its answer.
+  let fetchSeq = 0;
+  // Episodes with an analysis request in flight (their menu items are disabled).
+  let pending = $state.raw(new Set<string>());
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let refreshStarted = 0;
+  let refreshGen = 0;
 
-  $effect(() => () => clearTimeout(recheckTimer));
+  $effect(() => () => { clearTimeout(recheckTimer); stopRefresh(); });
 
   // React to URL changes
   $effect(() => {
@@ -46,6 +57,7 @@
     if (url === lastUrl) return;
     lastUrl = url;
     clearTimeout(recheckTimer);
+    stopRefresh();
     checkingFeed = false;
     podcastUrl = url;
     data = null;
@@ -62,17 +74,87 @@
 
   function loadData(pg: number): Promise<void> {
     const url = podcastUrl;
+    const seq = ++fetchSeq;
     loading = true;
     currentPage = pg;
     checkingFeed = false;
     clearTimeout(recheckTimer);
+    stopRefresh();
     return getPodcastEpisodes(url, pg).then(d => {
-      if (url !== podcastUrl) return;
+      if (seq !== fetchSeq || url !== podcastUrl) return;
       data = d;
       dataUrl = url;
       loading = false;
       if (pg === 0 && d?.refreshing) recheckFeed(url);
-    }).catch(() => { if (url === podcastUrl) loading = false; });
+      if (d && shouldRefresh(d.episodes)) startRefresh();
+    }).catch(() => { if (seq === fetchSeq && url === podcastUrl) loading = false; });
+  }
+
+  // Re-read the current page in place (no spinner). True when its answer was applied.
+  async function refreshPage(): Promise<boolean> {
+    const url = podcastUrl;
+    const pg = currentPage;
+    const seq = ++fetchSeq;
+    try {
+      const d = await getPodcastEpisodes(url, pg);
+      if (seq !== fetchSeq || url !== podcastUrl || pg !== currentPage) return false;
+      loading = false;
+      if (!d) return false;
+      data = d;
+      dataUrl = url;
+      return true;
+    } catch {
+      if (seq === fetchSeq) loading = false;
+      return false;
+    }
+  }
+
+  function stopRefresh() {
+    clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+    // A tick already awaiting its fetch must not schedule the next one.
+    refreshGen++;
+  }
+
+  function scheduleRefresh() {
+    if (refreshTimer) return;
+    const gen = refreshGen;
+    refreshTimer = setTimeout(async () => {
+      refreshTimer = undefined;
+      await refreshPage();
+      if (gen !== refreshGen) return;
+      if (data && shouldRefresh(data.episodes) && Date.now() - refreshStarted < POLL_MAX_MS) scheduleRefresh();
+    }, POLL_MS);
+  }
+
+  // Poll while some row is queued or running, for at most POLL_MAX_MS.
+  function startRefresh() {
+    if (refreshTimer) return;
+    refreshStarted = Date.now();
+    scheduleRefresh();
+  }
+
+  async function analyse(ep: EpisodeListItem, following: 0 | 5) {
+    const episodeUrl = ep.url;
+    if (!episodeUrl || pending.has(episodeUrl)) return;
+    const url = dataUrl;
+    const before = ep.analysis;
+    pending = new Set(pending).add(episodeUrl);
+    try {
+      const r = await requestAnalysis(url, episodeUrl, following);
+      // Where the row stands now; the state it had before when the re-fetch fails.
+      let clicked = before;
+      if (r.ok && url === podcastUrl && (await refreshPage())) {
+        clicked = data?.episodes.find(e => e.url === episodeUrl)?.analysis ?? before;
+      }
+      const t = requestToast(r, clicked);
+      if (t.error) notifyError(t.text); else notify(t.text);
+      if (r.ok && url === podcastUrl) startRefresh();
+    } finally {
+      const next = new Set(pending);
+      next.delete(episodeUrl);
+      pending = next;
+    }
   }
 
   // Fetch page 0 again after a while, up to `tries` times while the server
@@ -82,8 +164,9 @@
     clearTimeout(recheckTimer);
     recheckTimer = setTimeout(() => {
       if (url !== podcastUrl || currentPage !== 0 || !checkingFeed) return;
+      const seq = ++fetchSeq;
       getPodcastEpisodes(url, 0).then(d => {
-        if (url !== podcastUrl || currentPage !== 0) return;
+        if (seq !== fetchSeq || url !== podcastUrl || currentPage !== 0) return;
         if (!d) { checkingFeed = false; return; }
         data = d;
         if (d.refreshing && tries > 1) recheckFeed(url, tries - 1);
@@ -149,6 +232,8 @@
         notify(`Subscribed to ${title}`);
       }
       await refreshSubscribed();
+      // The analysis field (and the menu) appears or goes away with the subscription.
+      if (url === podcastUrl && isSubscribed !== wasSubscribed) await loadData(currentPage);
     } catch (e) {
       if (isAuthError(e)) { sessionExpired(username); return; }
       notifyError(wasSubscribed ? "Couldn't unsubscribe, try again." : "Couldn't subscribe, try again.");
@@ -336,19 +421,29 @@
               <div class="min-w-0 flex-1">
                 <div class="flex items-start justify-between gap-3">
                   <h3 class="font-semibold leading-snug {r.played ? 'text-ink-2' : ''}">{ep.title}</h3>
-                  {#if ep.url && isSafeMediaUrl(ep.url)}
-                    {#if ep.media}
-                      <a href={ep.url} download target="_blank" rel="noopener noreferrer"
-                        class="btn btn-quiet btn-sm btn-icon shrink-0 -mt-1 -mr-1" aria-label="Download {ep.title}" title="Download episode">
-                        <Download class="w-4 h-4" />
-                      </a>
-                    {:else}
-                      <a href={ep.url} target="_blank" rel="noopener noreferrer"
-                        class="btn btn-quiet btn-sm btn-icon shrink-0 -mt-1 -mr-1" aria-label="Open {ep.title}" title="Open episode page">
-                        <ExternalLink class="w-4 h-4" />
-                      </a>
+                  <div class="flex items-center shrink-0 -mt-1 -mr-1">
+                    {#if ep.analysis && ep.url}
+                      {@const mi = menuItems(ep.analysis, r.n > 1, !!ep.released)}
+                      {@const busy = pending.has(ep.url)}
+                      <EpisodeMenu label="More actions for {ep.title}" items={[
+                        { label: mi.analyse.label, disabled: !mi.analyse.enabled || busy, onSelect: () => analyse(ep, 0) },
+                        ...(mi.analyseNext ? [{ label: mi.analyseNext.label, disabled: busy, onSelect: () => analyse(ep, 5) }] : []),
+                      ]} />
                     {/if}
-                  {/if}
+                    {#if ep.url && isSafeMediaUrl(ep.url)}
+                      {#if ep.media}
+                        <a href={ep.url} download target="_blank" rel="noopener noreferrer"
+                          class="btn btn-quiet btn-sm btn-icon shrink-0" aria-label="Download {ep.title}" title="Download episode">
+                          <Download class="w-4 h-4" />
+                        </a>
+                      {:else}
+                        <a href={ep.url} target="_blank" rel="noopener noreferrer"
+                          class="btn btn-quiet btn-sm btn-icon shrink-0" aria-label="Open {ep.title}" title="Open episode page">
+                          <ExternalLink class="w-4 h-4" />
+                        </a>
+                      {/if}
+                    {/if}
+                  </div>
                 </div>
                 {#if r.summary}<p class="text-sm text-ink-2 mt-1 line-clamp-2 max-w-[75ch]">{r.summary}</p>{/if}
                 <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-ink-3">
@@ -370,6 +465,7 @@
                   {:else if r.started}
                     <span class="stamp text-red">{minutesLeft(r.position, r.total)} min left</span>
                   {/if}
+                  <AnalysisMark mark={rowMark(ep.analysis)} />
                 </div>
               </div>
             </li>

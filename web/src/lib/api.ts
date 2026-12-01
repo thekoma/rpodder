@@ -106,6 +106,9 @@ export interface EpisodeListItem {
   mimetype?: string;
   url?: string;
   media?: boolean;
+  has_segments?: boolean;
+  /** Present for a subscribed, signed-in caller when analysis is on. */
+  analysis?: EpisodeAnalysis;
 }
 
 export interface PodcastEpisodesResponse {
@@ -768,4 +771,35 @@ export function reanalyse(podcastUrl?: string): Promise<number | null> {
 
 export function purgeAnalysis(podcastUrl?: string): Promise<number | null> {
   return analysisAction('purge', 'purged', podcastUrl);
+}
+
+// --- Analysis on request ---
+
+export type AnalysisState = 'none' | 'queued' | 'running' | 'waiting' | 'learning' | 'done' | 'failed' | 'unsupported';
+export interface EpisodeAnalysis {
+  state: AnalysisState;
+  analysable: boolean;
+  segments?: number;
+  reason?: string;
+  resumes_at?: string;
+}
+export interface AnalysisRequestResult {
+  result: 'queued' | 'already' | 'unsupported';
+  queued: number;
+  deferred: { reason: 'user_cap' | 'instance_cap'; resumes_at: string } | null;
+}
+/** A network error is `status: 0`. */
+export type AnalysisRequestOutcome = { ok: true; body: AnalysisRequestResult } | { ok: false; status: number };
+
+export async function requestAnalysis(podcast: string, episode: string, following: 0 | 5): Promise<AnalysisRequestOutcome> {
+  try {
+    const resp = await request('/api/2/me/analysis/requests', {
+      method: 'POST',
+      body: JSON.stringify({ podcast, episode, following }),
+    });
+    if (!resp.ok) return { ok: false, status: resp.status };
+    return { ok: true, body: await resp.json() };
+  } catch {
+    return { ok: false, status: 0 };
+  }
 }

@@ -110,8 +110,9 @@ rpodder can find recurring segments (intro and outro jingles, repeated sponsor r
 | `RPODDER_AUDIO_ANALYSIS_ENABLED` | `true` | Turn audio analysis on or off for the whole instance. Builds made with `--no-default-features` don't include it |
 | `RPODDER_ANALYSIS_WORKERS` | `1` | Episodes downloaded and decoded at the same time (1 to 8). Leave it at 1 on a Raspberry Pi |
 | `RPODDER_ANALYSIS_BACKFILL_EPISODES` | `3` | Newest episodes queued when a podcast starts being analysed |
-| `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` | `20` | Fingerprints kept per podcast (minimum 3). Older ones are pruned |
-| `RPODDER_ANALYSIS_DAILY_MB` | `2048` | Most it downloads per UTC day, in MB. `0` removes the cap. Once reached, only the episode someone is playing is analysed until midnight |
+| `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` | `20` | Newest fingerprints always kept per podcast, and how many neighbours each episode is compared with (minimum 3). Older ones are kept too, up to 200, until unused for 20 days |
+| `RPODDER_ANALYSIS_DAILY_MB` | `-1` | Most it downloads per UTC day, in MB. `-1` (the default) or `0` means no cap. Once reached, only the episode someone is playing is analysed until midnight |
+| `RPODDER_ANALYSIS_USER_DAILY_MB` | `-1` | Most one user's analysis requests may download per UTC day, in MB. `-1` (the default) or `0` means no cap. Requests over it wait for the next day. Counted in memory, so a restart resets it |
 | `RPODDER_ANALYSIS_MAX_RATE_KB` | `2048` | Download speed per transfer, in KB/s. `0` removes the limit |
 | `RPODDER_ANALYSIS_MAX_EPISODE_MB` | `512` | An episode larger than this is given up on |
 | `RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES` | `60` | After a start, background analysis waits 10 seconds plus a random delay of up to this many minutes, so restarts and upgrades don't all start downloading at once. The episode being played is analysed at once |

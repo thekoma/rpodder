@@ -8,7 +8,7 @@ use uuid::Uuid;
 use rpodder_core::error::AppError;
 use rpodder_core::repo::{AnalysisRepo, PodcastRepo, SegmentRepo};
 use rpodder_core::types::{
-    EpisodeCandidate, PRIORITY_BACKFILL, PRIORITY_NEW, Podcast, is_analysable,
+    EpisodeCandidate, JobOrigin, PRIORITY_BACKFILL, PRIORITY_NEW, Podcast, is_analysable,
 };
 use rpodder_db::Db;
 
@@ -53,18 +53,23 @@ pub async fn ensure_jobs_for_podcast(
     Ok(inserted)
 }
 
+/// Enqueue `candidates` with `priority`, `sort_rank` and `origin`, charged to
+/// nobody.
 async fn enqueue_all<'a>(
     db: &Db,
     podcast_id: Uuid,
     candidates: impl Iterator<Item = &'a EpisodeCandidate>,
-    priority: i16,
-    sort_rank: i64,
+    (priority, sort_rank): (i16, i64),
+    origin: JobOrigin,
     now: DateTime<Utc>,
 ) -> Result<u64> {
     let mut inserted = 0;
     for c in candidates {
         let new = with_repo!(db, |repo| {
-            AnalysisRepo::enqueue(&repo, c.id, podcast_id, priority, sort_rank, now).await
+            AnalysisRepo::enqueue(
+                &repo, c.id, podcast_id, priority, sort_rank, origin, None, now,
+            )
+            .await
         })?;
         inserted += u64::from(new);
     }
@@ -89,8 +94,8 @@ async fn backfill(
         db,
         podcast.id,
         chosen,
-        PRIORITY_BACKFILL,
-        podcast.subscribers,
+        (PRIORITY_BACKFILL, podcast.subscribers),
+        JobOrigin::Backfill,
         now,
     )
     .await?;
@@ -115,8 +120,8 @@ async fn queue_new(
         db,
         podcast.id,
         candidates.iter().filter(analysable),
-        PRIORITY_NEW,
-        0,
+        (PRIORITY_NEW, 0),
+        JobOrigin::New,
         now,
     )
     .await
@@ -152,15 +157,16 @@ async fn top_up(
         db,
         podcast.id,
         candidates.iter().filter(analysable).take(missing),
-        PRIORITY_BACKFILL,
-        podcast.subscribers,
+        (PRIORITY_BACKFILL, podcast.subscribers),
+        JobOrigin::Backfill,
         now,
     )
     .await
 }
 
 /// Drop the queue of podcasts nobody subscribes to any more (a resubscribed
-/// podcast starts afresh), then ensure the jobs of every subscribed podcast.
+/// podcast starts afresh), ensure the jobs of every subscribed podcast, then
+/// remove old fingerprints nobody used for a while.
 #[cfg_attr(not(feature = "audio-analysis"), allow(dead_code))]
 pub async fn full_pass(db: &Db, s: &AnalysisSettings, now: DateTime<Utc>) -> Result<()> {
     with_repo!(db, |repo| AnalysisRepo::drop_queued_for_unsubscribed(&repo)
@@ -170,6 +176,35 @@ pub async fn full_pass(db: &Db, s: &AnalysisSettings, now: DateTime<Utc>) -> Res
         if let Err(e) = ensure_jobs_for_podcast(db, s, podcast_id, now).await {
             warn!(%podcast_id, error = %e, "analysis scheduling failed");
         }
+    }
+    #[cfg(feature = "audio-analysis")]
+    if let Err(e) = cleanup_fingerprints(db, s, now).await {
+        warn!(error = %e, "fingerprint cleanup failed");
+    }
+    Ok(())
+}
+
+/// Prune every podcast: the newest `keep` fingerprints stay, then the most
+/// recently used up to [`MAX_FINGERPRINTS_PER_PODCAST`]; one outside the
+/// newest `keep` unused for [`FINGERPRINT_UNUSED_DAYS`] goes. Partners are not
+/// recomputed: their segments stay as last derived until a neighbour is
+/// analysed.
+#[cfg(feature = "audio-analysis")]
+async fn cleanup_fingerprints(db: &Db, s: &AnalysisSettings, now: DateTime<Utc>) -> Result<()> {
+    let _guard = super::MATCH_LOCK.lock().await;
+    let unused_before = now - chrono::Duration::days(super::FINGERPRINT_UNUSED_DAYS);
+    let (deleted, _) = with_repo!(db, |repo| {
+        AnalysisRepo::prune_fingerprints(
+            &repo,
+            None,
+            s.keep,
+            super::MAX_FINGERPRINTS_PER_PODCAST,
+            unused_before,
+        )
+        .await
+    })?;
+    if !deleted.is_empty() {
+        tracing::info!(deleted = deleted.len(), "old fingerprints removed");
     }
     Ok(())
 }
