@@ -9,6 +9,7 @@
   import { browser } from '$app/env';
   import { page } from '$app/state';
   import MiniPlayer from '#lib/components/MiniPlayer.svelte';
+  import SkipToast from '#lib/components/SkipToast.svelte';
   import Toasts from '#lib/components/Toasts.svelte';
   import ThemeSwitch from '#lib/components/ThemeSwitch.svelte';
   import { player } from '#lib/player.svelte.js';
@@ -176,6 +177,7 @@
   </main>
 
   <MiniPlayer />
+  <SkipToast />
 
   <!-- Phone tab bar -->
   {#if auth.loggedIn}

@@ -1,6 +1,6 @@
 // Persistent web audio player with gpodder position sync.
 import { browser } from '$app/env';
-import { getPositions, getSegments, uploadEpisodeActions, type PlayItem, type SegmentsResponse } from './api';
+import { getPositions, getSegments, uploadEpisodeActions, type PlayItem, type Segment, type SegmentsResponse } from './api';
 import { auth, isAuthError, onSessionEnd, sessionExpired } from './auth.svelte';
 import { localGet, localSet, podcastPositions } from './positions';
 import {
@@ -18,7 +18,9 @@ import {
   shouldUpload,
   type KnownPosition,
 } from './playerLogic';
-import { POLL_MAX_MS, POLL_MS, shouldPoll } from './segments';
+import { POLL_MAX_MS, POLL_MS, durationMatches, shouldPoll, visibleSegments } from './segments';
+import { END_SLACK_S, chain as skipChain, decide, eligible as eligibleSeg } from './skipScheduler';
+import { effectivePrefs, loadSkipPrefs } from './skipPrefs.svelte';
 import { WEB_DEVICE_ID, clearWebSettingsCache, ensureWebDevice, getWebSettingsCached } from './webDevice';
 
 export interface PlayerEpisode {
@@ -85,6 +87,10 @@ class Player {
   // The <audio> element's own duration (0 until metadata); `duration` may still hold the feed's value.
   mediaDuration = $state(0);
   analysis = $state<SegmentsResponse | null>(null);
+  // The most recent automatic or offered skip; kept after the toast goes so Undo stays reachable.
+  lastSkip = $state<{ chain: Segment[]; from: number; wasPlaying: boolean } | null>(null);
+  skipOffer = $state<Segment | null>(null);
+  toast = $state<{ id: number; chain: Segment[]; finished: boolean } | null>(null);
   rate = $state(1);
   volume = $state(initialVolume.volume);
   muted = $state(initialVolume.muted);
@@ -110,6 +116,13 @@ class Player {
   #analysisGen = 0;
   #analysisTimer: ReturnType<typeof setTimeout> | null = null;
   #analysisStarted = 0;
+  // Skipping: ids not to auto-skip again in this playback, the previous tick's position, and
+  // flags that tell an automatic jump from a listener's seek.
+  #disarmed = new Set<string>();
+  #prevPos = 0;
+  #userSeekPending = false;
+  #justPositioned = false;
+  #toastId = 0;
   #src: string | null = null;
   #upgraded = false;
   #ready = false;
@@ -153,7 +166,11 @@ class Player {
       this.#finishPositioning();
     });
     a.addEventListener('durationchange', () => { if (current()) this.#mirrorDuration(); });
-    a.addEventListener('timeupdate', () => { if (current() && this.#ready && !this.#positioning) this.position = a.currentTime; });
+    a.addEventListener('timeupdate', () => {
+      if (!current() || !this.#ready || this.#positioning) return;
+      this.position = a.currentTime;
+      this.#evaluateSkip();
+    });
     a.addEventListener('play', () => { if (current()) this.playing = true; });
     a.addEventListener('playing', () => {
       if (!current()) return;
@@ -173,12 +190,7 @@ class Player {
     });
     a.addEventListener('ended', () => {
       if (!current()) return;
-      this.playing = false;
-      this.#stopTimers();
-      if (!this.#ready) return;
-      const end = Math.floor(Number.isFinite(a.duration) ? a.duration : a.currentTime);
-      this.#saveLocal(end);
-      void this.#endSegment(end);
+      this.#handleEnded(Math.floor(Number.isFinite(a.duration) ? a.duration : a.currentTime));
     });
     a.addEventListener('error', () => {
       if (!current()) return;
@@ -240,6 +252,150 @@ class Player {
     this.#analysisGen++;
     this.analysis = null;
     this.mediaDuration = 0;
+    this.#disarmed = new Set();
+    this.#prevPos = 0;
+    this.#userSeekPending = false;
+    this.#justPositioned = false;
+    this.lastSkip = null;
+    this.skipOffer = null;
+    this.toast = null;
+  }
+
+  #handleEnded(endSeconds: number) {
+    this.playing = false;
+    this.#stopTimers();
+    if (!this.#ready) return;
+    this.#saveLocal(endSeconds);
+    void this.#endSegment(endSeconds);
+  }
+
+  #visibleSegs(): Segment[] {
+    return visibleSegments(this.analysis, this.mediaDuration);
+  }
+
+  #evaluateSkip() {
+    const a = this.#audio;
+    if (!a) return;
+    const now = a.currentTime;
+    const r = this.analysis;
+    // DAI guard: the playing copy must have the analysed length, else nothing is skipped.
+    if (!r || durationMatches(this.mediaDuration, r.analysed_duration_ms) !== true) {
+      this.#prevPos = now;
+      this.#userSeekPending = false;
+      this.skipOffer = null;
+      return;
+    }
+    const prefs = effectivePrefs();
+    const d = decide({
+      segs: this.#visibleSegs(),
+      prev: this.#prevPos,
+      now,
+      userSeeked: this.#userSeekPending,
+      justPositioned: this.#justPositioned,
+      durationS: this.duration,
+      prefs,
+      disarmed: this.#disarmed,
+    });
+    this.#userSeekPending = false;
+    this.#prevPos = now;
+    // A paused tick never skips, and the positioning flag waits for the first tick while playing.
+    const paused = a.paused;
+    if (!paused) this.#justPositioned = false;
+    if (this.skipOffer && !eligibleSeg(this.skipOffer, prefs)) this.skipOffer = null;
+    if (d.action === 'skip') {
+      if (!paused) this.#performSkip(d.chain, now, d.to, d.finishes);
+    } else if (d.action === 'offer') {
+      this.skipOffer = d.segment;
+    } else if (this.skipOffer) {
+      const ms = now * 1000;
+      if (!(this.skipOffer.start_ms <= ms && ms < this.skipOffer.end_ms)) this.skipOffer = null;
+    }
+  }
+
+  #performSkip(ch: Segment[], from: number, to: number, finishes: boolean) {
+    // Commit the bookkeeping only when the jump really happened.
+    const wasPlaying = !(this.#audio?.paused ?? true);
+    const moved = finishes ? this.#finishFromSkip(from) : this.#autoSkipTo(to);
+    if (!moved) return;
+    for (const s of ch) this.#disarmed.add(s.id);
+    this.lastSkip = { chain: ch, from, wasPlaying };
+    this.skipOffer = null;
+    this.toast = { id: ++this.#toastId, chain: ch, finished: finishes };
+    const a = this.#audio;
+    try {
+      navigator.mediaSession?.setPositionState?.({
+        duration: this.duration,
+        position: Math.min(a?.currentTime ?? 0, this.duration),
+        playbackRate: this.rate,
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  // A jump the player makes itself: same path as seek(), but not a listener seek.
+  #autoSkipTo(t: number, burst = true): boolean {
+    const a = this.#audio;
+    if (!a || !this.#ready || this.#positioning) return false;
+    const max = Number.isFinite(a.duration) ? a.duration : Infinity;
+    const target = Math.max(0, Math.min(t, max));
+    if (burst) this.#beginSeekBurst(target);
+    a.currentTime = target;
+    this.position = target;
+    this.#saveLocal(target);
+    return true;
+  }
+
+  // Move the playhead to the end and let the element fire `pause` and `ended` itself: the pause
+  // listener then saves and uploads the finished position. No seek burst, so the play segment is
+  // still open when that happens and closes at the duration.
+  // A paused element fires neither event and has no open play segment, so there the finished
+  // position is saved and uploaded directly.
+  #finishFromSkip(from: number): boolean {
+    const a = this.#audio;
+    if (!a || !Number.isFinite(a.duration)) return false;
+    const wasPaused = a.paused;
+    if (!this.#autoSkipTo(a.duration, false)) return false;
+    if (wasPaused) {
+      const end = Math.floor(a.duration);
+      this.#handleEnded(end);
+      void this.#upload(Math.floor(from), end);
+    }
+    return true;
+  }
+
+  dismissToast(): void {
+    this.toast = null;
+  }
+
+  /** Undo the last skip: back to where it started. The chain stays disarmed. */
+  undoSkip(): void {
+    const a = this.#audio;
+    const last = this.lastSkip;
+    if (!a || !last) return;
+    // After a finishing skip the element has ended; only restart it if it was playing then.
+    const restart = a.ended && last.wasPlaying;
+    this.toast = null;
+    this.seek(last.chain[0].start_ms / 1000);
+    if (restart) a.play().catch(() => { /* autoplay blocked */ });
+  }
+
+  /** Skip the offered segment (and the eligible ones that follow it). */
+  skipOffered(): void {
+    const seg = this.skipOffer;
+    const r = this.analysis;
+    if (!seg || !r || durationMatches(this.mediaDuration, r.analysed_duration_ms) !== true) return;
+    const ch = skipChain(this.#visibleSegs(), seg, effectivePrefs());
+    const end = ch[ch.length - 1].end_ms / 1000;
+    const finishes = end >= this.duration - END_SLACK_S;
+    this.#performSkip(ch, this.position, Math.max(this.position, end - 1), finishes);
+  }
+
+  /** Play a segment that would have been skipped. */
+  playAnyway(seg: Segment): void {
+    this.#disarmed.add(seg.id);
+    if (this.skipOffer?.id === seg.id) this.skipOffer = null;
+    this.seek(seg.start_ms / 1000);
   }
 
   async #refreshAnalysis(ag: number, ep: PlayerEpisode, first: boolean): Promise<void> {
@@ -249,7 +405,15 @@ class Player {
     if (fetchNow) {
       const result = await getSegments(ep.podcastUrl, ep.url);
       if (ag !== this.#analysisGen) return;
-      if (result) this.analysis = result;
+      if (result) {
+        const had = (this.analysis?.segments.length ?? 0) > 0;
+        this.analysis = result;
+        if (!had && result.segments.length > 0) {
+          // Segments arrived with the playhead possibly already inside one.
+          this.#justPositioned = true;
+          if (this.playing && this.#ready && !this.#positioning) this.#evaluateSkip();
+        }
+      }
       again = result === null || shouldPoll(result.status);
     } else if (this.analysis) {
       again = shouldPoll(this.analysis.status);
@@ -329,6 +493,7 @@ class Player {
     this.#pendingStart = null;
     if (Math.abs(a.currentTime - start) > 0.5) a.currentTime = start;
     this.position = start;
+    this.#justPositioned = true;
     this.#positioning = false;
     this.#restoreVolume();
     if (!a.paused) {
@@ -528,6 +693,7 @@ class Player {
     this.#pendingStart = null;
 
     this.episode = ep;
+    void loadSkipPrefs(username);
     this.#clearAnalysis();
     const ag = this.#analysisGen;
     this.#analysisStarted = Date.now();
@@ -648,6 +814,8 @@ class Player {
     if (!a || !this.#ready || this.#positioning) return;
     const max = Number.isFinite(a.duration) ? a.duration : Infinity;
     const target = Math.max(0, Math.min(seconds, max));
+    this.#userSeekPending = true;
+    this.#justPositioned = false;
     this.#beginSeekBurst(target);
     a.currentTime = target;
     this.position = target;

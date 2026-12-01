@@ -627,7 +627,15 @@ export async function getPositions(podcastUrl: string): Promise<PlayItem[]> {
 // --- Recurring-segment analysis ---
 
 export type SegmentKind = 'intro' | 'outro' | 'ad' | 'unknown';
-export interface Segment { id: string; start_ms: number; end_ms: number; kind: SegmentKind; confidence: number }
+export interface Segment {
+  id: string;
+  start_ms: number;
+  end_ms: number;
+  kind: SegmentKind;
+  confidence: number;
+  reported_by_me?: boolean;
+  suppressed?: boolean;
+}
 export type AnalysisStatus = 'disabled' | 'learning' | 'queued' | 'running' | 'done' | 'failed' | 'unsupported';
 export interface SegmentsResponse {
   status: AnalysisStatus;

@@ -7,6 +7,7 @@
   import { player } from '#lib/player.svelte.js';
   import ThemeSwitch from '#lib/components/ThemeSwitch.svelte';
   import { notify } from '#lib/toast.svelte.js';
+  import { loadSkipPrefs, setSkipPref, skipPrefs } from '#lib/skipPrefs.svelte.js';
   import { WEB_DEVICE_ID, getWebSettings, groupLabel, joinSyncGroup, setSyncPositions, type WebSettings } from '#lib/webDevice.js';
 
   let me = $state<MeInfo | null>(null);
@@ -41,6 +42,7 @@
     if (!auth.username) { goto('/login'); return; }
     getMe().then(m => { me = m; }).catch(() => {});
     loadWebSettings(auth.username);
+    void loadSkipPrefs(auth.username);
   });
 
   async function loadWebSettings(username: string) {
@@ -163,6 +165,26 @@
             <span>
               <span class="block font-semibold">Sync listening positions with my other devices</span>
               <span class="block text-sm text-ink-2 mt-0.5">Resume in the browser where your phone stopped, and the other way round. When off, positions stay in this browser.</span>
+            </span>
+          </label>
+
+          {#if !skipPrefs.loaded}
+            <p class="text-sm text-ink-2" role="status">{skipPrefs.failed ? "Couldn't load the skip settings. Reload the page to try again." : 'Loading the skip settings…'}</p>
+          {/if}
+
+          <label class="flex items-start gap-3 cursor-pointer">
+            <input type="checkbox" checked={skipPrefs.jingles} disabled={!skipPrefs.loaded} onchange={e => auth.username && setSkipPref(auth.username, 'jingles', e.currentTarget.checked)} class="mt-1 w-4 h-4 cursor-pointer" />
+            <span>
+              <span class="block font-semibold">Skip jingles</span>
+              <span class="block text-sm text-ink-2 mt-0.5">Skip the intro and outro jingles that audio analysis finds. Undo is always one tap away.</span>
+            </span>
+          </label>
+
+          <label class="flex items-start gap-3 cursor-pointer">
+            <input type="checkbox" checked={skipPrefs.ads} disabled={!skipPrefs.loaded} onchange={e => auth.username && setSkipPref(auth.username, 'ads', e.currentTarget.checked)} class="mt-1 w-4 h-4 cursor-pointer" />
+            <span>
+              <span class="block font-semibold">Skip ads</span>
+              <span class="block text-sm text-ink-2 mt-0.5">Skip recurring ads that audio analysis finds in an episode.</span>
             </span>
           </label>
 

@@ -10,6 +10,9 @@
     durationMatches, markerBoxes, segmentAt, statusLabel, summary, visibleSegments,
   } from '#lib/segments.js';
   import Cover from './Cover.svelte';
+  import SkipPopover from './SkipPopover.svelte';
+  import { effectivePrefs } from '#lib/skipPrefs.svelte.js';
+  import { eligible } from '#lib/skipScheduler.js';
 
   const RATES = [1, 1.25, 1.5, 2];
 
@@ -26,6 +29,11 @@
   let durOk = $derived(durationMatches(player.mediaDuration, player.analysis?.analysed_duration_ms ?? null));
   let label = $derived(statusLabel(player.analysis, durOk));
   let segSummary = $derived(summary(segs));
+  // Same order as `boxes`: segments that will not be skipped are drawn as outlines.
+  let off = $derived(segs.map(s => !eligible(s, effectivePrefs())));
+  // A stale offer disappears as soon as the preferences make it ineligible.
+  let offer = $derived(player.skipOffer && eligible(player.skipOffer, effectivePrefs()) ? player.skipOffer : null);
+  let offerLabel = $derived(offer ? `Skip ${offer.kind === 'unknown' ? 'segment' : offer.kind}` : '');
   let valueText = $derived.by(() => {
     const seg = segmentAt(segs, shown);
     const where = seg
@@ -63,7 +71,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (expanded && e.key === 'Escape') expanded = false;
+    if (!e.defaultPrevented && expanded && e.key === 'Escape') expanded = false;
   }
 
   function errorText(code: string): string {
@@ -78,13 +86,16 @@
 {#if auth.loggedIn && player.episode}
   {@const ep = player.episode}
 
+  <!-- Announces the manual skip button when it appears. -->
+  <div role="status" aria-live="polite" class="sr-only">{offer ? `${offerLabel} available` : ''}</div>
+
   <!-- Docked bar: above the phone tab bar, at the bottom on desktop -->
   <section aria-label="Player"
     class="fixed inset-x-0 z-40 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] md:bottom-0 bg-panel border-t border-rule shadow-[var(--shadow)]">
     <!-- Progress rule -->
     <div class="h-[3px] bg-rule relative" aria-hidden="true">
-      {#each boxes as b}
-        <div class="absolute inset-y-0 seg seg-{b.kind}" style="left:{b.left}%;width:{b.width}%"></div>
+      {#each boxes as b, i}
+        <div class="absolute inset-y-0 seg seg-{b.kind}" class:seg-off={off[i]} style="left:{b.left}%;width:{b.width}%"></div>
       {/each}
       <div class="h-full bg-red relative transition-[width] duration-200 ease-out" style="width: {percent}%"></div>
     </div>
@@ -131,6 +142,9 @@
             class="hidden md:inline-flex btn btn-quiet btn-icon relative">
             <RotateCw class="w-5 h-5" /><span class="absolute text-[0.5rem] font-bold data mt-[1px]">30</span>
           </button>
+          {#if offer}
+            <button onclick={() => player.skipOffered()} class="hidden md:inline-flex btn btn-primary btn-sm min-w-6 min-h-6">{offerLabel}</button>
+          {/if}
         </div>
 
         <div class="hidden md:flex items-center gap-3 flex-1 min-w-0">
@@ -143,8 +157,8 @@
               aria-describedby={segSummary ? 'seg-summary-desktop' : undefined}
               class="w-full cursor-pointer disabled:cursor-default" />
             <div class="seg-rail relative h-1.5 mt-1 mx-2" aria-hidden="true">
-              {#each boxes as b}
-                <div class="absolute inset-y-0 seg seg-{b.kind}" style="left:{b.left}%;width:{b.width}%"></div>
+              {#each boxes as b, i}
+                <div class="absolute inset-y-0 seg seg-{b.kind}" class:seg-off={off[i]} style="left:{b.left}%;width:{b.width}%"></div>
               {/each}
             </div>
             {#if segSummary}<span id="seg-summary-desktop" class="sr-only">{segSummary}</span>{/if}
@@ -152,6 +166,7 @@
           <span class="text-xs text-ink-2 data w-16">-{formatClock(remaining)}</span>
           <button onclick={nextRate} title="Playback speed" aria-label="Playback speed {player.rate}×"
             class="btn btn-secondary btn-sm data w-14">{player.rate}×</button>
+          <span class="hidden md:inline-flex"><SkipPopover suffix="desktop" /></span>
           {#if label}
             <span class="hidden md:inline text-xs text-ink-2 truncate max-w-40" title={label.title} aria-live="polite">{label.text}</span>
           {/if}
@@ -217,8 +232,8 @@
                 aria-describedby={segSummary ? 'seg-summary-sheet' : undefined}
                 class="w-full cursor-pointer" />
               <div class="seg-rail relative h-1.5 mt-1 mx-2" aria-hidden="true">
-                {#each boxes as b}
-                  <div class="absolute inset-y-0 seg seg-{b.kind}" style="left:{b.left}%;width:{b.width}%"></div>
+                {#each boxes as b, i}
+                  <div class="absolute inset-y-0 seg seg-{b.kind}" class:seg-off={off[i]} style="left:{b.left}%;width:{b.width}%"></div>
                 {/each}
               </div>
               {#if segSummary}<span id="seg-summary-sheet" class="sr-only">{segSummary}</span>{/if}
@@ -228,6 +243,11 @@
             </div>
             {#if label}
               <p class="text-xs text-ink-2 text-center mt-1" title={label.title} aria-live="polite">{label.text}</p>
+            {/if}
+            {#if offer}
+              <div class="flex justify-center mt-2">
+                <button onclick={() => player.skipOffered()} class="btn btn-primary btn-sm min-w-6 min-h-6">{offerLabel}</button>
+              </div>
             {/if}
           </div>
 
@@ -256,6 +276,7 @@
 
           <div class="flex items-center gap-2">
             <button onclick={nextRate} aria-label="Playback speed {player.rate}×" class="btn btn-secondary data">{player.rate}×</button>
+            <SkipPopover suffix="sheet" align="left" />
             {#if isSafeMediaUrl(ep.url)}
               <a href={ep.url} download target="_blank" rel="noopener noreferrer" class="btn btn-secondary">
                 <Download class="w-4 h-4" /> Download
@@ -280,6 +301,12 @@
     background: repeating-linear-gradient(135deg, var(--seg-ad) 0 3px, transparent 3px 6px);
   }
   .seg-unknown {
+    outline: 1px solid var(--ink-2);
+  }
+  /* Segments that will not be skipped (disabled kind, unknown, reported or suppressed): outline only. */
+  .seg.seg-off,
+  .seg-rail .seg.seg-off {
+    background: none;
     outline: 1px solid var(--ink-2);
   }
   .sheet-in {
