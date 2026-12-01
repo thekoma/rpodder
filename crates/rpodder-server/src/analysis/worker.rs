@@ -16,9 +16,10 @@ use rpodder_audio::matching::{
     AlgoParams, Run, cross_candidates, match_pair, sample_postings, verify_at_offset,
 };
 use rpodder_audio::segments::{
-    DerivedSegment, EpisodeInput, Evidence, Kind, derive_segments, merge_slots,
+    DerivedSegment, EpisodeInput, Evidence, Kind, PREROLL_CONFIDENCE, add_preroll, derive_segments,
+    merge_slots,
 };
-use rpodder_audio::time::{ALGO_VERSION, items_for_ms};
+use rpodder_audio::time::{ALGO_VERSION, items_for_ms, run_end_ms, run_start_ms};
 use rpodder_core::error::AppError;
 use rpodder_core::repo::{AnalysisRepo, CopyRepo, EpisodeRepo, PodcastRepo, SegmentRepo};
 use rpodder_core::types::{
@@ -150,6 +151,13 @@ struct Candidate {
 struct PairRuns {
     other: Arc<Other>,
     runs: Vec<Run>,
+}
+
+/// What the learned pre-roll needs about an episode derived in a batch.
+struct HintInput {
+    duration_ms: i64,
+    /// Its matches with same-podcast episodes.
+    views: Vec<MatchView>,
 }
 
 /// Input of one `derive_segments` call, owned so it can cross threads.
@@ -720,6 +728,7 @@ impl Worker {
         let db = &*self.db;
         let keep = self.s.keep;
         let mut jobs = Vec::new();
+        let mut hints = Vec::new();
         for &fp_id in affected {
             let data = with_repo!(db, |repo| AnalysisRepo::load_fingerprint(&repo, fp_id)
                 .await)?;
@@ -737,6 +746,14 @@ impl Worker {
                 data.meta.episode_id
             )
             .await)?;
+            hints.push(HintInput {
+                duration_ms: data.meta.duration_ms,
+                views: views
+                    .iter()
+                    .filter(|v| v.other_podcast == podcast_id)
+                    .copied()
+                    .collect(),
+            });
             jobs.push(DeriveJob {
                 episode_id: data.meta.episode_id,
                 slots,
@@ -747,7 +764,7 @@ impl Worker {
                 podcast_episode_count: peers.len() + 1,
             });
         }
-        self.derive_and_write(jobs, clock).await
+        self.derive_and_write(jobs, hints, clock).await
     }
 
     /// [`Self::recompute`] for tests, with the current time.
@@ -763,7 +780,16 @@ impl Worker {
         })
     }
 
-    async fn derive_and_write(&self, jobs: Vec<DeriveJob>, clock: &Clock) -> Result<(), StepError> {
+    /// Derive every job on the analysis thread, keep the results in memory,
+    /// add the learned pre-roll where the peers show one (peers in the batch
+    /// from memory, the others from their stored segments), then write each
+    /// episode once. `hints` is in the order of `jobs`.
+    async fn derive_and_write(
+        &self,
+        jobs: Vec<DeriveJob>,
+        hints: Vec<HintInput>,
+        clock: &Clock,
+    ) -> Result<(), StepError> {
         if jobs.is_empty() {
             return Ok(());
         }
@@ -790,11 +816,55 @@ impl Worker {
             .await
             .map_err(StepError::Panic)?;
         metrics::add_cpu(cpu);
+        let batch: HashMap<Uuid, Vec<DerivedSegment>> = derived.iter().cloned().collect();
+        let mut stored: HashMap<Uuid, Vec<DerivedSegment>> = HashMap::new();
         let now = clock.now();
-        for (episode_id, segments) in derived {
+        for ((episode_id, mut segments), hint) in derived.into_iter().zip(hints) {
+            // Peers' segments are loaded only for an episode with an anchor.
+            if let Some(anchor) = preroll_anchor(&segments, &hint.views) {
+                let placed = anchor.places.iter().map(|(peer, _)| *peer);
+                let peers = self.peer_segments(placed, &batch, &mut stored).await?;
+                if let Some(end_ms) = preroll_hint(&anchor, &peers) {
+                    add_preroll(&mut segments, end_ms, hint.duration_ms, &P);
+                }
+            }
             self.write_segments(episode_id, &segments, now).await?;
         }
         Ok(())
+    }
+
+    /// The segments of the `peers` episodes: from the batch being derived,
+    /// else stored (cached in `stored` for the batch).
+    async fn peer_segments(
+        &self,
+        peers: impl Iterator<Item = Uuid>,
+        batch: &HashMap<Uuid, Vec<DerivedSegment>>,
+        stored: &mut HashMap<Uuid, Vec<DerivedSegment>>,
+    ) -> Result<HashMap<Uuid, Vec<DerivedSegment>>, AppError> {
+        let mut out = HashMap::new();
+        for peer in peers {
+            if out.contains_key(&peer) {
+                continue;
+            }
+            if let Some(segments) = batch.get(&peer) {
+                out.insert(peer, segments.clone());
+                continue;
+            }
+            let segments = match stored.get(&peer) {
+                Some(segments) => segments.clone(),
+                None => {
+                    let rows = with_repo!(&*self.db, |repo| {
+                        SegmentRepo::list_for_episode(&repo, peer).await
+                    })?;
+                    let segments: Vec<DerivedSegment> =
+                        rows.iter().map(derived_from_stored).collect();
+                    stored.insert(peer, segments.clone());
+                    segments
+                }
+            };
+            out.insert(peer, segments);
+        }
+        Ok(out)
     }
 
     async fn write_segments(
@@ -867,6 +937,111 @@ fn peer_evidence(
         .copied()
         .collect();
     evidence_for(meta, &kept)
+}
+
+/// A learned pre-roll ends at an anchor (the episode's first segment, not an
+/// ad) that starts at least this far in; at most `cross_only_max_ms`.
+const PREROLL_ANCHOR_MIN_MS: i64 = 8_000;
+/// A peer's pre-roll is an `ad` starting at most this far from 0...
+const PREROLL_PEER_START_MS: i64 = 1_000;
+/// ...that covers at least this share of the peer's time before the anchor.
+const PREROLL_PEER_COVER: f64 = 0.7;
+
+/// A learned pre-roll's anchor: the episode's earliest segment, typically the
+/// show's ident.
+struct PrerollAnchor {
+    /// Where the anchor starts in the episode: the end of its pre-roll.
+    x0: i64,
+    /// For each same-podcast match overlapping the anchor: the peer and where
+    /// the anchor starts there (y0), in ms.
+    places: Vec<(Uuid, i64)>,
+}
+
+/// Where a matched run's item starts, in ms (as segments are derived).
+fn run_item_ms(item: i32) -> i64 {
+    run_start_ms(usize::try_from(item).unwrap_or(0))
+}
+
+/// The anchor of a learned pre-roll (docs/specs/ad-detection-fixes.md,
+/// change 4): the episode's earliest segment, not an `ad`, starting at x0
+/// within 8 s..=`cross_only_max_ms`, with the same-podcast matches in `views`
+/// that overlap it. `None` without such an anchor or match: then no peer's
+/// segments are needed. An anchor starting before a match's run is placed at
+/// the run's start in the peer.
+fn preroll_anchor(own: &[DerivedSegment], views: &[MatchView]) -> Option<PrerollAnchor> {
+    let anchor = own.iter().min_by_key(|s| s.start_ms)?;
+    let in_slot = (PREROLL_ANCHOR_MIN_MS..=P.cross_only_max_ms).contains(&anchor.start_ms);
+    if anchor.kind == Kind::Ad || !in_slot {
+        return None;
+    }
+    let places: Vec<(Uuid, i64)> = views
+        .iter()
+        .filter_map(|v| {
+            let start = run_item_ms(v.start);
+            let end = run_end_ms(usize::try_from(v.end).unwrap_or(0), usize::MAX, i64::MAX);
+            if start >= anchor.end_ms || anchor.start_ms >= end {
+                return None;
+            }
+            let y0 = run_item_ms(v.other_start) + (anchor.start_ms - start).max(0);
+            Some((v.other_episode, y0))
+        })
+        .collect();
+    (!places.is_empty()).then_some(PrerollAnchor {
+        x0: anchor.start_ms,
+        places,
+    })
+}
+
+/// Where the episode's pre-roll ends: `Some(x0)` when a peer `anchor` places
+/// at y0 has an `ad` starting within 1 s that covers at least 70% of
+/// `[0, y0)`. Its pre-roll may end a little before the anchor (a silent tail)
+/// or run past it (merged into it): both pass. A peer's own learned pre-roll
+/// does not count (see [`leading_ad_covers`]). `peer_segments` holds the
+/// placed peers' segments by episode id.
+fn preroll_hint(
+    anchor: &PrerollAnchor,
+    peer_segments: &HashMap<Uuid, Vec<DerivedSegment>>,
+) -> Option<i64> {
+    let found = anchor.places.iter().any(|(peer, y0)| {
+        peer_segments
+            .get(peer)
+            .is_some_and(|segments| leading_ad_covers(segments, *y0))
+    });
+    found.then_some(anchor.x0)
+}
+
+/// Whether an `ad` found from audio evidence, starting within 1 s, covers at
+/// least 70% of `[0, y0)`. A learned pre-roll (confidence
+/// [`PREROLL_CONFIDENCE`], no audio evidence) does not count, so one wrong
+/// guess cannot spread through the podcast; evidence-based segments always
+/// have a higher confidence.
+fn leading_ad_covers(segments: &[DerivedSegment], y0: i64) -> bool {
+    if y0 <= 0 {
+        return false;
+    }
+    segments.iter().any(|s| {
+        let covered = s.end_ms.min(y0) - s.start_ms.max(0);
+        s.kind == Kind::Ad
+            && s.confidence > PREROLL_CONFIDENCE
+            && s.start_ms <= PREROLL_PEER_START_MS
+            && covered as f64 >= PREROLL_PEER_COVER * y0 as f64
+    })
+}
+
+/// A stored segment in the shape `derive_segments` returns.
+fn derived_from_stored(s: &EpisodeSegment) -> DerivedSegment {
+    let kind = match s.kind {
+        SegmentKind::Intro => Kind::Intro,
+        SegmentKind::Outro => Kind::Outro,
+        SegmentKind::Ad => Kind::Ad,
+        SegmentKind::Unknown => Kind::Unknown,
+    };
+    DerivedSegment {
+        start_ms: s.start_ms,
+        end_ms: s.end_ms,
+        kind,
+        confidence: s.confidence,
+    }
 }
 
 /// The highest priority number a worker may claim: only playing jobs once
@@ -1071,6 +1246,118 @@ mod tests {
         assert_eq!(codec.reason.as_deref(), Some("unsupported_codec"));
     }
 
+    fn seg(kind: Kind, start_ms: i64, end_ms: i64) -> DerivedSegment {
+        DerivedSegment {
+            start_ms,
+            end_ms,
+            kind,
+            confidence: 0.9,
+        }
+    }
+
+    /// The run item that starts at `ms` (the inverse of `run_start_ms`).
+    fn item(ms: i64) -> i32 {
+        use rpodder_audio::time::{EDGE_PAD, HOP, SAMPLE_RATE};
+        let samples = ms * i64::from(SAMPLE_RATE) / 1000 - i64::from(EDGE_PAD);
+        i32::try_from((samples / i64::from(HOP)).max(0)).unwrap()
+    }
+
+    /// A match of the episode's ident (30–42 s) with the peer's ident, which
+    /// starts at 28 s there.
+    fn ident_view(peer: Uuid) -> MatchView {
+        MatchView {
+            start: item(30_000),
+            end: item(42_000),
+            other_start: item(28_000),
+            other_fp: 2,
+            other_episode: peer,
+            other_podcast: Uuid::nil(),
+            other_private: false,
+        }
+    }
+
+    /// Both steps, as `derive_and_write` runs them.
+    fn hint_of(
+        own: &[DerivedSegment],
+        views: &[MatchView],
+        peers: &HashMap<Uuid, Vec<DerivedSegment>>,
+    ) -> Option<i64> {
+        preroll_anchor(own, views).and_then(|anchor| preroll_hint(&anchor, peers))
+    }
+
+    fn hint(own_start_ms: i64, peer_segments: Vec<DerivedSegment>) -> Option<i64> {
+        let peer = Uuid::now_v7();
+        let own = [seg(Kind::Intro, own_start_ms, own_start_ms + 12_000)];
+        hint_of(
+            &own,
+            &[ident_view(peer)],
+            &HashMap::from([(peer, peer_segments)]),
+        )
+    }
+
+    #[test]
+    fn preroll_hint_from_a_peer_ad_before_its_ident() {
+        let ident = seg(Kind::Intro, 28_000, 40_000);
+        // The peer's pre-roll ends a few seconds before its ident (93%).
+        let peer = vec![seg(Kind::Ad, 0, 26_000), ident.clone()];
+        assert_eq!(hint(30_000, peer), Some(30_000));
+        // Merged into the ident, it runs past it.
+        assert_eq!(hint(30_000, vec![seg(Kind::Ad, 400, 35_000)]), Some(30_000));
+        // Too short: 15 s of the 28 s before the ident.
+        assert_eq!(
+            hint(30_000, vec![seg(Kind::Ad, 0, 15_000), ident.clone()]),
+            None
+        );
+        // Not at the start.
+        assert_eq!(
+            hint(30_000, vec![seg(Kind::Ad, 2_000, 27_000), ident.clone()]),
+            None
+        );
+        // No peer ad.
+        assert_eq!(hint(30_000, vec![ident.clone()]), None);
+        // The peer's pre-roll was itself learned: no audio evidence, no hint.
+        let learned = DerivedSegment {
+            confidence: PREROLL_CONFIDENCE,
+            ..seg(Kind::Ad, 0, 26_000)
+        };
+        assert_eq!(hint(30_000, vec![learned, ident]), None);
+    }
+
+    #[test]
+    fn preroll_hint_needs_an_anchor_in_the_slot() {
+        let peer = || vec![seg(Kind::Ad, 0, 26_000)];
+        assert_eq!(hint(150_000, peer()), None, "anchor beyond 120 s");
+        assert_eq!(hint(3_000, peer()), None, "anchor before 8 s");
+        // An episode that already starts with an ad has no anchor.
+        let peer_id = Uuid::now_v7();
+        let own = [seg(Kind::Ad, 0, 20_000), seg(Kind::Intro, 30_000, 42_000)];
+        assert!(preroll_anchor(&own, &[ident_view(peer_id)]).is_none());
+        // A match elsewhere in the episode places nothing: no anchor, so no
+        // peer's segments are loaded.
+        let mut far = ident_view(peer_id);
+        far.start = item(90_000);
+        far.end = item(100_000);
+        let own = [seg(Kind::Intro, 30_000, 42_000)];
+        assert!(preroll_anchor(&own, &[far]).is_none());
+        // Only the peers of matches over the anchor are placed (and loaded).
+        let anchor = preroll_anchor(&own, &[far, ident_view(peer_id)]).expect("anchor");
+        assert_eq!(anchor.x0, 30_000);
+        assert_eq!(anchor.places.len(), 1);
+        let (placed, y0) = anchor.places[0];
+        assert_eq!(placed, peer_id);
+        assert!(
+            (y0 - 28_000).abs() < 200,
+            "the anchor at the peer's ident: {y0}"
+        );
+    }
+
+    #[test]
+    fn preroll_hint_anchor_before_the_view_matches_through_overlap() {
+        // The anchor starts 1 s before the matched run: placed at its start.
+        let peer = vec![seg(Kind::Ad, 0, 26_000)];
+        assert_eq!(hint(29_000, peer), Some(29_000));
+    }
+
     #[test]
     fn claim_ceiling_soon_before_start() {
         assert_eq!(claim_ceiling(true, false), PRIORITY_SOON);
@@ -1097,6 +1384,7 @@ mod tests {
         let view = |other_episode, other_podcast| MatchView {
             start: 10,
             end: 90,
+            other_start: 10,
             other_fp: 2,
             other_episode,
             other_podcast,
@@ -1128,6 +1416,7 @@ mod tests {
         let view = |other_podcast, other_private| MatchView {
             start: 10,
             end: 90,
+            other_start: 10,
             other_fp: 2,
             other_episode: Uuid::now_v7(),
             other_podcast,

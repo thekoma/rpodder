@@ -98,7 +98,7 @@ pub struct AppConfig {
     /// Concurrent downloads and decodes, 1..=8 (default: 1).
     #[serde(default = "default_analysis_workers")]
     pub analysis_workers: usize,
-    /// Newest analysable episodes queued when a podcast enters analysis (default: 3).
+    /// Newest analysable episodes queued when a podcast enters analysis (default: 10).
     #[serde(default = "default_analysis_backfill_episodes")]
     pub analysis_backfill_episodes: u32,
     /// Fingerprints kept per podcast, at least 3 (default: 20).
@@ -157,7 +157,7 @@ fn default_analysis_workers() -> usize {
     1
 }
 fn default_analysis_backfill_episodes() -> u32 {
-    3
+    10
 }
 fn default_analysis_episodes_per_podcast() -> u32 {
     20

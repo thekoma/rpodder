@@ -60,8 +60,8 @@ controllers:
           # RPODDER_AUDIO_ANALYSIS_ENABLED: "true"
           # Concurrent downloads and decodes, 1-8 (default: 1)
           # RPODDER_ANALYSIS_WORKERS: "1"
-          # Newest episodes queued when a podcast enters analysis (default: 3)
-          # RPODDER_ANALYSIS_BACKFILL_EPISODES: "3"
+          # Newest episodes queued when a podcast enters analysis (default: 10)
+          # RPODDER_ANALYSIS_BACKFILL_EPISODES: "10"
           # Newest fingerprints always kept per podcast, and neighbours compared per episode; minimum 3 (default: 20)
           # RPODDER_ANALYSIS_EPISODES_PER_PODCAST: "20"
           # Daily download cap in MB, UTC day; -1 or 0 = no cap (default: -1)

@@ -73,6 +73,10 @@ pub struct AlgoParams {
     pub within_episodes_min: usize,
     /// Other podcasts that must cover an item.
     pub cross_podcasts_min: usize,
+    /// A region that qualifies only through cross evidence (its max `within` is under
+    /// `within_episodes_min`) and is longer than this is dropped, ms. Two feeds carrying the same
+    /// episode, or a long shared programme, are not ads. Also the longest learned pre-roll.
+    pub cross_only_max_ms: i64,
     /// At or above this share of the podcast's other episodes, a region is a jingle.
     pub jingle_share: f64,
     /// Intro and outro zones: `min(zone_share · duration, zone_max_ms)`.
@@ -122,7 +126,10 @@ impl AlgoParams {
         cross_candidates: 10,
         offset_slack: 2,
         within_episodes_min: 2,
-        cross_podcasts_min: 2,
+        // One other podcast is enough (docs/specs/ad-detection-fixes.md, change 2): a network's
+        // pre-roll often recurs in one sister show only. `cross_only_max_ms` bounds what that admits.
+        cross_podcasts_min: 1,
+        cross_only_max_ms: 120_000,
         jingle_share: 0.6,
         zone_share: 0.15,
         zone_max_ms: 300_000,

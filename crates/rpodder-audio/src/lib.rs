@@ -18,7 +18,9 @@ pub use decode::{AnalyzeError, DecodeLimits, Fingerprinted, fingerprint_stream};
 pub use matching::{
     AlgoParams, Run, cross_candidates, key, match_pair, sample_postings, verify_at_offset,
 };
-pub use segments::{DerivedSegment, EpisodeInput, Evidence, Kind, derive_segments};
+pub use segments::{
+    DerivedSegment, EpisodeInput, Evidence, Kind, PREROLL_CONFIDENCE, add_preroll, derive_segments,
+};
 pub use signal::Pipeline;
 pub use time::{
     ALGO_VERSION, EDGE_PAD, HOP, ITEM_WINDOW, SAMPLE_RATE, hop_ms, item_center_hop, item_count,

@@ -600,6 +600,8 @@ pub struct FingerprintMatch {
 pub struct MatchView {
     pub start: i32,
     pub end: i32,
+    /// The run's first item on the other fingerprint's side.
+    pub other_start: i32,
     pub other_fp: i64,
     pub other_episode: Uuid,
     pub other_podcast: Uuid,

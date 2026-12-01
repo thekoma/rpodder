@@ -295,6 +295,7 @@ both!(
     segment_counts_counts_per_episode,
     list_for_podcast_breaks_ties_by_created_at,
     migrations_down_then_up_on_existing_rows,
+    matches_for_returns_other_start,
 );
 
 // ---------------------------------------------------------------------------
@@ -488,10 +489,11 @@ fn fp_match(fp_a: i64, fp_b: i64, a: (i32, i32), b: (i32, i32)) -> FingerprintMa
     }
 }
 
-fn view(m: &MatchView) -> (i32, i32, i64, Uuid, Uuid, bool) {
+fn view(m: &MatchView) -> (i32, i32, i32, i64, Uuid, Uuid, bool) {
     (
         m.start,
         m.end,
+        m.other_start,
         m.other_fp,
         m.other_episode,
         m.other_podcast,
@@ -1561,18 +1563,18 @@ async fn matches_both_orientations<R: Repo>(r: &R) {
     assert_eq!(
         views(r.matches_for(fa).await.unwrap()),
         vec![
-            (10, 50, fb, eb.id, pb.id, true),
-            (60, 90, fc, ec.id, pc.id, false)
+            (10, 50, 100, fb, eb.id, pb.id, true),
+            (60, 90, 0, fc, ec.id, pc.id, false)
         ]
     );
     assert_eq!(
         views(r.matches_for(fb).await.unwrap()),
-        vec![(100, 140, fa, ea.id, pa.id, false)],
+        vec![(100, 140, 10, fa, ea.id, pa.id, false)],
         "seen from b, the other side is a (public)"
     );
     assert_eq!(
         views(r.matches_for(fc).await.unwrap()),
-        vec![(0, 30, fa, ea.id, pa.id, false)]
+        vec![(0, 30, 60, fa, ea.id, pa.id, false)]
     );
 
     // Replacing b's matches removes every row involving b.
@@ -1581,17 +1583,17 @@ async fn matches_both_orientations<R: Repo>(r: &R) {
         .unwrap();
     assert_eq!(
         views(r.matches_for(fa).await.unwrap()),
-        vec![(60, 90, fc, ec.id, pc.id, false)]
+        vec![(60, 90, 0, fc, ec.id, pc.id, false)]
     );
     assert_eq!(
         views(r.matches_for(fb).await.unwrap()),
-        vec![(1, 2, fc, ec.id, pc.id, false)]
+        vec![(1, 2, 3, fc, ec.id, pc.id, false)]
     );
     assert_eq!(
         views(r.matches_for(fc).await.unwrap()),
         vec![
-            (0, 30, fa, ea.id, pa.id, false),
-            (3, 4, fb, eb.id, pb.id, true)
+            (0, 30, 60, fa, ea.id, pa.id, false),
+            (3, 4, 1, fb, eb.id, pb.id, true)
         ]
     );
 
@@ -3291,4 +3293,62 @@ async fn migrations_down_then_up_on_existing_rows<R: Repo>(r: &R) {
         PRIORITY_NEW,
         "a re-run shifts nothing"
     );
+}
+
+/// `other_start` is where the run starts on the other fingerprint, from
+/// whichever side `matches_for` is asked (docs/specs/ad-detection-fixes.md,
+/// the pre-roll slot: `y0 = other_start + (item - start)`).
+async fn matches_for_returns_other_start<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let new = episode(r, p.id, year(2024)).await;
+    let old = episode(r, p.id, year(2023)).await;
+    let f_new = fingerprint(r, &new, false, 1, &[]).await;
+    let f_old = fingerprint(r, &old, false, 1, &[]).await;
+    // Two runs between the same pair, at different offsets: a pre-roll
+    // (items 0..240 here, 2..242 there) and a mid-roll spot.
+    r.replace_matches(
+        f_new,
+        &[
+            fp_match(f_new, f_old, (0, 240), (2, 242)),
+            fp_match(f_new, f_old, (5_000, 5_160), (7_311, 7_471)),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let from_new: Vec<(i32, i32, i32, i64)> = r
+        .matches_for(f_new)
+        .await
+        .unwrap()
+        .iter()
+        .map(|m| (m.start, m.end, m.other_start, m.other_fp))
+        .collect();
+    assert_eq!(
+        from_new,
+        vec![(0, 240, 2, f_old), (5_000, 5_160, 7_311, f_old)]
+    );
+
+    let from_old: Vec<(i32, i32, i32, i64)> = r
+        .matches_for(f_old)
+        .await
+        .unwrap()
+        .iter()
+        .map(|m| (m.start, m.end, m.other_start, m.other_fp))
+        .collect();
+    assert_eq!(
+        from_old,
+        vec![(2, 242, 0, f_new), (7_311, 7_471, 5_000, f_new)],
+        "the stored a/b orientation does not leak into the view"
+    );
+
+    // An item inside the run maps to the same audio on the other side.
+    let item = 5_100;
+    let spot = r
+        .matches_for(f_new)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.start <= item && item < m.end)
+        .unwrap();
+    assert_eq!(spot.other_start + (item - spot.start), 7_411);
 }

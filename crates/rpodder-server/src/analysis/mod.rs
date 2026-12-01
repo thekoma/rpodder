@@ -321,7 +321,7 @@ mod tests {
 
         let d = AnalysisSettings::from(&config(serde_json::json!({})));
         assert_eq!(d.workers, 1);
-        assert_eq!(d.backfill, 3);
+        assert_eq!(d.backfill, 10);
         assert_eq!(d.keep, 20);
         // No daily caps unless configured (-1 by default).
         assert_eq!(d.daily_cap_bytes, None);

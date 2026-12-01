@@ -239,7 +239,8 @@ async fn segments_not_subscribed() {
 #[cfg(feature = "audio-analysis")]
 #[tokio::test]
 async fn segments_enqueues_priority_one_and_starts_backfill() {
-    let app = TestApp::new().await;
+    // A backfill of 3 (the default is 10), so the oldest episode is outside it.
+    let app = TestApp::with_config(json!({"analysis_backfill_episodes": 3})).await;
     let alice = app.create_user("alice").await;
     let p = podcast(&app, FEED).await;
     let eps = episodes(&app, &p, 5).await;
@@ -289,7 +290,8 @@ async fn segments_enqueues_priority_one_and_starts_backfill() {
 #[cfg(feature = "audio-analysis")]
 #[tokio::test]
 async fn segments_rate_limit_falls_back_to_priority_four() {
-    let app = TestApp::new().await;
+    // A backfill of 3 (the default is 10): episodes 1..=11 are outside it.
+    let app = TestApp::with_config(json!({"analysis_backfill_episodes": 3})).await;
     let alice = app.create_user("alice").await;
     let p = podcast(&app, FEED).await;
     // 14 episodes: the newest 3 are the backfill, 1..=11 are asked for.
@@ -897,7 +899,11 @@ async fn ensure_tops_up_failed_backfill() {
     let p = podcast(&app, FEED).await;
     let eps = episodes(&app, &p, 6).await;
     subscribe(&app, &alice, &p, FEED).await;
-    let s = settings();
+    // A backfill of 3 (the default is 10), so the top-up has room.
+    let s = AnalysisSettings {
+        backfill: 3,
+        ..settings()
+    };
 
     let n = scheduler::ensure_jobs_for_podcast(&app.db, &s, p.id, Utc::now())
         .await

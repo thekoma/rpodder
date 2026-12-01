@@ -55,7 +55,7 @@ registration = "open"
 # Concurrent downloads and decodes, 1 to 8 (keep 1 on a Raspberry Pi)
 # analysis_workers = 1
 # Newest episodes queued when a podcast enters analysis
-# analysis_backfill_episodes = 3
+# analysis_backfill_episodes = 10
 # Newest fingerprints always kept per podcast, and neighbours compared per episode (minimum 3)
 # analysis_episodes_per_podcast = 20
 # Daily download cap in MB, UTC day (-1, the default, or 0 = no cap)

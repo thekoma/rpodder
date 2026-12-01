@@ -345,8 +345,9 @@ fn check_ads_and_unknown() {
     );
     let cross = derive_one(&evidence(s, e, 2, true));
     assert_single(&cross, Kind::Ad, plain_edges(s, e), 0.75);
-    // One other podcast is not enough.
-    assert!(derive_one(&evidence(s, e, 1, true)).is_empty());
+    // One other podcast is enough (`cross_podcasts_min` = 1), at a lower confidence.
+    let single = derive_one(&evidence(s, e, 1, true));
+    assert_single(&single, Kind::Ad, plain_edges(s, e), 0.5);
     // The same region seen in the same podcast is too short for an ad: unknown.
     let unknown = derive_one(&evidence(s, e, 2, false));
     assert_single(&unknown, Kind::Unknown, plain_edges(s, e), 0.75);

@@ -16,6 +16,19 @@ Users can also ask for an episode to be analysed from the podcast page; see [Req
 
 Only the fingerprints (about 365 KB per audio hour on SQLite) and the segment times are kept; see [Fingerprints of old episodes](#fingerprints-of-old-episodes) for how many.
 
+## How segments are found
+
+An intro, outro or sponsor read is a stretch of audio that recurs. rpodder looks for it in two places:
+
+- **In the same podcast**: a stretch that comes back in at least 2 other episodes of the podcast. One that appears in most of them and sits near the start or end is an intro or outro jingle; otherwise a recurring stretch of 15 seconds or more is an ad.
+- **In another podcast on the same server**: one other podcast is enough, for a stretch between 10 and 120 seconds. This catches a promo or sponsor spot that runs in several shows. A match that is only cross-podcast and longer than 120 seconds is dropped, so two feeds that carry the same episode, or a long shared programme, aren't skipped.
+
+Evidence from another podcast decides the label: a stretch that recurs across podcasts is an **ad** even at the very start or end of an episode, where a stretch found only within one podcast would be an intro or outro. A network ident shared by two shows is therefore labelled ad. Both are skipped by default, so listeners see no difference in what is skipped.
+
+**Learned pre-roll slot.** Some hosts put a different ad before the show's own ident in every episode. If an episode's first recognised segment starts between 8 and 120 seconds in, and a neighbour episode in the same podcast has an ad found by recurring audio covering at least 70% of the time before the same ident, the stretch from 0 to that point is marked as an ad in this episode too, even though it matched nothing. The position is what is learned, not the audio. These segments have a low confidence (0.4): they are the first to go when the 30% cap applies, and a learned pre-roll never teaches another episode. An episode learns the slot only when its segments are recomputed after the neighbour's ad is found. If that ad comes from a podcast analysed later, the episode picks the slot up the next time one of its neighbours is analysed.
+
+**Existing segments.** The rules are applied whenever an episode's segments are recomputed from the stored matches: when a neighbouring episode is analysed, or after a request. rpodder does not download anything again for it, and the analysis version is unchanged. Segments of podcasts that nobody analyses again stay as they were.
+
 ## Requests from the podcast page
 
 Any user subscribed to a podcast can open the **⋯** menu of an episode on its page and choose **Analyse**, or **Analyse this and the next 5**. This is how a back catalogue gets analysed: rpodder never sweeps old episodes on its own.
@@ -86,7 +99,7 @@ These are estimates for a Raspberry Pi 4 with SQLite; the Pi benchmark is still 
 - **CPU**: about 25 to 40 seconds of CPU per hour of audio, on a thread at the lowest priority (`nice 19` on Linux). A 45-minute episode takes roughly 20 to 30 seconds of CPU.
 - **Memory**: under 10 MB for decoding, plus about 116 KB per fingerprint compared.
 - **Network**: one download per episode, at most 2 MB/s per transfer and 2 GB per UTC day by default. Once the daily cap is reached, only the episode someone is playing is analysed until midnight UTC. The cap is checked when a worker claims a job, so with N workers it can be exceeded by up to N episodes (one episode with the default single worker).
-- **Backfill**: when a podcast enters analysis, 3 episodes are queued; later ones are queued as they are published. If some of them fail, up to 3 more are tried so the podcast does not stay in "learning" forever.
+- **Backfill**: when a podcast enters analysis, the newest 10 episodes are queued (more episodes give the comparison more to work with); later ones are queued as they are published. If some of them fail, up to 3 more are tried so the podcast does not stay in "learning" forever.
 - **Startup**: background analysis waits 10 seconds plus a random delay of up to 60 minutes after boot. Analysis of an episode being played, and of an episode a user requested, starts at once.
 
 On a small machine, leave `RPODDER_ANALYSIS_WORKERS` at 1. On a large PostgreSQL instance with many podcasts, the daily cap is the main brake: set `RPODDER_ANALYSIS_DAILY_MB` (off by default), or turn the feature off.
@@ -97,7 +110,7 @@ On a small machine, leave `RPODDER_ANALYSIS_WORKERS` at 1. On a large PostgreSQL
 |----------|---------|---------|
 | `RPODDER_AUDIO_ANALYSIS_ENABLED` | `true` | Instance switch |
 | `RPODDER_ANALYSIS_WORKERS` | `1` | Concurrent downloads and decodes (1 to 8) |
-| `RPODDER_ANALYSIS_BACKFILL_EPISODES` | `3` | Newest episodes queued when a podcast enters analysis |
+| `RPODDER_ANALYSIS_BACKFILL_EPISODES` | `10` | Newest episodes queued when a podcast enters analysis. Podcasts already in analysis keep what they have |
 | `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` | `20` | Newest fingerprints always kept per podcast, and neighbours each episode is compared with (minimum 3) |
 | `RPODDER_ANALYSIS_DAILY_MB` | `-1` | Daily download cap, UTC day (`-1` or `0` = no cap) |
 | `RPODDER_ANALYSIS_USER_DAILY_MB` | `-1` | Daily download cap per user for analyses that user requested (`-1` or `0` = no cap) |

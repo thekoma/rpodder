@@ -824,9 +824,12 @@ async fn private_feed_does_not_change_public_segments() {
         "the private podcast left no cross matches: the test proves nothing"
     );
     assert_eq!(with, without, "a private feed changed public segments");
+    // Its clips are shared with public podcast a, so they read as ads
+    // (cross evidence wins, docs/specs/ad-detection-fixes.md): it still gets
+    // segments of its own.
     let private = private.unwrap();
     assert!(
-        private[0].iter().any(|s| s.0 == SegmentKind::Intro),
+        private.iter().all(|segs| !segs.is_empty()),
         "the private podcast gets its own segments: {private:?}"
     );
 }
@@ -1175,4 +1178,166 @@ async fn full_pass_cleanup_prunes_unused_old_fingerprints() {
             .collect();
     let expected: std::collections::HashSet<Uuid> = fps[2..].iter().map(|(e, _)| *e).collect();
     assert_eq!(left, expected);
+}
+
+// ---------------------------------------------------------------------------
+// Learned pre-roll (docs/specs/ad-detection-fixes.md, change 4)
+// ---------------------------------------------------------------------------
+
+/// Episodes 1 and 2 start with an ad that ends at their ident; episode 3's
+/// pre-roll matches nothing, but its ident matches theirs, so it learns the
+/// slot: `ad [0, x0)`, with x0 its ident's start.
+#[tokio::test]
+async fn preroll_learned_from_peers() {
+    let app = TestApp::new().await;
+    let alice = app.create_user("alice").await;
+    let (_, fps) = seed_fingerprints(&app, &alice, 3).await;
+    let (ep3, fp3) = fps[2];
+    let item = |ms: i64| i32::try_from(ms * 11_025 / 1000 / i64::from(HOP)).unwrap();
+    // Episode 3's ident (15–27 s) matches episodes 1 and 2's (13–25 s).
+    let matches: Vec<FingerprintMatch> = fps[..2]
+        .iter()
+        .map(|(_, fp)| FingerprintMatch {
+            fp_a: fp3,
+            fp_b: *fp,
+            a_start: item(15_000),
+            a_end: item(27_000),
+            b_start: item(13_000),
+            b_end: item(25_000),
+        })
+        .collect();
+    AnalysisRepo::replace_matches(&app.repo(), fp3, &matches)
+        .await
+        .unwrap();
+    let w = worker(&app.db, settings(20, 0), Arc::new(CopyQueue::default()));
+    let target = std::collections::BTreeSet::from([fp3]);
+
+    // While the peers have no pre-roll, nothing is learned.
+    w.recompute_for_tests(&target).await.unwrap();
+    let before = segments(&app, ep3).await;
+    let ident = before
+        .iter()
+        .find(|s| s.kind == SegmentKind::Intro)
+        .unwrap_or_else(|| panic!("ident: [{}]", describe(&before)))
+        .clone();
+    assert!(
+        !before.iter().any(|s| s.kind == SegmentKind::Ad),
+        "[{}]",
+        describe(&before)
+    );
+
+    // Episodes 1 and 2 (outside the batch: their stored segments) start
+    // with an ad ending at their ident.
+    for (episode, _) in &fps[..2] {
+        let now = Utc::now();
+        let segs = [
+            super::segment(*episode, SegmentKind::Ad, 0, 12_500, now),
+            super::segment(*episode, SegmentKind::Intro, 13_000, 25_000, now),
+        ];
+        SegmentRepo::replace_for_episode(&app.repo(), *episode, &segs)
+            .await
+            .unwrap();
+    }
+    w.recompute_for_tests(&target).await.unwrap();
+    let after = segments(&app, ep3).await;
+    let ad = after
+        .iter()
+        .find(|s| s.kind == SegmentKind::Ad)
+        .unwrap_or_else(|| panic!("no learned pre-roll: [{}]", describe(&after)));
+    assert_eq!((ad.start_ms, ad.end_ms), (0, ident.start_ms));
+    assert!(
+        after
+            .iter()
+            .any(|s| s.kind == SegmentKind::Intro && s.start_ms == ident.start_ms),
+        "the ident stays: [{}]",
+        describe(&after)
+    );
+}
+
+/// The same, with the peers derived in the batch of the episode that learns.
+/// Their leading ad comes from audio evidence (a spot shared with one other
+/// podcast) and is read from memory: the learner has the lowest fingerprint
+/// id, so it is derived and written before the peers' segments are stored,
+/// and only the batch can show their pre-roll.
+#[tokio::test]
+async fn preroll_learned_from_peers_in_the_same_batch() {
+    use rpodder_audio::segments::PREROLL_CONFIDENCE;
+
+    let app = TestApp::new().await;
+    let alice = app.create_user("alice").await;
+    let (_, fps) = seed_fingerprints(&app, &alice, 3).await;
+    let (_, other) = seed_fingerprints(&app, &alice, 1).await;
+    let ((learner, fp_l), (peer1, fp_1), (peer2, fp_2)) = (fps[0], fps[1], fps[2]);
+    let fp_q = other[0].1;
+    assert!(
+        fp_l < fp_1 && fp_l < fp_2,
+        "the learner comes first in the batch"
+    );
+    let item = |ms: i64| i32::try_from(ms * 11_025 / 1000 / i64::from(HOP)).unwrap();
+    let pair = |fp_a: i64, fp_b: i64, a: (i64, i64), b: (i64, i64)| FingerprintMatch {
+        fp_a,
+        fp_b,
+        a_start: item(a.0),
+        a_end: item(a.1),
+        b_start: item(b.0),
+        b_end: item(b.1),
+    };
+    let ident = (20_000, 32_000); // in the peers
+    let learner_ident = (18_000, 30_000);
+    let spot = (0, 17_000); // the peers' pre-roll, ending shortly before their ident...
+    let mid_roll = (60_000, 77_000); // ...is a mid-roll of the other podcast
+    // `replace_matches` clears both sides: each row goes in with the later of
+    // its two fingerprints.
+    let repo = app.repo();
+    let rows = [
+        (fp_1, vec![pair(fp_1, fp_q, spot, mid_roll)]),
+        (
+            fp_2,
+            vec![
+                pair(fp_2, fp_q, spot, mid_roll),
+                pair(fp_2, fp_1, ident, ident),
+            ],
+        ),
+        (
+            fp_l,
+            vec![
+                pair(fp_l, fp_1, learner_ident, ident),
+                pair(fp_l, fp_2, learner_ident, ident),
+            ],
+        ),
+    ];
+    for (fp, matches) in rows {
+        AnalysisRepo::replace_matches(&repo, fp, &matches)
+            .await
+            .unwrap();
+    }
+    for peer in [peer1, peer2] {
+        assert!(segments(&app, peer).await.is_empty());
+    }
+
+    let w = worker(&app.db, settings(20, 0), Arc::new(CopyQueue::default()));
+    let batch = std::collections::BTreeSet::from([fp_l, fp_1, fp_2]);
+    w.recompute_for_tests(&batch).await.unwrap();
+
+    for peer in [peer1, peer2] {
+        let segs = segments(&app, peer).await;
+        assert!(
+            segs.iter().any(|s| s.kind == SegmentKind::Ad
+                && s.start_ms == 0
+                && s.confidence > PREROLL_CONFIDENCE),
+            "the peer's pre-roll from evidence: [{}]",
+            describe(&segs)
+        );
+    }
+    let segs = segments(&app, learner).await;
+    let anchor = segs
+        .iter()
+        .find(|s| s.kind == SegmentKind::Intro)
+        .unwrap_or_else(|| panic!("ident: [{}]", describe(&segs)));
+    let ad = segs
+        .iter()
+        .find(|s| s.kind == SegmentKind::Ad)
+        .unwrap_or_else(|| panic!("no learned pre-roll: [{}]", describe(&segs)));
+    assert_eq!((ad.start_ms, ad.end_ms), (0, anchor.start_ms));
+    assert_eq!(ad.confidence, PREROLL_CONFIDENCE, "learned, not found");
 }

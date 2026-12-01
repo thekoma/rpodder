@@ -20,6 +20,8 @@ Endpoints:
   /feed/jingle-b, /feed/jingle-c — one episode each, carrying only "spot2".
   /media/jingle-<feed>-<n>.wav — 8 kHz mono 16-bit WAV, 150 s, supports Range.
   /feed/jingle-req — 6 episodes (ep1 oldest) of 150 s for 13_analysis_requests.sh.
+  /feed/preroll-a — 3 episodes [pre-roll][ident][programme]; /feed/preroll-b — 3
+                   episodes, ep1 with the shared pre-roll spot mid-roll (14_preroll.sh).
   /feed/jingle-dai — 3 episodes with their own intro and outro (no clip shared
                    with a-c), for the dynamic-ad copy E2E. ep1 has a 20 s clip
                    spliced in at 60 s (170 s). /media/jingle-dai-<n>.wav answers
@@ -100,6 +102,16 @@ CLIP_SECONDS = {
     "dai_outro": 10.0,
     "dai_spot": 25.0,
     "dai_unique": 20.0,
+    # jingle-req and preroll-* have clips of their own: with a single other
+    # podcast being enough for an ad, anything shared with feed a would turn
+    # a's intro into an ad.
+    "req_intro": 12.0,
+    "req_outro": 10.0,
+    "req_ad": 20.0,
+    "req_spot2": 16.0,
+    "pre_spot": 16.0,
+    "pre_unique": 16.0,
+    "pre_ident": 10.0,
 }
 CLIP_SEEDS = {
     "intro": 1001,
@@ -110,6 +122,13 @@ CLIP_SEEDS = {
     "dai_outro": 1012,
     "dai_spot": 1013,
     "dai_unique": 1014,
+    "req_intro": 1021,
+    "req_outro": 1022,
+    "req_ad": 1023,
+    "req_spot2": 1024,
+    "pre_spot": 1031,
+    "pre_unique": 1032,
+    "pre_ident": 1033,
 }
 # Layout per (feed, episode):
 #   feed a, ep k: leading silence 0.1+0.1k s, then intro [lead, lead+12];
@@ -118,9 +137,20 @@ CLIP_SEEDS = {
 #                 ep4: spot2 at 80-96 s, no ad.
 #   feed b: spot2 at 30-46 s (programme seed 2001)
 #   feed c: spot2 at 50-66 s (programme seed 2002)
-#   feed req, ep 1-6 (analysis on request): like feed a, 150 s (2.4 MB, over the
-#                 1 MiB per-user cap of the E2E run); ads at 40/52/31 s in ep1-3,
-#                 spot2 at 80 s in ep4, ads at 45 s and 60 s in ep5 and ep6.
+#   feed req, ep 1-6 (analysis on request): like feed a but with its own clips
+#                 (req_intro, req_outro, req_ad, req_spot2); 150 s (2.4 MB, over
+#                 the 1 MiB per-user cap of the E2E run); req_ad at 40/52/31 s in
+#                 ep1-3, req_spot2 at 80 s in ep4, req_ad at 45 s and 60 s in
+#                 ep5 and ep6.
+#   feed preroll-a, ep 1-3: [pre-roll 0-16 s][2.5 s silence][ident 18.5-28.5 s]
+#                 [programme]. No
+#                 intro or outro. ep1-2's pre-roll is the clip pre_spot, which
+#                 preroll-b carries mid-roll (cross evidence). ep3's pre-roll is
+#                 pre_unique (nothing else has it): the slot is learned from
+#                 ep1-2. The ident (pre_ident) is shared by the three episodes.
+#   feed preroll-b, ep 1-3: ep1 has pre_spot at 60-76 s (programme seed 511);
+#                 ep2-3 are programme only (seeds 512, 513), so the feed has the
+#                 3 episodes analysis needs.
 #   feed dai, ep k: like feed a without the ad, with the clips dai_intro and
 #                 dai_outro (shared by its three episodes only). "splice" inserts
 #                 a clip (the file gets longer): ep1 has dai_unique after 60 s
@@ -136,15 +166,22 @@ JINGLE_EPISODES = {
     ("dai", 1): {"seed": 301, "lead": 0.2, "clips": "dai", "splice": ("dai_unique", 60.0)},
     ("dai", 2): {"seed": 302, "lead": 0.2, "clips": "dai"},
     ("dai", 3): {"seed": 303, "lead": 0.2, "clips": "dai"},
-    ("req", 1): {"seed": 401, "lead": 0.2, "ad": 40.0},
-    ("req", 2): {"seed": 402, "lead": 0.3, "ad": 52.0},
-    ("req", 3): {"seed": 403, "lead": 0.4, "ad": 31.0},
-    ("req", 4): {"seed": 404, "lead": 0.5, "spot2": 80.0},
-    ("req", 5): {"seed": 405, "lead": 0.3, "ad": 45.0},
-    ("req", 6): {"seed": 406, "lead": 0.4, "ad": 60.0},
+    ("req", 1): {"seed": 401, "lead": 0.2, "clips": "req", "ad": 40.0},
+    ("req", 2): {"seed": 402, "lead": 0.3, "clips": "req", "ad": 52.0},
+    ("req", 3): {"seed": 403, "lead": 0.4, "clips": "req", "ad": 31.0},
+    ("req", 4): {"seed": 404, "lead": 0.5, "clips": "req", "spot2": 80.0},
+    ("req", 5): {"seed": 405, "lead": 0.3, "clips": "req", "ad": 45.0},
+    ("req", 6): {"seed": 406, "lead": 0.4, "clips": "req", "ad": 60.0},
+    ("preroll-a", 1): {"seed": 501, "gaps": [(16.0, 2.5)], "puts": [("pre_spot", 0.0), ("pre_ident", 18.5)]},
+    ("preroll-a", 2): {"seed": 502, "gaps": [(16.0, 2.5)], "puts": [("pre_spot", 0.0), ("pre_ident", 18.5)]},
+    ("preroll-a", 3): {"seed": 503, "gaps": [(16.0, 2.5)], "puts": [("pre_unique", 0.0), ("pre_ident", 18.5)]},
+    ("preroll-b", 1): {"seed": 511, "puts": [("pre_spot", 60.0)]},
+    ("preroll-b", 2): {"seed": 512},
+    ("preroll-b", 3): {"seed": 513},
 }
-JINGLE_FEED_TITLES = {"a": "Jingle A", "b": "Jingle B", "c": "Jingle C", "dai": "Jingle DAI", "req": "Jingle Requests"}
-JINGLE_FEED_EPISODES = {"a": 4, "b": 1, "c": 1, "dai": 3, "req": 6}
+JINGLE_FEED_TITLES = {"a": "Jingle A", "b": "Jingle B", "c": "Jingle C", "dai": "Jingle DAI", "req": "Jingle Requests",
+    "preroll-a": "Preroll A", "preroll-b": "Preroll B"}
+JINGLE_FEED_EPISODES = {"a": 4, "b": 1, "c": 1, "dai": 3, "req": 6, "preroll-a": 3, "preroll-b": 3}
 DAI_SWITCH_SPLICE = ("dai_spot", 100.0)
 DAI_SWITCH_SECONDS = 175
 _jingle_cache = {}
@@ -201,13 +238,20 @@ def make_jingle_wav(feed, n, splice=None):
         out[0 : int(lead * JINGLE_RATE)] = array("h", bytes(2 * int(lead * JINGLE_RATE)))
         prefix = spec["clips"] + "_" if "clips" in spec else ""
         put(prefix + "intro", lead)
-        put(prefix + "outro", JINGLE_SECONDS - 0.4 - CLIP_SECONDS["outro"])
+        put(prefix + "outro", JINGLE_SECONDS - 0.4 - CLIP_SECONDS[prefix + "outro"])
         tail = int((JINGLE_SECONDS - 0.4) * JINGLE_RATE)
         out[tail:total] = array("h", bytes(2 * (total - tail)))
+    prefix = spec["clips"] + "_" if "clips" in spec and spec["clips"] != "dai" else ""
     if "ad" in spec:
-        put("ad", spec["ad"])
+        put(prefix + "ad", spec["ad"])
     if "spot2" in spec:
-        put("spot2", spec["spot2"])
+        put(prefix + "spot2", spec["spot2"])
+    for at, length in spec.get("gaps", []):
+        base = int(at * JINGLE_RATE)
+        n = int(length * JINGLE_RATE)
+        out[base : base + n] = array("h", bytes(2 * n))
+    for name, at in spec.get("puts", []):
+        put(name, at)
     splice = splice or spec.get("splice")
     if splice:
         clip = _clip_samples(splice[0])
@@ -401,11 +445,13 @@ class MockHandler(BaseHTTPRequestHandler):
             self.wfile.write(b'{"status":"fixed"}')
         elif (m := re.fullmatch(r"/feed/jingle-(a|b|c|dai|req)", self.path)):
             self.handle_jingle_feed(m.group(1))
+        elif (m := re.fullmatch(r"/feed/(preroll-a|preroll-b)", self.path)):
+            self.handle_jingle_feed(m.group(1))
         elif self.path == "/dai/switch" or re.fullmatch(
             r"/(media/jingle-dai-|cdn/dai/)(\d+)(\.wav|/a\.wav)", self.path
         ):
             self.handle_dai(head=False)
-        elif (m := re.fullmatch(r"/media/jingle-(a|b|c|req)-(\d+)\.wav", self.path)) and (
+        elif (m := re.fullmatch(r"/media/jingle-(a|b|c|req|preroll-a|preroll-b)-(\d+)\.wav", self.path)) and (
             m.group(1), int(m.group(2))
         ) in JINGLE_EPISODES:
             self.handle_jingle_media(m.group(1), int(m.group(2)))
