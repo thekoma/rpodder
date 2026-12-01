@@ -65,6 +65,19 @@ src/
   config.rs        Configuration loading
 ```
 
+## Audio analysis
+
+Optional subsystem (Cargo feature `audio-analysis`, on by default; `RPODDER_AUDIO_ANALYSIS_ENABLED`) that finds recurring segments. Design: [specs/skip-segments-phase1.md](specs/skip-segments-phase1.md). Operator view: [Audio analysis](src/admin-guide/audio-analysis.md).
+
+- **Crate `rpodder-audio`**: pure functions with no I/O. Decodes with symphonia from an unseekable reader, downmixes and resamples to 11,025 Hz mono, computes Chromaprint fingerprints (`rusty-chromaprint`) and a per-hop energy track, matches fingerprints (`match_pair`, posting-based `cross_candidates` and `verify_at_offset`) and turns the evidence into segments (`derive_segments`: intro, outro, ad, unknown). A `testkit` feature generates synthetic audio for tests.
+- **Fetching**: `rpodder-feed::media::MediaFetcher` downloads enclosures with the `rpodder-skipbot` User-Agent, `Accept-Encoding: identity` and the same SSRF checks as the feed fetcher (every redirect hop and DNS answer must be public unless `RPODDER_ALLOW_PRIVATE_FEEDS`).
+- **Queue**: `analysis_jobs` is a persistent table. `claim_next` takes the best job by priority (1 playing, 2 new episode, 3 backfill, 4 low) under a renewable lease; failures retry with backoff (3 attempts), and a job that keeps crashing ends as `failed`. `AnalysisRepo` and `SegmentRepo` (in `rpodder-core`) are implemented for both PostgreSQL and SQLite.
+- **Scheduler** (`analysis/scheduler.rs`): enqueues the backfill when a podcast gains its first subscriber, enqueues new episodes after a feed update, tops up podcasts that stay under 3 analysed episodes, and drops queued work for podcasts nobody subscribes to. A full pass runs every 30 minutes.
+- **Workers** (`analysis/worker.rs`): `RPODDER_ANALYSIS_WORKERS` tasks, each with a dedicated low-priority OS thread for decoding. The download is streamed through a bounded channel into the decoder, rate-limited and capped by size and by the daily byte ledger. Matching and segment writes run under one process-wide lock; downloads don't.
+- **Storage** (migration `006_audio_analysis`): `episode_fingerprints` (raw `u32` fingerprint and energy blobs), `fingerprint_postings` (sampled keys for cross-podcast lookup), `fingerprint_matches`, `episode_segments`, plus `analysis_jobs`, `analysis_podcasts` and `analysis_usage`. Only the newest `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` fingerprints per podcast are kept. No audio is stored.
+- **Privacy**: private-looking feeds are analysed, but their segments are returned only to subscribers (`/api/2/me/segments`, chapters mirror, `has_segments`), and their fingerprints are excluded from cross-podcast evidence for other podcasts.
+- **Surfaces**: `GET /api/2/me/segments`, `has_segments` in `episodes.json`, segments mirrored into the chapters API, `/api/admin/analysis*`, the `rpodder analysis` CLI, Prometheus metrics (`rpodder_analysis_*`, `rpodder_segments`) and the web player's seek-bar markers.
+
 ## Authentication Flow
 
 gpodder clients use HTTP Basic Auth. The flow:

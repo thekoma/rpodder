@@ -47,3 +47,22 @@ registration = "open"
 # metrics_enabled = true
 # metrics_host = "0.0.0.0"
 # metrics_port = 9091
+
+# --- Audio analysis (recurring segments such as jingles) ---
+# Downloads episode audio to compute fingerprints; audio is never stored or served.
+# See docs/bot.md and docs/src/admin-guide/audio-analysis.md.
+# audio_analysis_enabled = true
+# Concurrent downloads and decodes, 1 to 8 (keep 1 on a Raspberry Pi)
+# analysis_workers = 1
+# Newest episodes queued when a podcast enters analysis
+# analysis_backfill_episodes = 3
+# Fingerprints kept per podcast (minimum 3)
+# analysis_episodes_per_podcast = 20
+# Daily download cap in MB, UTC day (0 = no cap)
+# analysis_daily_mb = 2048
+# Per-transfer download rate in KB/s (0 = no limit)
+# analysis_max_rate_kb = 2048
+# Give up on episodes larger than this many MB
+# analysis_max_episode_mb = 512
+# Background work starts 10 s plus a random 0..N minutes after startup
+# analysis_start_delay_max_minutes = 60

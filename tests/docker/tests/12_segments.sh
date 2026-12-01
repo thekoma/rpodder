@@ -1,0 +1,174 @@
+# Audio analysis (skip segments, phase 1): intro/outro/ad detection on the
+# synthetic jingle feeds, cross-podcast evidence, chapters mirror, admin
+# endpoints, re-analyse and purge.
+#
+# Requires the mock-rss service (profile: test). Run through run-integration.sh,
+# which sets RPODDER_ANALYSIS_BACKFILL_EPISODES=4 and
+# RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES=0 for the rpodder container.
+
+MOCK_URL="${MOCK_URL:-http://host.docker.internal:8888}"
+MOCK_FEED_HOST="${MOCK_FEED_HOST:-http://mock-rss:8888}"
+SEG_DEVICE="e2e-seg"
+SEG_USER="e2e-segments"
+SEG_PASS="seg-pass"
+SEG_TOL=1.5   # seconds of tolerance on every segment edge
+
+if ! curl -sf "${MOCK_URL}/stats" >/dev/null 2>&1; then
+  skip "segments tests" "mock RSS server not running on ${MOCK_URL}"
+  return 0
+fi
+
+status=$(http_status "${RPODDER_URL}/api/admin/analysis" -u "$AUTH_HEADER")
+if [ "$status" != "200" ] || [ "$(http_body "${RPODDER_URL}/api/admin/analysis" -u "$AUTH_HEADER" | jq -r '.enabled')" != "true" ]; then
+  skip "segments tests" "audio analysis not available or disabled (admin status ${status})"
+  return 0
+fi
+
+FEED_A="${MOCK_FEED_HOST}/feed/jingle-a"
+FEED_B="${MOCK_FEED_HOST}/feed/jingle-b"
+FEED_C="${MOCK_FEED_HOST}/feed/jingle-c"
+enc() { printf %s "$1" | jq -sRr @uri; }
+ENC_A=$(enc "$FEED_A"); ENC_B=$(enc "$FEED_B"); ENC_C=$(enc "$FEED_C")
+
+# Like wait_until, but with a caller-chosen limit (analysis of six 150 s
+# episodes can outlast the helper's 60 s cap). Polls every 3 s.
+seg_wait() { # label timeout_seconds command...
+  local label="$1" limit="$2"; shift 2
+  local elapsed=0
+  while [ "$elapsed" -lt "$limit" ]; do
+    if "$@" 2>/dev/null; then return 0; fi
+    sleep 3
+    elapsed=$((elapsed + 3))
+  done
+  fail "$label" "timed out after ${elapsed}s"
+  return 1
+}
+
+episodes_of() { # encoded-feed-url
+  http_body "${RPODDER_URL}/api/2/data/podcast/episodes.json?url=$1" -u "$AUTH_HEADER"
+}
+episode_url() { # encoded-feed-url title -> enclosure URL the player would play
+  episodes_of "$1" | jq -r --arg t "$2" '.episodes[] | select(.title == $t) | .url'
+}
+segments_of() { # feed-url episode-url
+  http_body "${RPODDER_URL}/api/2/me/segments?podcast=$(enc "$1")&episode=$(enc "$2")" -u "$AUTH_HEADER"
+}
+segment_status() { segments_of "$1" "$2" | jq -r '.status'; }
+mock_jingle_gets() { curl -sf "${MOCK_URL}/stats" | jq -r '.jingle_media'; }
+admin_analysis() { http_body "${RPODDER_URL}/api/admin/analysis" -u "$AUTH_HEADER"; }
+
+# jq filter: is there a segment of kind $1 with both edges within SEG_TOL of $2 s and $3 s?
+seg_filter() { # kind start_s end_s
+  echo "any(.segments[]?; .kind == \"$1\" and ((.start_ms / 1000 - $2) | fabs) <= ${SEG_TOL} and ((.end_ms / 1000 - $3) | fabs) <= ${SEG_TOL})"
+}
+has_seg() { # json kind start end
+  [ "$(echo "$1" | jq -r "$(seg_filter "$2" "$3" "$4")")" = "true" ]
+}
+assert_seg() { # label json kind start end
+  local label="$1" json="$2"; shift 2
+  assert_json "$label" "$json" "$(seg_filter "$@")" "true"
+}
+
+JINGLE_BASE=$(mock_jingle_gets)
+
+# --- 1. Subscribe the test user to a, b and c and refresh each as admin ---
+for feed in "$FEED_A" "$FEED_B" "$FEED_C"; do
+  http_post_body "${RPODDER_URL}/api/2/subscriptions/${RPODDER_USER}/${SEG_DEVICE}.json" \
+    -u "$AUTH_HEADER" -d "{\"add\":[\"${feed}\"],\"remove\":[]}" >/dev/null
+  status=$(http_post_status "${RPODDER_URL}/api/admin/feeds/update/single?url=$(enc "$feed")" -u "$AUTH_HEADER")
+  assert_status "segments: refresh $(basename "$feed")" "200" "$status"
+done
+
+feed_indexed() { # encoded-feed-url expected-episode-count
+  [ "$(episodes_of "$1" | jq '[.episodes[] | select(.url != null)] | length')" = "$2" ]
+}
+seg_wait "segments: jingle-a indexed" 60 feed_indexed "$ENC_A" 4
+seg_wait "segments: jingle-b indexed" 60 feed_indexed "$ENC_B" 1
+seg_wait "segments: jingle-c indexed" 60 feed_indexed "$ENC_C" 1
+
+A1=$(episode_url "$ENC_A" "Jingle A ep1"); A2=$(episode_url "$ENC_A" "Jingle A ep2")
+A3=$(episode_url "$ENC_A" "Jingle A ep3"); A4=$(episode_url "$ENC_A" "Jingle A ep4")
+B1=$(episode_url "$ENC_B" "Jingle B ep1"); C1=$(episode_url "$ENC_C" "Jingle C ep1")
+
+# --- 2. All six episodes analysed (b and c have a single episode: "learning" is fine) ---
+settled() { # feed-url episode-url allowed-statuses (space separated)
+  local s; s=$(segment_status "$1" "$2")
+  case " $3 " in *" $s "*) return 0 ;; esac
+  return 1
+}
+all_settled() {
+  settled "$FEED_A" "$A1" "done" && settled "$FEED_A" "$A2" "done" \
+    && settled "$FEED_A" "$A3" "done" && settled "$FEED_A" "$A4" "done" \
+    && settled "$FEED_B" "$B1" "done learning" && settled "$FEED_C" "$C1" "done learning"
+}
+seg_wait "segments: all six episodes analysed" 360 all_settled
+
+# a/ep4's ad comes from cross-podcast evidence: a is recomputed once b and c are
+# fingerprinted, which can land a moment after the last job finished.
+a4_has_spot() { has_seg "$(segments_of "$FEED_A" "$A4")" ad 80 96; }
+seg_wait "segments: a/ep4 cross-podcast ad appears" 120 a4_has_spot
+
+# --- 3. Segment edges (±${SEG_TOL} s) ---
+body=$(segments_of "$FEED_A" "$A4")
+assert_json "a/ep4: status done" "$body" '.status' "done"
+assert_json "a/ep4: has segments" "$body" '(.segments | length) > 0' "true"
+assert_seg "a/ep4: intro 0.5-12.5 s" "$body" intro 0.5 12.5
+assert_seg "a/ep4: outro 139.6-149.6 s" "$body" outro 139.6 149.6
+assert_seg "a/ep4: ad at spot2 80-96 s" "$body" ad 80 96
+body=$(segments_of "$FEED_A" "$A1")
+assert_seg "a/ep1: ad 40-60 s" "$body" ad 40 60
+
+# --- 4. has_segments in episodes.json ---
+eps=$(episodes_of "$ENC_A")
+assert_json "episodes.json: ep1 has_segments" "$eps" \
+  '.episodes[] | select(.title == "Jingle A ep1") | .has_segments' "true"
+assert_json "episodes.json: ep4 has_segments" "$eps" \
+  '.episodes[] | select(.title == "Jingle A ep4") | .has_segments' "true"
+
+# --- 5. Chapters mirror: the ad of ep1 is an advertisement chapter ---
+chapters=$(http_body "${RPODDER_URL}/api/2/chapters/${RPODDER_USER}.json?podcast=$(enc "$FEED_A")&episode=$(enc "$A1")" -u "$AUTH_HEADER")
+assert_json "chapters: ep1 has an advertisement chapter" "$chapters" \
+  'any(.chapters[]?; .advertisement == true)' "true"
+
+# --- 6. /me/segments requires auth ---
+status=$(http_status "${RPODDER_URL}/api/2/me/segments?podcast=${ENC_A}&episode=$(enc "$A1")")
+assert_status "segments: requires auth" "401" "$status"
+
+# --- 7. Chapters of another user are forbidden ---
+status=$(http_status "${RPODDER_URL}/api/2/chapters/someone-else.json?podcast=${ENC_A}&episode=$(enc "$A1")" -u "$AUTH_HEADER")
+assert_status "chapters: another username is forbidden" "403" "$status"
+
+# --- 8. A non-admin user cannot reach the admin endpoints ---
+status=$(http_post_status "${RPODDER_URL}/api/admin/users" -u "$AUTH_HEADER" \
+  -d "{\"username\":\"${SEG_USER}\",\"password\":\"${SEG_PASS}\"}")
+if [ "$status" = "409" ]; then
+  http_post_status "${RPODDER_URL}/api/admin/users/${SEG_USER}/password" -u "$AUTH_HEADER" \
+    -d "{\"password\":\"${SEG_PASS}\"}" >/dev/null
+  http_post_status "${RPODDER_URL}/api/admin/users/${SEG_USER}/activate" -u "$AUTH_HEADER" >/dev/null
+fi
+status=$(http_status "${RPODDER_URL}/api/admin/analysis" -u "${SEG_USER}:${SEG_PASS}")
+assert_status "admin analysis: non-admin is forbidden" "403" "$status"
+curl -s -o /dev/null -X DELETE "${RPODDER_URL}/api/admin/users/${SEG_USER}" -u "$AUTH_HEADER"
+
+# --- 9. Admin stats and the number of media fetches ---
+stats=$(admin_analysis)
+assert_json "admin analysis: done >= 6" "$stats" '.done >= 6' "true"
+assert_json "admin analysis: analysis enabled" "$stats" '.enabled' "true"
+assert_json "mock-rss: each episode fetched once" "$(( $(mock_jingle_gets) - JINGLE_BASE ))" '.' "6"
+
+# --- 10. Re-analyse a: four jobs requeued, four fetches ---
+body=$(http_post_body "${RPODDER_URL}/api/admin/analysis/reanalyse?podcast=${ENC_A}" -u "$AUTH_HEADER")
+assert_json "reanalyse a: requeued 4" "$body" '.requeued' "4"
+reanalysed() {
+  [ "$(( $(mock_jingle_gets) - JINGLE_BASE ))" = "10" ] \
+    && settled "$FEED_A" "$A1" "done" && settled "$FEED_A" "$A2" "done" \
+    && settled "$FEED_A" "$A3" "done" && settled "$FEED_A" "$A4" "done"
+}
+seg_wait "segments: a re-analysed (10 fetches, all done)" 240 reanalysed
+assert_json "mock-rss: 10 fetches after re-analysis" "$(( $(mock_jingle_gets) - JINGLE_BASE ))" '.' "10"
+assert_seg "a/ep4: ad still at 80-96 s after re-analysis" "$(segments_of "$FEED_A" "$A4")" ad 80 96
+
+# --- 11. Purge a: its analysis is gone ---
+body=$(http_post_body "${RPODDER_URL}/api/admin/analysis/purge?podcast=${ENC_A}" -u "$AUTH_HEADER")
+assert_json "purge a: purged >= 4" "$body" '.purged >= 4' "true"
+assert_json "purge a: ep4 has no segments" "$(segments_of "$FEED_A" "$A4")" '.segments | length' "0"

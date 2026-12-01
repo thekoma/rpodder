@@ -127,6 +127,69 @@ Returns episode actions with enriched podcast and episode metadata (titles inste
 
 The web UI's player reports listening positions as an ordinary device with id `rpodder-web` (caption "Web player", type `other`) when "Sync listening positions" is on in the web UI settings. It uploads standard `play` actions with `started`, `position`, `total` and a fresh timestamp: when you pause, seek, switch episodes, close the player or leave the page, and every 5 minutes while playing. Other clients see these actions with `"device": "rpodder-web"`.
 
+## Segments and chapters
+
+Recurring segments found by [audio analysis](../admin-guide/audio-analysis.md) (intro and outro jingles, repeated sponsor reads) are exposed in three places.
+
+### Segments for one episode
+
+```
+GET /api/2/me/segments?podcast={feed_url}&episode={episode_url}
+```
+
+Requires authentication (Basic auth, session cookie or SSO session). Both URLs are normalized as everywhere else. `episode` is any URL stored for the episode. Asking for an episode that has not been analysed queues it ahead of the background work (limited to 10 such requests per user per hour; beyond that it is queued at the lowest priority).
+
+Returns `404` for an unknown podcast or episode, and for a private-looking feed URL the user is not subscribed to.
+
+**Response**:
+
+```json
+{
+  "status": "done",
+  "reason": null,
+  "analysed_duration_ms": 150000,
+  "algo_version": 1,
+  "segments": [
+    {"id": "0193a5c2-7e4f-7a31-9c1d-2b5e8f0a1c44", "start_ms": 800, "end_ms": 12000, "kind": "intro", "confidence": 0.88}
+  ]
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `status` | One of the values below |
+| `reason` | A short code for `failed` and `unsupported`, otherwise `null` |
+| `analysed_duration_ms` | Duration of the file that was analysed, or `null`. Compare it with the duration of the copy you play: if it differs by more than a couple of seconds, the positions don't apply |
+| `algo_version` | Version of the analysis method that produced the segments, or `null` |
+| `segments` | Always returned, whatever the status. `kind` is `intro`, `outro`, `ad` or `unknown`; `confidence` is between 0 and 1 |
+
+**Statuses**:
+
+| `status` | Meaning |
+|----------|---------|
+| `disabled` | Audio analysis is turned off on this server |
+| `queued` | Waiting for a worker |
+| `running` | Being analysed |
+| `learning` | Analysed, but the podcast has fewer than 3 analysed episodes, so no segments are derived yet |
+| `done` | Analysed. `segments` may still be empty |
+| `failed` | Analysis failed, with a `reason` such as `network`, `timeout`, `http_403`, `too_large`, `too_long`, `decode_error` or `forbidden_address` |
+| `unsupported` | Can't be analysed, with a `reason`: `not_audio`, `unsupported_format`, `unsupported_codec`, `empty_audio` or `not_subscribed` (nobody on this server subscribes to the podcast) |
+
+### `has_segments` in the episode list
+
+`GET /api/2/data/podcast/episodes.json` (see [Directory & Search](directory.md)) returns a boolean `has_segments` on each episode. It is `true` when the episode has at least one stored segment, analysis is enabled, and either the feed is not private-looking or the caller is authenticated and subscribed. Otherwise it is `false`.
+
+### Chapters mirror
+
+`GET /api/2/chapters/{username}.json` appends the episode's intro, outro and ad segments to the user's own chapters, when the feed is not private-looking or the user is subscribed:
+
+- `start` is the segment start in whole seconds rounded down and `end` the end rounded up;
+- `label` is `Intro`, `Outro` or `Ad`, and `advertisement` is `true` for ads;
+- the user's own chapters come first, then the mirrored ones ordered by start;
+- the `since` parameter keeps working: only segments created after it are included.
+
+If a client writes back what it read, the `POST` does not create chapters: an `add` identical to a mirrored segment is ignored. Paths, parameters, response shapes and status codes are unchanged.
+
 ## Deduplication
 
 rpodder deduplicates episode actions. If a client uploads the same action multiple times (same user + episode + action type + timestamp), only one copy is stored.

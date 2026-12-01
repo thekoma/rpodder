@@ -20,6 +20,11 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$PROJECT_DIR"
 
+# Audio analysis for 12_segments.sh: back-fill all four jingle-a episodes and
+# start the background work at once (compose defaults stay 3 and 60).
+export RPODDER_ANALYSIS_BACKFILL_EPISODES=4
+export RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES=0
+
 PROFILES="${1:-all}"
 EXIT_CODE=0
 

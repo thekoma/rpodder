@@ -7,7 +7,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use rpodder_core::privacy::is_likely_private_url;
-use rpodder_core::repo::{EpisodeRepo, PodcastRepo, SubscriptionRepo, TagRepo};
+use rpodder_core::repo::{EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo, TagRepo};
 use rpodder_core::url::normalize_url;
 
 use crate::state::AppState;
@@ -289,6 +289,8 @@ pub struct EpisodeListItem {
     /// Whether `url` is a media file (enclosure) rather than a web page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<bool>,
+    /// Audio analysis found recurring segments (intro, outro, ads) in it.
+    pub has_segments: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -369,6 +371,9 @@ pub async fn podcast_episodes(
         EpisodeRepo::primary_urls(&repo, &episode_ids).await
     })
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let with_segments =
+        episodes_with_visible_segments(&state, &headers, &params.url, podcast.id, &episode_ids)
+            .await?;
 
     let episode_items: Vec<EpisodeListItem> = episodes
         .into_iter()
@@ -391,6 +396,7 @@ pub async fn podcast_episodes(
                 mimetype: e.mimetype,
                 url,
                 media,
+                has_segments: with_segments.contains(&e.id),
             }
         })
         .collect();
@@ -403,6 +409,41 @@ pub async fn podcast_episodes(
         page,
         per_page,
     }))
+}
+
+/// The given episodes with detected segments that this caller may know
+/// about: none when analysis is off (no query runs), and none of a private
+/// feed (by any of its addresses) unless the caller is logged in and
+/// subscribed.
+async fn episodes_with_visible_segments(
+    state: &AppState,
+    headers: &HeaderMap,
+    feed_url: &str,
+    podcast_id: uuid::Uuid,
+    episode_ids: &[uuid::Uuid],
+) -> Result<std::collections::HashSet<uuid::Uuid>, StatusCode> {
+    if !crate::analysis::enabled(&state.config) || episode_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let private = crate::analysis::feed_is_private(&state.db, feed_url, podcast_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if private {
+        let Some(user) = crate::middleware::auth::authenticate(state, headers).await else {
+            return Ok(Default::default());
+        };
+        let subscribed = with_repo!(state, |repo| {
+            SubscriptionRepo::is_subscribed(&repo, user.id, podcast_id).await
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if !subscribed {
+            return Ok(Default::default());
+        }
+    }
+    with_repo!(state, |repo| {
+        SegmentRepo::episodes_with_segments(&repo, episode_ids).await
+    })
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 // ---------------------------------------------------------------------------

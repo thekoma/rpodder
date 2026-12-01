@@ -426,6 +426,9 @@ async fn update_podcast_feed_body(
     if let Err(e) = with_repo!(db, |repo| PodcastRepo::update(&repo, &podcast).await) {
         warn!(url = podcast_url, error = %e, "failed to update podcast");
     }
+    if new_episodes > 0 {
+        crate::analysis::notify_podcast_updated(podcast.id);
+    }
 
     info!(
         url = podcast_url,

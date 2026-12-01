@@ -623,3 +623,74 @@ export async function getInProgress(limit: number): Promise<PlayItem[]> {
 export async function getPositions(podcastUrl: string): Promise<PlayItem[]> {
   return strictJson<PlayItem[]>(`/api/2/me/positions?podcast=${enc(podcastUrl)}`);
 }
+
+// --- Recurring-segment analysis ---
+
+export type SegmentKind = 'intro' | 'outro' | 'ad' | 'unknown';
+export interface Segment { id: string; start_ms: number; end_ms: number; kind: SegmentKind; confidence: number }
+export type AnalysisStatus = 'disabled' | 'learning' | 'queued' | 'running' | 'done' | 'failed' | 'unsupported';
+export interface SegmentsResponse {
+  status: AnalysisStatus;
+  reason: string | null;
+  analysed_duration_ms: number | null;
+  algo_version: number | null;
+  segments: Segment[];
+}
+
+/** `null` on any failure (404, network, bad session): the player just shows no markers. */
+export async function getSegments(podcastUrl: string, episodeUrl: string): Promise<SegmentsResponse | null> {
+  try {
+    const resp = await request(`/api/2/me/segments?podcast=${enc(podcastUrl)}&episode=${enc(episodeUrl)}`);
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+export interface AnalysisAdmin {
+  enabled: boolean;
+  workers: number;
+  daily_cap_bytes: number | null;
+  queued: number;
+  running: number;
+  done: number;
+  failed: number;
+  unsupported: number;
+  intro: number;
+  outro: number;
+  ad: number;
+  unknown: number;
+  bytes_today: number;
+  recent_errors: { episode_title: string; podcast_title: string; status: string; reason: string; updated_at: string }[];
+}
+
+export async function getAnalysisAdmin(): Promise<AnalysisAdmin | null> {
+  try {
+    const resp = await request('/api/admin/analysis');
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+async function analysisAction(action: 'reanalyse' | 'purge', key: 'requeued' | 'purged', podcastUrl?: string): Promise<number | null> {
+  try {
+    const q = podcastUrl ? `?podcast=${enc(podcastUrl)}` : '';
+    const resp = await request(`/api/admin/analysis/${action}${q}`, { method: 'POST' });
+    if (!resp.ok) return null;
+    const body = await resp.json();
+    return typeof body[key] === 'number' ? body[key] : null;
+  } catch {
+    return null;
+  }
+}
+
+export function reanalyse(podcastUrl?: string): Promise<number | null> {
+  return analysisAction('reanalyse', 'requeued', podcastUrl);
+}
+
+export function purgeAnalysis(podcastUrl?: string): Promise<number | null> {
+  return analysisAction('purge', 'purged', podcastUrl);
+}

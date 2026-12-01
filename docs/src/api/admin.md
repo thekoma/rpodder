@@ -103,3 +103,50 @@ POST /api/admin/feeds/update/single?url={feed_url}
 ```
 
 Updates a single feed immediately.
+
+## Audio analysis
+
+### Status
+
+```
+GET /api/admin/analysis
+```
+
+```json
+{
+  "enabled": true,
+  "workers": 1,
+  "daily_cap_bytes": 2147483648,
+  "queued": 4,
+  "running": 1,
+  "done": 36,
+  "failed": 2,
+  "unsupported": 1,
+  "intro": 12,
+  "outro": 9,
+  "ad": 7,
+  "unknown": 1,
+  "bytes_today": 523239424,
+  "recent_errors": [
+    {"episode_title": "Episode 12", "podcast_title": "Example Show", "status": "failed", "reason": "http_403", "updated_at": "2026-12-01T09:14:02Z"}
+  ]
+}
+```
+
+`daily_cap_bytes` is `null` when there is no cap. `bytes_today` counts the current UTC day. `recent_errors` holds the 10 newest failed or unsupported jobs, with titles and no URLs.
+
+### Re-analyse
+
+```
+POST /api/admin/analysis/reanalyse?podcast={feed_url}
+```
+
+Queues the podcast's analysed, failed and unsupported episodes again. Without `podcast`, it applies to every podcast. An unknown `podcast` returns `404`. Returns `{"requeued": 4}`.
+
+### Purge
+
+```
+POST /api/admin/analysis/purge?podcast={feed_url}
+```
+
+Deletes segments, fingerprints and jobs of the podcast, or of all podcasts without `podcast`. An unknown `podcast` returns `404`, so a mistyped URL can't purge everything. Returns `{"purged": 4}`. Segments of other podcasts that were derived from the purged evidence stay until those podcasts are analysed again.

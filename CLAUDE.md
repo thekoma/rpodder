@@ -105,7 +105,8 @@ docker compose --profile frontend up -d
 crates/
   rpodder-core/     Domain types, error types, repo traits, URL normalization, privacy detection
   rpodder-db/       sqlx implementations for PostgreSQL + SQLite (all 13 repo traits)
-  rpodder-feed/     Feed fetching (reqwest + retry) & parsing (feed-rs)
+  rpodder-feed/     Feed fetching (reqwest + retry) & parsing (feed-rs), plus the media fetcher for audio analysis
+  rpodder-audio/    Audio analysis: decode, Chromaprint fingerprints, matcher, recurring-segment derivation
   rpodder-server/   axum HTTP server, route handlers, auth, CLI, email, OAuth, web UI embed
 web/                Svelte 5 + SvelteKit + Tailwind v4 (adapter-static → dist/)
 migrations/
@@ -152,6 +153,14 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_METRICS_ENABLED` | `false` | Enable dedicated metrics server |
 | `RPODDER_METRICS_HOST` | `0.0.0.0` | Metrics server bind address |
 | `RPODDER_METRICS_PORT` | `9091` | Metrics server bind port |
+| `RPODDER_AUDIO_ANALYSIS_ENABLED` | `true` | Instance switch for recurring-segment analysis (needs the `audio-analysis` Cargo feature, on by default) |
+| `RPODDER_ANALYSIS_WORKERS` | `1` | Concurrent downloads and decodes (1-8) |
+| `RPODDER_ANALYSIS_BACKFILL_EPISODES` | `3` | Newest analysable episodes queued when a podcast enters analysis |
+| `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` | `20` | Fingerprints kept per podcast (minimum 3) |
+| `RPODDER_ANALYSIS_DAILY_MB` | `2048` | Daily download cap in MB (UTC day); `0` = no cap |
+| `RPODDER_ANALYSIS_MAX_RATE_KB` | `2048` | Per-transfer download rate in KB/s; `0` = no limit |
+| `RPODDER_ANALYSIS_MAX_EPISODE_MB` | `512` | Abort an episode download above this size |
+| `RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES` | `60` | Background analysis starts 10 s plus a random 0..N minutes after startup |
 
 ## Gotchas / Known Issues
 

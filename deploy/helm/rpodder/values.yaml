@@ -54,6 +54,24 @@ controllers:
           # Enable a dedicated metrics server (default: false)
           # RPODDER_METRICS_ENABLED: "false"
           # RPODDER_METRICS_PORT: "9091"
+
+          # --- Audio analysis (recurring segments such as jingles) ---
+          # Downloads episode audio to fingerprint it; audio is never stored or served.
+          # RPODDER_AUDIO_ANALYSIS_ENABLED: "true"
+          # Concurrent downloads and decodes, 1-8 (default: 1)
+          # RPODDER_ANALYSIS_WORKERS: "1"
+          # Newest episodes queued when a podcast enters analysis (default: 3)
+          # RPODDER_ANALYSIS_BACKFILL_EPISODES: "3"
+          # Fingerprints kept per podcast, minimum 3 (default: 20)
+          # RPODDER_ANALYSIS_EPISODES_PER_PODCAST: "20"
+          # Daily download cap in MB, UTC day; 0 = no cap (default: 2048)
+          # RPODDER_ANALYSIS_DAILY_MB: "2048"
+          # Per-transfer rate in KB/s; 0 = no limit (default: 2048)
+          # RPODDER_ANALYSIS_MAX_RATE_KB: "2048"
+          # Give up on episodes above this many MB (default: 512)
+          # RPODDER_ANALYSIS_MAX_EPISODE_MB: "512"
+          # Background work starts 10 s plus a random 0..N min after startup (default: 60)
+          # RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES: "60"
         probes:
           liveness:
             enabled: true

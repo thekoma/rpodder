@@ -27,7 +27,7 @@ Self-hosted, open and gpodder-API compatible: the user's subscriptions and liste
 - Clients: AntennaPod, gPodder, Kasts (tested), any gpodder-API app. They sync in the background; the web UI is visited occasionally to check, manage or listen.
 - Deployment: single Rust binary or Docker image with the Svelte UI embedded; SQLite on a Raspberry Pi or PostgreSQL for bigger instances; optional SSO (Authentik / OIDC), optional SMTP, optional Podcast Index for external search and trending.
 - Feed URLs can carry private tokens (Patreon, premium feeds); those are hidden from the public directory and only shown to subscribers.
-- Episode media are played straight from the publisher (no proxy); plain-HTTP media on an HTTPS instance may fail to play, in which case the UI offers the file directly.
+- Episode media are played straight from the publisher (no proxy); plain-HTTP media on an HTTPS instance may fail to play, in which case the UI offers the file directly. The server downloads episode audio only to analyse it for recurring segments (see [docs/bot.md](docs/bot.md)); it never stores, caches or serves audio.
 
 ## Capabilities and Constraints
 

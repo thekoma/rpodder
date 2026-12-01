@@ -82,6 +82,7 @@ nav:
     - Password Management: admin-guide/passwords.md
     - External Search: admin-guide/external-search.md
     - Feed Management: admin-guide/feeds.md
+    - Audio Analysis: admin-guide/audio-analysis.md
   - API Reference:
     - Overview: api/overview.md
     - Authentication: api/auth.md

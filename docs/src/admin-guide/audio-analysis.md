@@ -1,0 +1,86 @@
+# Audio Analysis
+
+rpodder can find recurring segments in the podcasts its users subscribe to: intro and outro jingles, and baked-in sponsor reads that repeat from episode to episode. It does this by downloading episode audio, computing [Chromaprint](https://acoustid.org/chromaprint) fingerprints and looking for stretches that match other episodes. The web player draws the result as skip markers on the seek bar. **Nothing is skipped yet**; this phase only shows where the segments are.
+
+The feature is on by default and can be turned off with `RPODDER_AUDIO_ANALYSIS_ENABLED=false`. Builds made with `--no-default-features` don't contain it.
+
+## What it does
+
+1. When a user subscribes to a podcast, rpodder queues the newest few analysable episodes (3 by default). Later, each new episode found by the feed updater is queued too. Podcasts nobody subscribes to are not analysed.
+2. A worker downloads an episode and decodes it as it arrives, with the audio never written to disk. It keeps the fingerprint and a loudness track, and discards the rest.
+3. The fingerprint is matched against the podcast's other recent episodes and, for short repeated spots such as sponsor reads, against other podcasts on the same server.
+4. Once a podcast has three analysed episodes, segments are derived and stored. Until then the player shows "Learning this podcast".
+5. Opening an episode in the web player moves it to the front of the queue, so the episode you are listening to is analysed first (limited to 10 such requests per user per hour).
+
+Only the fingerprints (about 365 KB per audio hour on SQLite) and the segment times are kept, for the newest 20 episodes of each podcast.
+
+## Resource use
+
+These are estimates for a Raspberry Pi 4 with SQLite; the Pi benchmark is still open (see [Release gates](#release-gates-still-open)).
+
+- **CPU**: about 25 to 40 seconds of CPU per hour of audio, on a thread at the lowest priority (`nice 19` on Linux). A 45-minute episode takes roughly 20 to 30 seconds of CPU.
+- **Memory**: under 10 MB for decoding, plus about 116 KB per fingerprint compared.
+- **Network**: one download per episode, at most 2 MB/s per transfer and 2 GB per UTC day by default. Once the daily cap is reached, only the episode someone is playing is analysed until midnight UTC. The cap is checked when a worker claims a job, so with N workers it can be exceeded by up to N episodes (one episode with the default single worker).
+- **Backfill**: when a podcast enters analysis, 3 episodes are queued; later ones are queued as they are published. If some of them fail, up to 3 more are tried so the podcast does not stay in "learning" forever.
+- **Startup**: background analysis waits 10 seconds plus a random delay of up to 60 minutes after boot. Analysis of an episode being played starts at once.
+
+On a small machine, leave `RPODDER_ANALYSIS_WORKERS` at 1. On a large PostgreSQL instance with many podcasts, the daily cap is the main brake: lower `RPODDER_ANALYSIS_DAILY_MB`, or turn the feature off.
+
+## Configuration
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `RPODDER_AUDIO_ANALYSIS_ENABLED` | `true` | Instance switch |
+| `RPODDER_ANALYSIS_WORKERS` | `1` | Concurrent downloads and decodes (1 to 8) |
+| `RPODDER_ANALYSIS_BACKFILL_EPISODES` | `3` | Newest episodes queued when a podcast enters analysis |
+| `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` | `20` | Fingerprints kept per podcast (minimum 3) |
+| `RPODDER_ANALYSIS_DAILY_MB` | `2048` | Daily download cap, UTC day (`0` = no cap) |
+| `RPODDER_ANALYSIS_MAX_RATE_KB` | `2048` | Rate per transfer in KB/s (`0` = no limit) |
+| `RPODDER_ANALYSIS_MAX_EPISODE_MB` | `512` | Give up on larger episodes |
+| `RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES` | `60` | Random start delay after boot |
+
+The same options are available in the TOML file in lower case (`analysis_workers`, and so on). See [Configuration](../getting-started/configuration.md#audio-analysis).
+
+## The Admin panel card
+
+**Admin → Audio analysis** shows:
+
+- the number of jobs queued, running, done, failed and unsupported;
+- the number of segments found, by kind (intro, outro, ad, other);
+- "Downloaded today: X MB of Y MB" (or "no daily cap");
+- the ten most recent failures with episode, podcast and reason;
+- a field for a podcast feed URL and buttons **Re-analyse podcast**, **Re-analyse all**, **Purge podcast** and **Purge all**. Purge asks for confirmation. An unknown URL is rejected, never treated as "all".
+
+The same actions exist in the [Admin API](../api/admin.md#audio-analysis) and in the CLI.
+
+## CLI
+
+```bash
+rpodder analysis status                          # stats as JSON
+rpodder analysis reanalyse [--podcast URL]       # queue episodes again (all podcasts without --podcast)
+rpodder analysis purge [--podcast URL]           # delete segments, fingerprints and jobs
+```
+
+`reanalyse` and `purge` talk to the database directly, so they work whether or not the server is running. A running server picks the queued work up within about a minute. Purging does not recompute the segments other podcasts derived from the purged evidence; those are refreshed as those podcasts are analysed again.
+
+## Privacy
+
+- **Private feeds** (URLs with access tokens) are analysed, for their subscribers only. Their segments are shown only to subscribed users, and their fingerprints are never used as evidence for any other podcast, so one person's paid subscription can't influence what others see.
+- **No audio is stored**, cached or served. The player still plays the publisher's file directly.
+- **Logs** carry ids and reason codes, not feed or episode URLs. Request logs record the path of a request but no longer its query string.
+- **The User-Agent** `rpodder-skipbot/<version> (+https://github.com/thekoma/rpodder/blob/main/docs/bot.md)` identifies the traffic and carries no user or server identifier. [docs/bot.md](https://github.com/thekoma/rpodder/blob/main/docs/bot.md) tells publishers what is fetched and how to opt out (block the User-Agent; a `403` ends analysis of that episode with no retry).
+- With `RPODDER_ALLOW_PRIVATE_FEEDS=true`, analysis reaches only enclosures of subscribed feeds, the same reach as the feed fetcher. By default, downloads to loopback, private and link-local addresses are refused.
+
+## Known limits
+
+- **Dynamically inserted ads**: when the publisher inserts different material per download, the copy a listener plays differs from the one that was analysed. If the durations differ by more than 2 seconds, the player shows "Markers hidden" instead of drawing wrong positions.
+- **Formats**: MP3, AAC-LC in M4A with the index (`moov`) at the front, FLAC, Vorbis and WAV are decoded. HE-AAC, Opus, and M4A files with a trailing `moov` are unsupported and end as "Format not supported".
+- A podcast needs three analysed episodes before it shows markers, and episodes shorter than about 5 seconds, or longer than 6 hours, are not analysed.
+- Detection is a heuristic. Expect missed segments and the occasional wrong one; there is no way yet to report or correct them.
+
+## Release gates still open
+
+Two checks could not be run before this phase was prepared for release, and the CPU estimate above rests on them:
+
+- a benchmark on a Raspberry Pi 4 with 1 hour of MP3 and 1 hour of AAC-LC (CPU time and peak memory);
+- a run of the detector over a real labelled corpus of podcasts to measure precision and recall.

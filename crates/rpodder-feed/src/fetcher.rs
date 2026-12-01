@@ -22,10 +22,15 @@ pub fn allow_private_addresses(allow: bool) {
     ALLOW_PRIVATE.store(allow, Ordering::SeqCst);
 }
 
+/// The current [`allow_private_addresses`] setting.
+pub(crate) fn private_addresses_allowed() -> bool {
+    ALLOW_PRIVATE.load(Ordering::SeqCst)
+}
+
 /// Whether `url` may be fetched: http(s) only, and (unless `allow_private`)
 /// not an IP literal outside the public internet. Host names are checked
 /// after resolution by [`PublicResolver`], at connect time.
-fn check_target(url: &Url, allow_private: bool) -> Result<(), FetchError> {
+pub(crate) fn check_target(url: &Url, allow_private: bool) -> Result<(), FetchError> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(FetchError::Forbidden(format!("scheme {}", url.scheme())));
     }
@@ -42,7 +47,7 @@ fn check_target(url: &Url, allow_private: bool) -> Result<(), FetchError> {
     }
 }
 
-fn check_url(url: &str, allow_private: bool) -> Result<(), FetchError> {
+pub(crate) fn check_url(url: &str, allow_private: bool) -> Result<(), FetchError> {
     let parsed = Url::parse(url).map_err(|e| FetchError::Forbidden(format!("invalid URL: {e}")))?;
     check_target(&parsed, allow_private)
 }
@@ -50,7 +55,7 @@ fn check_url(url: &str, allow_private: bool) -> Result<(), FetchError> {
 /// System DNS resolution that drops non-public addresses, so a host name
 /// can't lead to the server's own network, on the first request, a redirect,
 /// or a DNS answer that changes between check and connect.
-struct PublicResolver;
+pub(crate) struct PublicResolver;
 
 impl Resolve for PublicResolver {
     fn resolve(&self, name: Name) -> Resolving {
@@ -67,6 +72,13 @@ impl Resolve for PublicResolver {
         })
     }
 }
+
+/// User-Agent of feed and site fetches.
+const FEED_USER_AGENT: &str = concat!(
+    "rpodder/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/thekoma/rpodder)"
+);
 
 /// Result of fetching a feed.
 pub enum FetchResult {
@@ -97,7 +109,7 @@ impl FeedFetcher {
     /// A fetcher that gives up sooner: `timeout` per request and `attempts`
     /// tries in all (at least one).
     pub fn with_limits(timeout: std::time::Duration, attempts: u32) -> Self {
-        Self::build(timeout, attempts, ALLOW_PRIVATE.load(Ordering::SeqCst))
+        Self::build(timeout, attempts, private_addresses_allowed())
     }
 
     fn build(timeout: std::time::Duration, attempts: u32, allow_private: bool) -> Self {
@@ -112,7 +124,7 @@ impl FeedFetcher {
             }
         });
         let mut builder = Client::builder()
-            .user_agent("rpodder/0.1 (+https://github.com/TODO/rpodder)")
+            .user_agent(FEED_USER_AGENT)
             .timeout(timeout)
             .redirect(redirect);
         if !allow_private {

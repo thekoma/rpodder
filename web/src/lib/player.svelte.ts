@@ -1,6 +1,6 @@
 // Persistent web audio player with gpodder position sync.
 import { browser } from '$app/env';
-import { getPositions, uploadEpisodeActions, type PlayItem } from './api';
+import { getPositions, getSegments, uploadEpisodeActions, type PlayItem, type SegmentsResponse } from './api';
 import { auth, isAuthError, onSessionEnd, sessionExpired } from './auth.svelte';
 import { localGet, localSet, podcastPositions } from './positions';
 import {
@@ -18,6 +18,7 @@ import {
   shouldUpload,
   type KnownPosition,
 } from './playerLogic';
+import { POLL_MAX_MS, POLL_MS, shouldPoll } from './segments';
 import { WEB_DEVICE_ID, clearWebSettingsCache, ensureWebDevice, getWebSettingsCached } from './webDevice';
 
 export interface PlayerEpisode {
@@ -81,6 +82,9 @@ class Player {
   playing = $state(false);
   position = $state(0);
   duration = $state(0);
+  // The <audio> element's own duration (0 until metadata); `duration` may still hold the feed's value.
+  mediaDuration = $state(0);
+  analysis = $state<SegmentsResponse | null>(null);
   rate = $state(1);
   volume = $state(initialVolume.volume);
   muted = $state(initialVolume.muted);
@@ -102,6 +106,10 @@ class Player {
   #seekBurstUntil = 0;
   #burstTarget = 0;
   #gen = 0;
+  // Only play(), close() and reset() bump this, so pausing and resuming never stop the analysis polling.
+  #analysisGen = 0;
+  #analysisTimer: ReturnType<typeof setTimeout> | null = null;
+  #analysisStarted = 0;
   #src: string | null = null;
   #upgraded = false;
   #ready = false;
@@ -222,7 +230,35 @@ class Player {
   #mirrorDuration() {
     const a = this.#audio;
     if (!a) return;
-    this.duration = Number.isFinite(a.duration) && a.duration > 0 ? a.duration : (this.episode?.duration ?? 0);
+    const known = Number.isFinite(a.duration) && a.duration > 0;
+    if (known) this.mediaDuration = a.duration;
+    this.duration = known ? a.duration : (this.episode?.duration ?? 0);
+  }
+
+  #clearAnalysis() {
+    if (this.#analysisTimer) { clearTimeout(this.#analysisTimer); this.#analysisTimer = null; }
+    this.#analysisGen++;
+    this.analysis = null;
+    this.mediaDuration = 0;
+  }
+
+  async #refreshAnalysis(ag: number, ep: PlayerEpisode, first: boolean): Promise<void> {
+    // A tick that fires while paused reschedules without fetching; the first call always fetches.
+    const fetchNow = first || !(this.#audio?.paused ?? true);
+    let again = true;
+    if (fetchNow) {
+      const result = await getSegments(ep.podcastUrl, ep.url);
+      if (ag !== this.#analysisGen) return;
+      if (result) this.analysis = result;
+      again = result === null || shouldPoll(result.status);
+    } else if (this.analysis) {
+      again = shouldPoll(this.analysis.status);
+    }
+    if (!again || Date.now() - this.#analysisStarted >= POLL_MAX_MS) return;
+    this.#analysisTimer = setTimeout(() => {
+      this.#analysisTimer = null;
+      if (ag === this.#analysisGen) void this.#refreshAnalysis(ag, ep, false);
+    }, POLL_MS);
   }
 
   #mute() {
@@ -492,6 +528,10 @@ class Player {
     this.#pendingStart = null;
 
     this.episode = ep;
+    this.#clearAnalysis();
+    const ag = this.#analysisGen;
+    this.#analysisStarted = Date.now();
+    void this.#refreshAnalysis(ag, ep, true);
     this.error = null;
     this.playing = false;
     this.position = 0;
@@ -682,6 +722,7 @@ class Player {
       a.removeAttribute('src');
       a.load();
     }
+    this.#clearAnalysis();
     this.episode = null;
     this.playing = false;
     this.position = 0;

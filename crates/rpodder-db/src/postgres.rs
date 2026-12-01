@@ -19,7 +19,7 @@ impl PgRepo {
     }
 }
 
-fn db_err(e: sqlx::Error) -> AppError {
+pub(crate) fn db_err(e: sqlx::Error) -> AppError {
     AppError::Internal(e.to_string())
 }
 
@@ -791,6 +791,18 @@ impl repo::SubscriptionRepo for PgRepo {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn is_subscribed(&self, user_id: Uuid, podcast_id: Uuid) -> Result<bool> {
+        let (subscribed,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM subscriptions WHERE user_id = $1 AND podcast_id = $2)",
+        )
+        .bind(user_id)
+        .bind(podcast_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(subscribed)
+    }
+
     async fn migrate_podcast(&self, from_podcast_id: Uuid, to_podcast_id: Uuid) -> Result<()> {
         sqlx::query("UPDATE subscriptions SET podcast_id = $2 WHERE podcast_id = $1")
             .bind(from_podcast_id)
@@ -1035,6 +1047,24 @@ impl repo::EpisodeRepo for PgRepo {
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn find_by_url(&self, podcast_id: Uuid, url: &str) -> Result<Option<Episode>> {
+        let row: Option<EpisodeRow> = sqlx::query_as(
+            "SELECT e.id, e.podcast_id, e.guid, e.title, e.description, e.link,
+                    e.released, e.duration, e.filesize, e.mimetype, e.content_hash,
+                    e.created_at, e.updated_at
+             FROM episodes e
+             JOIN episode_urls eu ON eu.episode_id = e.id
+             WHERE e.podcast_id = $1 AND eu.url = $2
+             LIMIT 1",
+        )
+        .bind(podcast_id)
+        .bind(url)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(Into::into))
     }
 }
 

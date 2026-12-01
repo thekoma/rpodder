@@ -74,6 +74,29 @@ If an episode can't play (the file is missing, or it is only available over plai
 
 Only one browser tab plays at a time: starting playback in another tab pauses the first.
 
+### Segment markers
+
+When audio analysis is on, the player can show **skip markers for recurring segments**: audio that comes back in episode after episode of the same podcast, such as an intro or outro jingle or a repeated sponsor read. Markers are drawn on the seek bar and along the thin progress line of the compact bar:
+
+- **Solid colour**: an intro or outro jingle.
+- **Hatched pattern** (on the seek bar; a solid colour on the thin line): a repeated sponsor read or similar insert.
+- **Outline only**: a recurring segment that doesn't fit the other kinds.
+
+Markers need a few episodes to learn from, so a podcast shows none until three of its episodes have been analysed. Next to the speed button (and under the time on the phone's Now playing screen) a short text tells you where the analysis stands:
+
+| Text | Meaning |
+|------|---------|
+| Analysing… | This episode is being analysed. The player checks again every 15 seconds for up to 15 minutes |
+| Learning this podcast | Markers appear once 3 episodes are analysed |
+| *1 intro, 1 outro and 2 ads marked* | What was found in this episode |
+| No segments | Nothing recurring was found |
+| Markers hidden | The file you are playing is not the one that was analysed (for example, the publisher inserts different material per download), so the positions can't be trusted |
+| Analysis unavailable | The episode couldn't be analysed. Hover for the reason, for example an unsupported format |
+
+Nothing is skipped yet: markers only show where the segments are. Your podcast apps are unaffected. Analysed segments of the podcasts you subscribe to are also offered to chapter-aware clients through the [chapters API](../api/episodes.md#segments-and-chapters). The publisher's file is never changed or re-served.
+
+Administrators can turn the analysis off for the whole instance; see [Audio analysis](../admin-guide/audio-analysis.md).
+
 ### Syncing with your other devices
 
 The web player is a sync device called **Web player** (`rpodder-web`). In **Settings → Web player**:
@@ -116,7 +139,7 @@ Every device that synced with rpodder, with its id, type and number of subscript
 
 ### Admin Panel
 
-See the [Admin Guide](../admin-guide/user-management.md) for details.
+See the [Admin Guide](../admin-guide/user-management.md) for details. The panel also has an **Audio analysis** card, described in [Audio analysis](../admin-guide/audio-analysis.md).
 
 ## Themes
 

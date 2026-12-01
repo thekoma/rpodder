@@ -1,0 +1,29 @@
+[package]
+name = "rpodder-audio"
+description = "Audio decoding, Chromaprint fingerprints and recurring-segment detection for rpodder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Synthetic-audio fixtures and an in-memory analysis pipeline, for tests in this crate and in rpodder-server.
+testkit = []
+
+[dependencies]
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "aac", "isomp4", "alac", "flac", "vorbis", "ogg", "wav", "pcm", "id3v1", "id3v2", "ape", "opt-simd"] }
+rusty-chromaprint = "=0.3.0"
+rubato = "0.16"
+uuid = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[[test]]
+name = "synthetic"
+required-features = ["testkit"]
+
+[[test]]
+name = "corpus"
+required-features = ["testkit"]

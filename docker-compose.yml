@@ -108,6 +108,10 @@ services:
       RPODDER_METRICS_PORT: "9091"
       # Local dev/E2E: the mock feeds run on the compose network.
       RPODDER_ALLOW_PRIVATE_FEEDS: "true"
+      # Audio analysis: how many recent episodes get analysed, and the random
+      # start delay (the E2E run sets 4 and 0).
+      RPODDER_ANALYSIS_BACKFILL_EPISODES: ${RPODDER_ANALYSIS_BACKFILL_EPISODES:-3}
+      RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES: ${RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES:-60}
     healthcheck:
       <<: *rpodder-healthcheck
     depends_on:
@@ -136,6 +140,10 @@ services:
       RPODDER_PORT: "3005"
       # Local dev/E2E: the mock feeds run on the compose network.
       RPODDER_ALLOW_PRIVATE_FEEDS: "true"
+      # Audio analysis: how many recent episodes get analysed, and the random
+      # start delay (the E2E run sets 4 and 0).
+      RPODDER_ANALYSIS_BACKFILL_EPISODES: ${RPODDER_ANALYSIS_BACKFILL_EPISODES:-3}
+      RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES: ${RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES:-60}
     healthcheck:
       <<: *rpodder-healthcheck
     profiles:

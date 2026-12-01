@@ -37,6 +37,16 @@
   --group-2: #2d5c9a;
   --group-3: #7c3a6c;
   --group-4: #9a6210;
+  /* Segment markers. They sit on the progress rule (--rule) and over its fill (--red), so each
+     colour needs >= 3:1 against both, measured with the WCAG relative-luminance formula:
+     light  --seg-jingle #061426: 12.87:1 vs --rule #d3d9d1, 3.40:1 vs --red #bf3a2c
+     light  --seg-ad     #2a1000: 12.46:1 vs --rule,         3.29:1 vs --red
+     dark   --seg-jingle #ffffff: 13.25:1 vs --rule #28322d, 3.08:1 vs --red #ec6b5d
+     dark   --seg-ad     #fffdf0: 12.98:1 vs --rule,         3.01:1 vs --red
+     Against the red fill only near-black (light) or near-white (dark) clears 3:1, so intro/outro
+     and ad differ by shape too: ads are hatched on the seek rail. */
+  --seg-jingle: #061426;
+  --seg-ad: #2a1000;
   --shadow: 0 1px 2px rgb(20 30 25 / 0.06), 0 4px 16px rgb(20 30 25 / 0.06);
   --shadow-lift: 0 2px 6px rgb(20 30 25 / 0.1), 0 12px 32px rgb(20 30 25 / 0.12);
 }
@@ -75,6 +85,8 @@
     --group-2: #6d9be0;
     --group-3: #c57bb5;
     --group-4: #d9a24a;
+    --seg-jingle: #ffffff;
+    --seg-ad: #fffdf0;
     --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 16px rgb(0 0 0 / 0.25);
     --shadow-lift: 0 2px 6px rgb(0 0 0 / 0.35), 0 12px 32px rgb(0 0 0 / 0.4);
   }
@@ -113,6 +125,8 @@
   --group-2: #6d9be0;
   --group-3: #c57bb5;
   --group-4: #d9a24a;
+  --seg-jingle: #ffffff;
+  --seg-ad: #fffdf0;
   --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 16px rgb(0 0 0 / 0.25);
   --shadow-lift: 0 2px 6px rgb(0 0 0 / 0.35), 0 12px 32px rgb(0 0 0 / 0.4);
 }

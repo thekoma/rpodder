@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use axum::{
     Extension,
     extract::{Json, Path, Query, State},
@@ -8,8 +10,8 @@ use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use rpodder_core::repo::{ChapterRepo, EpisodeRepo, PodcastRepo};
-use rpodder_core::types::Chapter;
+use rpodder_core::repo::{ChapterRepo, EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo};
+use rpodder_core::types::{Chapter, EpisodeSegment, SegmentKind};
 
 use crate::middleware::auth::AuthUser;
 use crate::state::AppState;
@@ -67,7 +69,7 @@ pub struct ChapterUpload {
     pub remove: Option<Vec<ChapterDeleteInput>>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 pub struct ChapterResponse {
     pub start: i32,
     pub end: i32,
@@ -113,7 +115,7 @@ pub async fn get_chapters(
     })
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let results: Vec<ChapterResponse> = chapters
+    let mut results: Vec<ChapterResponse> = chapters
         .into_iter()
         .map(|c| ChapterResponse {
             start: c.start_sec,
@@ -122,6 +124,19 @@ pub async fn get_chapters(
             advertisement: c.advertisement,
         })
         .collect();
+    // The user's own chapters first, then the detected segments by start.
+    let mirrored = mirrored_segments(
+        &state,
+        auth_user.0.id,
+        &params.podcast,
+        podcast.id,
+        episode.id,
+    )
+    .await?
+    .into_iter()
+    .filter(|s| since.is_none_or(|t| s.created_at > t))
+    .map(|s| segment_chapter(&s));
+    results.extend(mirrored);
 
     Ok(Json(ChaptersResponse {
         chapters: results,
@@ -142,6 +157,8 @@ pub async fn update_chapters(
     }
 
     // Add chapters
+    let mirror = crate::analysis::enabled(&state.config);
+    let mut echo_cache = HashMap::new();
     if let Some(adds) = &body.add {
         for input in adds {
             let podcast = with_repo!(state, |repo| {
@@ -154,6 +171,21 @@ pub async fn update_chapters(
                 EpisodeRepo::get_or_create_for_url(&repo, podcast.id, &input.episode).await
             })
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+            // A client writing back what it read creates no user chapter.
+            if mirror
+                && is_echo(
+                    &state,
+                    auth_user.0.id,
+                    input,
+                    podcast.id,
+                    episode.id,
+                    &mut echo_cache,
+                )
+                .await?
+            {
+                continue;
+            }
 
             let chapter = Chapter {
                 id: Uuid::now_v7(),
@@ -197,4 +229,84 @@ pub async fn update_chapters(
     Ok(Json(
         serde_json::json!({ "timestamp": Utc::now().timestamp() }),
     ))
+}
+
+/// Mirrored segments of each (podcast URL, episode URL) seen in one request.
+type EchoCache = HashMap<(String, String), Vec<EpisodeSegment>>;
+
+/// Whether `input` repeats a segment mirrored into this episode's chapters.
+async fn is_echo(
+    state: &AppState,
+    user_id: Uuid,
+    input: &ChapterInput,
+    podcast_id: Uuid,
+    episode_id: Uuid,
+    cache: &mut EchoCache,
+) -> Result<bool, StatusCode> {
+    let key = (input.podcast.clone(), input.episode.clone());
+    if !cache.contains_key(&key) {
+        let segments =
+            mirrored_segments(state, user_id, &input.podcast, podcast_id, episode_id).await?;
+        cache.insert(key.clone(), segments);
+    }
+    let echoed = ChapterResponse {
+        start: input.start,
+        end: input.end,
+        label: input.label.clone(),
+        advertisement: input.advertisement,
+    };
+    Ok(cache
+        .get(&key)
+        .is_some_and(|segments| segments.iter().any(|s| segment_chapter(s) == echoed)))
+}
+
+/// The episode's intro, outro and ad segments the user may see, sorted by
+/// start: none when analysis is off, and none of a private feed (by any of
+/// its addresses) unless the user subscribes to it.
+async fn mirrored_segments(
+    state: &AppState,
+    user_id: Uuid,
+    podcast_param: &str,
+    podcast_id: Uuid,
+    episode_id: Uuid,
+) -> Result<Vec<EpisodeSegment>, StatusCode> {
+    if !crate::analysis::enabled(&state.config) {
+        return Ok(Vec::new());
+    }
+    let private = crate::analysis::feed_is_private(&state.db, podcast_param, podcast_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if private {
+        let subscribed = with_repo!(state, |repo| {
+            SubscriptionRepo::is_subscribed(&repo, user_id, podcast_id).await
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if !subscribed {
+            return Ok(Vec::new());
+        }
+    }
+    let mut segments = with_repo!(state, |repo| {
+        SegmentRepo::list_for_episode(&repo, episode_id).await
+    })
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    segments.retain(|s| s.kind != SegmentKind::Unknown);
+    segments.sort_by_key(|s| s.start_ms);
+    Ok(segments)
+}
+
+/// A segment as a chapter: whole seconds covering it.
+fn segment_chapter(s: &EpisodeSegment) -> ChapterResponse {
+    let seconds = |ms: i64| i32::try_from(ms).unwrap_or(i32::MAX);
+    let label = match s.kind {
+        SegmentKind::Intro => "Intro",
+        SegmentKind::Outro => "Outro",
+        SegmentKind::Ad => "Ad",
+        SegmentKind::Unknown => "Segment",
+    };
+    ChapterResponse {
+        start: seconds(s.start_ms.div_euclid(1000)),
+        end: seconds((s.end_ms + 999).div_euclid(1000)),
+        label: label.to_string(),
+        advertisement: s.kind == SegmentKind::Ad,
+    }
 }

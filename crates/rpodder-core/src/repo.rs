@@ -113,6 +113,13 @@ pub trait SubscriptionRepo: Send + Sync {
         since: DateTime<Utc>,
     ) -> impl std::future::Future<Output = Result<Vec<SubscriptionChange>>> + Send;
 
+    /// Whether the user is subscribed to the podcast on any device.
+    fn is_subscribed(
+        &self,
+        user_id: Uuid,
+        podcast_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+
     /// Move all subscriptions from one podcast to another (for dedup merging).
     fn migrate_podcast(
         &self,
@@ -233,6 +240,13 @@ pub trait EpisodeRepo: Send + Sync {
         offset: i64,
     ) -> impl std::future::Future<Output = Result<Vec<Episode>>> + Send;
     fn update(&self, episode: &Episode) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// The episode of `podcast_id` with this (already normalized) URL in
+    /// `episode_urls`, any order. Never creates one.
+    fn find_by_url(
+        &self,
+        podcast_id: Uuid,
+        url: &str,
+    ) -> impl std::future::Future<Output = Result<Option<Episode>>> + Send;
     /// Primary (lowest "order") URL for each given episode; episodes without a
     /// URL are absent from the map.
     fn primary_urls(
@@ -403,4 +417,213 @@ pub trait FavoriteRepo: Send + Sync {
         &self,
         user_id: Uuid,
     ) -> impl std::future::Future<Output = Result<Vec<Episode>>> + Send;
+}
+
+// ---------------------------------------------------------------------------
+// Audio analysis (docs/specs/skip-segments-phase1.md)
+// ---------------------------------------------------------------------------
+
+pub trait AnalysisRepo: Send + Sync {
+    // --- queue ---
+    /// Insert a queued job unless the episode already has one. True if inserted.
+    fn enqueue(
+        &self,
+        episode_id: Uuid,
+        podcast_id: Uuid,
+        priority: i16,
+        sort_rank: i64,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    /// Lower a queued job's priority number to `priority` if it is higher.
+    fn promote(
+        &self,
+        episode_id: Uuid,
+        priority: i16,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    /// In one transaction: running jobs with an expired lease and attempts >= 3
+    /// become failed/`crashed`; then claim the best queued (not_before <= now)
+    /// or expired running job with priority <= `max_priority` (order priority,
+    /// sort_rank DESC, enqueued_at), setting running, the lease, attempts + 1.
+    fn claim_next(
+        &self,
+        now: DateTime<Utc>,
+        lease_until: DateTime<Utc>,
+        max_priority: i16,
+    ) -> impl std::future::Future<Output = Result<Option<AnalysisJob>>> + Send;
+    /// Extend the lease while still running with this attempts token.
+    fn renew_lease(
+        &self,
+        episode_id: Uuid,
+        claimed_attempts: i32,
+        lease_until: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    /// Whether the job is still running with this attempts token.
+    fn job_is_current(
+        &self,
+        episode_id: Uuid,
+        claimed_attempts: i32,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    /// Apply `outcome` only if still running with this token (false = stale,
+    /// ignored). `analysed_duration_ms: None` keeps the stored value.
+    fn finish_job(
+        &self,
+        episode_id: Uuid,
+        claimed_attempts: i32,
+        outcome: &JobOutcome,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    fn delete_job(&self, episode_id: Uuid) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn job_for_episode(
+        &self,
+        episode_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Option<AnalysisJob>>> + Send;
+    /// Startup: running jobs with attempts >= 3 become failed/`crashed`, the
+    /// other running jobs go back to queued. Returns rows changed.
+    fn reset_running(
+        &self,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send;
+    /// Done jobs whose fingerprint or segments have algo_version < `version`
+    /// go back to queued at priority 4.
+    fn requeue_outdated(
+        &self,
+        version: i16,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send;
+    fn queued_or_running_for_podcast(
+        &self,
+        podcast_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<i64>> + Send;
+    // --- daily byte ledger ---
+    fn add_usage(
+        &self,
+        day: chrono::NaiveDate,
+        bytes: i64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn usage_for(
+        &self,
+        day: chrono::NaiveDate,
+    ) -> impl std::future::Future<Output = Result<i64>> + Send;
+    // --- scheduling ---
+    /// (podcast_id, subscribers) of every podcast with subscribers > 0.
+    fn subscribed_podcasts(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<(Uuid, i64)>>> + Send;
+    fn analysis_started_at(
+        &self,
+        podcast_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Option<DateTime<Utc>>>> + Send;
+    /// Insert the marker if absent.
+    fn mark_analysis_started(
+        &self,
+        podcast_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Newest episodes first ((released IS NULL), released DESC, created_at
+    /// DESC) with their primary URL. `created_after`: only episodes created
+    /// after it. `without_job`: only episodes that have no job.
+    fn episode_candidates(
+        &self,
+        podcast_id: Uuid,
+        created_after: Option<DateTime<Utc>>,
+        without_job: bool,
+        limit: i64,
+    ) -> impl std::future::Future<Output = Result<Vec<EpisodeCandidate>>> + Send;
+    /// Delete queued jobs and analysis markers of podcasts with no subscribers.
+    fn drop_queued_for_unsubscribed(&self)
+    -> impl std::future::Future<Output = Result<u64>> + Send;
+    // --- fingerprints ---
+    /// Retained fingerprints of the podcast whose episode sorts newer than
+    /// `episode_id` (same order as `episode_candidates`).
+    fn newer_retained_count(
+        &self,
+        podcast_id: Uuid,
+        episode_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<i64>> + Send;
+    /// One transaction: `Ok(None)` unless the job is still running with
+    /// `claimed_attempts`; else replace the episode's fingerprint (cascading
+    /// its postings and matches), insert this one and its postings.
+    fn store_fingerprint(
+        &self,
+        fp: &NewFingerprint,
+        postings: &[(i64, i32)],
+        claimed_attempts: i32,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<Option<i64>>> + Send;
+    fn fingerprints_for_podcast(
+        &self,
+        podcast_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Vec<FingerprintMeta>>> + Send;
+    fn load_fingerprint(
+        &self,
+        fp_id: i64,
+    ) -> impl std::future::Future<Output = Result<Option<FingerprintData>>> + Send;
+    /// Postings with a key in `keys`, of non-private fingerprints of other
+    /// podcasts, for keys with at most `cutoff` such postings.
+    fn lookup_postings(
+        &self,
+        keys: &[i64],
+        exclude_podcast: Uuid,
+        cutoff: i64,
+    ) -> impl std::future::Future<Output = Result<Vec<Posting>>> + Send;
+    /// One transaction: delete matches involving `fp_id`, insert `matches`.
+    fn replace_matches(
+        &self,
+        fp_id: i64,
+        matches: &[FingerprintMatch],
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Matches involving `fp_id`, seen from its side (both orientations).
+    fn matches_for(
+        &self,
+        fp_id: i64,
+    ) -> impl std::future::Future<Output = Result<Vec<MatchView>>> + Send;
+    /// One transaction: keep the newest `keep` fingerprints of the podcast.
+    /// Returns (deleted ids, surviving fingerprints that were matched with them).
+    fn prune_fingerprints(
+        &self,
+        podcast_id: Uuid,
+        keep: i64,
+    ) -> impl std::future::Future<Output = Result<(Vec<i64>, Vec<i64>)>> + Send;
+    // --- admin ---
+    fn stats(
+        &self,
+        day: chrono::NaiveDate,
+        recent_errors: i64,
+    ) -> impl std::future::Future<Output = Result<AnalysisStats>> + Send;
+    /// Done jobs with a retained fingerprint plus failed/unsupported jobs of
+    /// the podcast (or all) go back to queued at priority 3.
+    fn requeue(
+        &self,
+        podcast_id: Option<Uuid>,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send;
+    /// Delete segments, fingerprints, jobs and markers of the podcast (or
+    /// all). Returns the number of distinct episodes affected.
+    fn purge(
+        &self,
+        podcast_id: Option<Uuid>,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send;
+}
+
+pub trait SegmentRepo: Send + Sync {
+    /// One transaction: delete the episode's segments, insert `segments`.
+    fn replace_for_episode(
+        &self,
+        episode_id: Uuid,
+        segments: &[EpisodeSegment],
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn list_for_episode(
+        &self,
+        episode_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Vec<EpisodeSegment>>> + Send;
+    /// The given episodes that have at least one segment of any kind.
+    fn episodes_with_segments(
+        &self,
+        episode_ids: &[Uuid],
+    ) -> impl std::future::Future<Output = Result<std::collections::HashSet<Uuid>>> + Send;
+    /// Retained fingerprints of the podcast (the learning gate).
+    fn analysed_count(
+        &self,
+        podcast_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<i64>> + Send;
 }

@@ -7,6 +7,7 @@ Status: design, revision 4, approved for implementation by the user after the 3-
 Users can manage subscriptions in the web UI but cannot listen there. They want to play episodes in the browser and, optionally, have the browser behave like another gpodder client: resume on the phone (Kasts/AntennaPod) where the browser stopped and vice versa, and optionally share subscriptions with a device sync group. Decisions taken with the user (conversation, 2026-10-12):
 
 - D1 Mixed content: play the enclosure directly; for `http://` enclosures on an `https://` page try the `https://` variant first, and on failure show an "open externally" fallback. No server-side audio proxy.
+  - Note (2026-12-01): [skip-segments-phase1.md](skip-segments-phase1.md) adds server-side downloads of episode audio for analysis only. The audio is neither stored nor served, so there is still no playback proxy and D1 stands.
 - D2 One web device per user, uid `rpodder-web`, shared by all browsers.
 - D3 Subscribe in the web UI: if `rpodder-web` is in a sync group, subscribe goes to `rpodder-web` and the backend propagates it to the group; if it is in no group, subscribe goes to every device of the user (including `rpodder-web`).
 - D4 Unsubscribe in the web UI removes the podcast from every device that has it, after a confirmation listing those devices.

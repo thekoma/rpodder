@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod analysis_admin;
 pub mod auth;
 pub mod chapters;
 pub mod devices;
@@ -10,6 +11,7 @@ pub mod helpers;
 pub mod lists;
 pub mod oauth;
 pub mod registration;
+pub mod segments;
 pub mod settings;
 pub mod subscriptions;
 pub mod sync;

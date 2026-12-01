@@ -1,3 +1,4 @@
+mod analysis;
 mod config;
 mod email;
 mod feed_updater;
@@ -54,6 +55,30 @@ enum Commands {
 
     /// Repair database (rebuild FTS5 index)
     Repair,
+
+    /// Audio analysis (recurring jingles and ads)
+    Analysis {
+        #[command(subcommand)]
+        action: AnalysisAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnalysisAction {
+    /// Print job and segment counts as JSON
+    Status,
+    /// Re-queue analysed, failed and unsupported episodes
+    Reanalyse {
+        /// Feed URL of one podcast (default: every podcast)
+        #[arg(long)]
+        podcast: Option<String>,
+    },
+    /// Delete fingerprints, segments and jobs
+    Purge {
+        /// Feed URL of one podcast (default: every podcast)
+        #[arg(long)]
+        podcast: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -100,6 +125,7 @@ async fn main() -> anyhow::Result<()> {
             let db = Db::connect(&cfg.database_url).await?;
             db.repair().await
         }
+        Commands::Analysis { action } => cmd_analysis(cfg, action).await,
     }
 }
 
@@ -134,6 +160,7 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
         oauth = cfg.oauth_configured(),
         podcastindex = cfg.podcastindex_configured(),
         allow_private_feeds = cfg.allow_private_feeds,
+        audio_analysis = analysis::enabled(&cfg),
         "server config"
     );
 
@@ -151,6 +178,13 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         feed_updater::run_feed_update_loop(db_for_updater, 1800).await;
     });
+
+    #[cfg(feature = "audio-analysis")]
+    if analysis::enabled(&cfg)
+        && let Err(e) = analysis::start(db.clone(), analysis::AnalysisSettings::from(&cfg)).await
+    {
+        tracing::error!(error = %e, "audio analysis not started");
+    }
 
     // Spawn dedicated metrics server on a separate port (if enabled)
     if cfg.metrics_enabled {
@@ -184,6 +218,38 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
 
     tracing::info!("server shut down gracefully");
     Ok(())
+}
+
+async fn cmd_analysis(cfg: config::AppConfig, action: AnalysisAction) -> anyhow::Result<()> {
+    use routes::analysis_admin::{purge, requeue, stats};
+
+    let db = Db::connect(&cfg.database_url).await?;
+    match action {
+        AnalysisAction::Status => {
+            println!("{}", serde_json::to_string_pretty(&stats(&db).await?)?);
+        }
+        AnalysisAction::Reanalyse { podcast } => {
+            let n = requeue(&db, &analysis_scope(&db, podcast.as_deref()).await?).await?;
+            println!("{}", serde_json::json!({ "requeued": n }));
+        }
+        AnalysisAction::Purge { podcast } => {
+            let n = purge(&db, &analysis_scope(&db, podcast.as_deref()).await?).await?;
+            println!("{}", serde_json::json!({ "purged": n }));
+        }
+    }
+    Ok(())
+}
+
+/// The podcast a CLI analysis command applies to (all when no URL is given).
+async fn analysis_scope(
+    db: &Db,
+    podcast_url: Option<&str>,
+) -> anyhow::Result<routes::analysis_admin::Scope> {
+    use routes::analysis_admin::{Scope, scope};
+    match scope(db, podcast_url).await? {
+        Scope::Unknown => anyhow::bail!("unknown podcast"),
+        known => Ok(known),
+    }
 }
 
 async fn cmd_migrate(cfg: config::AppConfig) -> anyhow::Result<()> {
@@ -378,6 +444,7 @@ fn api_router(state: AppState) -> Router {
         .route("/api/2/me/holdings", get(routes::subscriptions::holdings))
         .route("/api/2/me/password", post(routes::admin::change_password))
         .route("/api/2/me/build", get(routes::health::build_info))
+        .route("/api/2/me/segments", get(routes::segments::me_segments))
         .route(
             "/api/2/me/upgrades",
             get(routes::admin::subscription_upgrades),
@@ -424,6 +491,15 @@ fn api_router(state: AppState) -> Router {
         .route(
             "/api/admin/feeds/update/single",
             post(routes::admin::force_single_feed_update),
+        )
+        .route("/api/admin/analysis", get(routes::analysis_admin::status))
+        .route(
+            "/api/admin/analysis/reanalyse",
+            post(routes::analysis_admin::reanalyse),
+        )
+        .route(
+            "/api/admin/analysis/purge",
+            post(routes::analysis_admin::purge_analysis),
         )
         .route_layer(axum_mw::from_fn(middleware::auth::require_admin_layer()))
         .route_layer(axum_mw::from_fn(middleware::auth::require_auth_layer(
@@ -496,7 +572,7 @@ fn api_router(state: AppState) -> Router {
         .merge(public)
         .merge(directory)
         .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .layer(ConcurrencyLimitLayer::new(200)) // Max 200 concurrent requests
         .with_state(state);
 
@@ -507,6 +583,12 @@ fn api_router(state: AppState) -> Router {
     }
 
     app
+}
+
+/// The span of a request: method and path only. The query string is left
+/// out, since feed and episode URLs passed as parameters can hold tokens.
+fn request_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
+    tracing::debug_span!("request", method = %req.method(), path = %req.uri().path())
 }
 
 async fn shutdown_signal() {

@@ -1,0 +1,1742 @@
+//! Repo tests for audio analysis (docs/specs/skip-segments-phase1.md,
+//! "Verification criteria → rpodder-db").
+//!
+//! Each test is a generic function over a repo. `both!` runs it on an
+//! in-memory SQLite database and, when `RPODDER_TEST_PG_URL` is set, on
+//! PostgreSQL inside a fresh schema (dropped when the test passes), so the
+//! global operations (`claim_next`, `stats`, `purge(None)`, …) see only the
+//! test's own rows. Without the variable the PostgreSQL half is skipped.
+
+use std::collections::HashSet;
+use std::str::FromStr;
+
+use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
+use uuid::Uuid;
+
+use rpodder_core::error::AppError;
+use rpodder_core::repo::{
+    AnalysisRepo, DeviceRepo, EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo, UserRepo,
+};
+use rpodder_core::types::*;
+use rpodder_db::Db;
+use rpodder_db::postgres::PgRepo;
+use rpodder_db::sqlite::SqliteRepo;
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+/// How a timestamp is spelled in a SQLite `episodes.created_at` column.
+#[derive(Clone, Copy)]
+enum Style {
+    /// The migration default: `strftime('%Y-%m-%dT%H:%M:%fZ')`.
+    Default,
+    /// `DateTime::to_rfc3339()`, as the repo code writes it.
+    Rfc3339,
+    /// `datetime('now')`: a space instead of `T`, no zone.
+    Space,
+}
+
+/// Backend-specific SQL for setups the repo traits do not cover. The SQL is
+/// built from test-controlled values only.
+trait Raw {
+    async fn exec(&self, sql: String);
+    async fn count(&self, sql: String) -> i64;
+    async fn set_created_at(&self, episode: Uuid, at: DateTime<Utc>, style: Style);
+    async fn migrate_again(&self);
+}
+
+impl Raw for SqliteRepo {
+    async fn exec(&self, sql: String) {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn count(&self, sql: String) -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn set_created_at(&self, episode: Uuid, at: DateTime<Utc>, style: Style) {
+        let text = match style {
+            Style::Default => at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            Style::Rfc3339 => at.to_rfc3339(),
+            Style::Space => at.format("%Y-%m-%d %H:%M:%S").to_string(),
+        };
+        self.exec(format!(
+            "UPDATE episodes SET created_at = '{text}' WHERE id = '{episode}'"
+        ))
+        .await;
+    }
+
+    async fn migrate_again(&self) {
+        Db::Sqlite(self.pool.clone()).migrate().await.unwrap();
+    }
+}
+
+impl Raw for PgRepo {
+    async fn exec(&self, sql: String) {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn count(&self, sql: String) -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn set_created_at(&self, episode: Uuid, at: DateTime<Utc>, _style: Style) {
+        self.exec(format!(
+            "UPDATE episodes SET created_at = '{}' WHERE id = '{episode}'",
+            at.to_rfc3339()
+        ))
+        .await;
+    }
+
+    async fn migrate_again(&self) {
+        Db::Postgres(self.pool.clone()).migrate().await.unwrap();
+    }
+}
+
+trait Repo:
+    AnalysisRepo
+    + SegmentRepo
+    + EpisodeRepo
+    + PodcastRepo
+    + UserRepo
+    + DeviceRepo
+    + SubscriptionRepo
+    + Raw
+{
+}
+
+impl<T> Repo for T where
+    T: AnalysisRepo
+        + SegmentRepo
+        + EpisodeRepo
+        + PodcastRepo
+        + UserRepo
+        + DeviceRepo
+        + SubscriptionRepo
+        + Raw
+{
+}
+
+async fn sqlite_repo() -> SqliteRepo {
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Db::Sqlite(pool) = db else {
+        unreachable!("sqlite URL")
+    };
+    SqliteRepo::new(pool)
+}
+
+/// A repo on a fresh schema of the `RPODDER_TEST_PG_URL` database.
+async fn pg_repo() -> Option<(PgRepo, String)> {
+    let url = std::env::var("RPODDER_TEST_PG_URL")
+        .ok()
+        .filter(|u| !u.is_empty())?;
+    let schema = format!("analysis_test_{}", Uuid::now_v7().simple());
+    let admin = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to RPODDER_TEST_PG_URL");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    let opts = sqlx::postgres::PgConnectOptions::from_str(&url)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    Db::Postgres(pool.clone()).migrate().await.unwrap();
+    Some((PgRepo::new(pool), schema))
+}
+
+async fn drop_pg_schema(repo: PgRepo, schema: &str) {
+    repo.exec(format!("DROP SCHEMA {schema} CASCADE")).await;
+    repo.pool.close().await;
+}
+
+/// `both!(name, …)` adds `name::sqlite` and `name::postgres` tests that run
+/// the generic `async fn name(&impl Repo)`.
+macro_rules! both {
+    ($($name:ident),+ $(,)?) => {$(
+        mod $name {
+            #[tokio::test]
+            async fn sqlite() {
+                let repo = super::sqlite_repo().await;
+                super::$name(&repo).await;
+            }
+
+            #[tokio::test]
+            async fn postgres() {
+                let Some((repo, schema)) = super::pg_repo().await else {
+                    eprintln!("skipped: RPODDER_TEST_PG_URL is not set");
+                    return;
+                };
+                super::$name(&repo).await;
+                super::drop_pg_schema(repo, &schema).await;
+            }
+        }
+    )+};
+}
+
+both!(
+    analysis_tables_and_migration_rerun,
+    enqueue_promote_and_delete,
+    claim_order_and_max_priority,
+    claim_reclaims_expired_lease_then_crashes,
+    concurrent_claims_never_share_a_job,
+    lease_token_checks,
+    finish_job_rules,
+    reset_running_rules,
+    requeue_outdated_rules,
+    queued_or_running_counts,
+    usage_ledger,
+    marker_and_subscribed_podcasts,
+    episode_candidates_order_and_filters,
+    drop_queued_for_unsubscribed_rules,
+    store_fingerprint_rules,
+    newer_retained_count_rules,
+    prune_returns_deleted_and_partners,
+    lookup_postings_rules,
+    matches_both_orientations,
+    segments_rules,
+    requeue_scope,
+    purge_one_and_all,
+    stats_rules,
+    subscriptions_and_episode_lookup,
+);
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+const LEASE_MIN: i64 = 45;
+
+fn t0() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap()
+}
+
+fn mins(m: i64) -> Duration {
+    Duration::minutes(m)
+}
+
+fn year(y: i32) -> Option<DateTime<Utc>> {
+    Some(Utc.with_ymd_and_hms(y, 6, 1, 0, 0, 0).unwrap())
+}
+
+fn day() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
+}
+
+async fn podcast<R: Repo>(r: &R, subscribers: i64) -> Podcast {
+    let url = format!("https://feeds.example.com/{}.xml", Uuid::now_v7());
+    let (p, _) = PodcastRepo::get_or_create_for_url(r, &url).await.unwrap();
+    r.exec(format!(
+        "UPDATE podcasts SET subscribers = {subscribers} WHERE id = '{}'",
+        p.id
+    ))
+    .await;
+    PodcastRepo::find_by_id(r, p.id).await.unwrap().unwrap()
+}
+
+/// An episode whose title is still its URL, as an action upload creates it.
+async fn bare_episode<R: Repo>(r: &R, podcast: Uuid) -> (Episode, String) {
+    let url = format!("https://media.example.com/{}.mp3", Uuid::now_v7());
+    let (ep, created) = EpisodeRepo::get_or_create_for_url(r, podcast, &url)
+        .await
+        .unwrap();
+    assert!(created);
+    (ep, url)
+}
+
+async fn episode<R: Repo>(r: &R, podcast: Uuid, released: Option<DateTime<Utc>>) -> Episode {
+    let (mut ep, _) = bare_episode(r, podcast).await;
+    ep.title = format!("Episode {}", ep.id);
+    ep.released = released;
+    ep.mimetype = Some("audio/mpeg".to_string());
+    EpisodeRepo::update(r, &ep).await.unwrap();
+    ep
+}
+
+async fn job<R: Repo>(r: &R, episode: Uuid) -> AnalysisJob {
+    r.job_for_episode(episode)
+        .await
+        .unwrap()
+        .expect("job exists")
+}
+
+async fn claim<R: Repo>(r: &R, now: DateTime<Utc>, max_priority: i16) -> Option<AnalysisJob> {
+    r.claim_next(now, now + mins(LEASE_MIN), max_priority)
+        .await
+        .unwrap()
+}
+
+fn outcome(status: JobStatus, reason: Option<&str>) -> JobOutcome {
+    JobOutcome {
+        status,
+        reason: reason.map(str::to_string),
+        not_before: None,
+        analysed_duration_ms: if status == JobStatus::Done {
+            Some(150_000)
+        } else {
+            None
+        },
+    }
+}
+
+fn new_fp(ep: &Episode, private: bool, version: i16) -> NewFingerprint {
+    NewFingerprint {
+        episode_id: ep.id,
+        podcast_id: ep.podcast_id,
+        private,
+        algo_version: version,
+        duration_ms: 150_000,
+        content_length: Some(2_400_000),
+        etag: Some("\"abc\"".to_string()),
+        fingerprint: vec![1, 0, 0, 0, 2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+        energy: vec![0, 46, 96],
+    }
+}
+
+/// Claims the episode's job alone at priority 1 and ends it with `status`,
+/// returning the claimed attempts token. Other queued jobs of a test sit at
+/// priority 2 or above, so they are never claimed here.
+async fn run_job<R: Repo>(
+    r: &R,
+    ep: &Episode,
+    status: JobStatus,
+    reason: Option<&str>,
+    at: DateTime<Utc>,
+) -> i32 {
+    assert!(
+        r.enqueue(ep.id, ep.podcast_id, PRIORITY_PLAYING, 0, at)
+            .await
+            .unwrap()
+    );
+    let j = claim(r, at, PRIORITY_PLAYING).await.expect("claimable");
+    assert_eq!(j.episode_id, ep.id);
+    if status != JobStatus::Running {
+        assert!(
+            r.finish_job(ep.id, j.attempts, &outcome(status, reason), at)
+                .await
+                .unwrap()
+        );
+    }
+    j.attempts
+}
+
+/// The worker's normal path: claim, store a fingerprint, finish `done`.
+async fn fingerprint<R: Repo>(
+    r: &R,
+    ep: &Episode,
+    private: bool,
+    version: i16,
+    postings: &[(i64, i32)],
+) -> i64 {
+    assert!(
+        r.enqueue(ep.id, ep.podcast_id, PRIORITY_PLAYING, 0, t0())
+            .await
+            .unwrap()
+    );
+    let j = claim(r, t0(), PRIORITY_PLAYING).await.expect("claimable");
+    assert_eq!(j.episode_id, ep.id);
+    let id = r
+        .store_fingerprint(&new_fp(ep, private, version), postings, j.attempts, t0())
+        .await
+        .unwrap()
+        .expect("job is current");
+    assert!(
+        r.finish_job(ep.id, j.attempts, &outcome(JobStatus::Done, None), t0())
+            .await
+            .unwrap()
+    );
+    id
+}
+
+fn fp_match(fp_a: i64, fp_b: i64, a: (i32, i32), b: (i32, i32)) -> FingerprintMatch {
+    FingerprintMatch {
+        fp_a,
+        fp_b,
+        a_start: a.0,
+        a_end: a.1,
+        b_start: b.0,
+        b_end: b.1,
+    }
+}
+
+fn view(m: &MatchView) -> (i32, i32, i64, Uuid, Uuid, bool) {
+    (
+        m.start,
+        m.end,
+        m.other_fp,
+        m.other_episode,
+        m.other_podcast,
+        m.other_private,
+    )
+}
+
+fn posting(p: &Posting) -> (i64, i64, i32, Uuid) {
+    (p.key, p.fp_id, p.item, p.podcast_id)
+}
+
+fn seg(
+    episode: Uuid,
+    start_ms: i64,
+    end_ms: i64,
+    kind: SegmentKind,
+    version: i16,
+) -> EpisodeSegment {
+    EpisodeSegment {
+        id: Uuid::now_v7(),
+        episode_id: episode,
+        start_ms,
+        end_ms,
+        kind,
+        confidence: 0.875,
+        algo_version: version,
+        created_at: t0() + Duration::microseconds(123_456),
+    }
+}
+
+type SegTuple = (Uuid, Uuid, i64, i64, SegmentKind, f32, i16, DateTime<Utc>);
+
+fn seg_tuple(s: &EpisodeSegment) -> SegTuple {
+    (
+        s.id,
+        s.episode_id,
+        s.start_ms,
+        s.end_ms,
+        s.kind,
+        s.confidence,
+        s.algo_version,
+        s.created_at,
+    )
+}
+
+async fn segments<R: Repo>(r: &R, episode: Uuid) -> Vec<SegTuple> {
+    SegmentRepo::list_for_episode(r, episode)
+        .await
+        .unwrap()
+        .iter()
+        .map(seg_tuple)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Migration
+// ---------------------------------------------------------------------------
+
+async fn analysis_tables_and_migration_rerun<R: Repo>(r: &R) {
+    r.migrate_again().await;
+    for table in [
+        "analysis_jobs",
+        "analysis_podcasts",
+        "analysis_usage",
+        "episode_fingerprints",
+        "fingerprint_postings",
+        "fingerprint_matches",
+        "episode_segments",
+    ] {
+        assert_eq!(r.count(format!("SELECT COUNT(*) FROM {table}")).await, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Queue
+// ---------------------------------------------------------------------------
+
+async fn enqueue_promote_and_delete<R: Repo>(r: &R) {
+    let p = podcast(r, 2).await;
+    let e = episode(r, p.id, year(2024)).await;
+
+    assert!(
+        r.enqueue(e.id, p.id, PRIORITY_BACKFILL, 2, t0())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !r.enqueue(e.id, p.id, PRIORITY_PLAYING, 0, t0() + mins(1))
+            .await
+            .unwrap(),
+        "a second enqueue changes nothing"
+    );
+    let j = job(r, e.id).await;
+    assert_eq!(j.podcast_id, p.id);
+    assert_eq!(j.status, JobStatus::Queued);
+    assert_eq!(
+        (j.priority, j.sort_rank, j.attempts),
+        (PRIORITY_BACKFILL, 2, 0)
+    );
+    assert_eq!(
+        (j.not_before, j.enqueued_at, j.updated_at),
+        (t0(), t0(), t0())
+    );
+    assert!(j.lease_until.is_none() && j.reason.is_none() && j.analysed_duration_ms.is_none());
+
+    assert!(
+        !r.promote(e.id, PRIORITY_LOW).await.unwrap(),
+        "never demotes"
+    );
+    assert!(r.promote(e.id, PRIORITY_PLAYING).await.unwrap());
+    assert!(!r.promote(e.id, PRIORITY_PLAYING).await.unwrap());
+    assert_eq!(job(r, e.id).await.priority, PRIORITY_PLAYING);
+
+    let other = episode(r, p.id, year(2023)).await;
+    assert!(
+        r.enqueue(other.id, p.id, PRIORITY_LOW, 0, t0())
+            .await
+            .unwrap()
+    );
+    let claimed = claim(r, t0(), PRIORITY_LOW).await.unwrap();
+    assert_eq!(claimed.episode_id, e.id);
+    assert!(
+        !r.promote(e.id, PRIORITY_PLAYING).await.unwrap(),
+        "only queued jobs are promoted"
+    );
+
+    assert!(r.job_for_episode(Uuid::now_v7()).await.unwrap().is_none());
+    r.delete_job(e.id).await.unwrap();
+    assert!(r.job_for_episode(e.id).await.unwrap().is_none());
+    assert!(r.job_for_episode(other.id).await.unwrap().is_some());
+
+    let missing = r
+        .enqueue(Uuid::now_v7(), p.id, PRIORITY_NEW, 0, t0())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(missing, AppError::Conflict(_)),
+        "an FK violation is a conflict: {missing:?}"
+    );
+}
+
+async fn claim_order_and_max_priority<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let mut eps = Vec::new();
+    for _ in 0..5 {
+        eps.push(episode(r, p.id, year(2024)).await);
+    }
+    let [a, b, c, d, e] = [&eps[0], &eps[1], &eps[2], &eps[3], &eps[4]];
+    r.enqueue(a.id, p.id, PRIORITY_BACKFILL, 5, t0())
+        .await
+        .unwrap();
+    r.enqueue(b.id, p.id, PRIORITY_BACKFILL, 10, t0())
+        .await
+        .unwrap();
+    r.enqueue(c.id, p.id, PRIORITY_NEW, 0, t0() + mins(1))
+        .await
+        .unwrap();
+    r.enqueue(d.id, p.id, PRIORITY_BACKFILL, 10, t0() - mins(1))
+        .await
+        .unwrap();
+    r.enqueue(e.id, p.id, PRIORITY_LOW, 100, t0())
+        .await
+        .unwrap();
+
+    let now = t0() + mins(2);
+    assert!(claim(r, now, PRIORITY_PLAYING).await.is_none());
+    // priority ASC, then sort_rank DESC, then enqueued_at ASC
+    for expected in [c, d, b, a] {
+        let j = claim(r, now, PRIORITY_BACKFILL).await.expect("a job");
+        assert_eq!(j.episode_id, expected.id);
+        assert_eq!(j.status, JobStatus::Running);
+        assert_eq!(j.attempts, 1);
+        assert_eq!(j.lease_until, Some(now + mins(LEASE_MIN)));
+        assert_eq!(j.updated_at, now);
+    }
+    assert!(
+        claim(r, now, PRIORITY_BACKFILL).await.is_none(),
+        "priority 4 is above the limit"
+    );
+    assert_eq!(claim(r, now, PRIORITY_LOW).await.unwrap().episode_id, e.id);
+    assert!(
+        claim(r, now, PRIORITY_LOW).await.is_none(),
+        "never claims twice"
+    );
+
+    // A retry is not claimable before its not_before.
+    let retry = JobOutcome {
+        status: JobStatus::Queued,
+        reason: Some("network".to_string()),
+        not_before: Some(now + mins(10)),
+        analysed_duration_ms: None,
+    };
+    assert!(r.finish_job(c.id, 1, &retry, now).await.unwrap());
+    assert!(claim(r, now + mins(5), PRIORITY_LOW).await.is_none());
+    let again = claim(r, now + mins(11), PRIORITY_LOW).await.unwrap();
+    assert_eq!((again.episode_id, again.attempts), (c.id, 2));
+}
+
+async fn claim_reclaims_expired_lease_then_crashes<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    r.enqueue(e.id, p.id, PRIORITY_NEW, 0, t0()).await.unwrap();
+
+    assert_eq!(claim(r, t0(), PRIORITY_LOW).await.unwrap().attempts, 1);
+    assert!(
+        claim(r, t0() + mins(10), PRIORITY_LOW).await.is_none(),
+        "the lease still holds"
+    );
+    let second = claim(r, t0() + mins(46), PRIORITY_LOW).await.unwrap();
+    assert_eq!((second.episode_id, second.attempts), (e.id, 2));
+    let third = claim(r, t0() + mins(92), PRIORITY_LOW).await.unwrap();
+    assert_eq!(third.attempts, 3);
+
+    let at = t0() + mins(140);
+    assert!(claim(r, at, PRIORITY_LOW).await.is_none());
+    let j = job(r, e.id).await;
+    assert_eq!(j.status, JobStatus::Failed);
+    assert_eq!(j.reason.as_deref(), Some("crashed"));
+    assert_eq!((j.lease_until, j.updated_at, j.attempts), (None, at, 3));
+}
+
+async fn concurrent_claims_never_share_a_job<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let mut expected = HashSet::new();
+    for _ in 0..4 {
+        let e = episode(r, p.id, year(2024)).await;
+        r.enqueue(e.id, p.id, PRIORITY_NEW, 0, t0()).await.unwrap();
+        expected.insert(e.id);
+    }
+    let (a, b, c, d, e, f) = tokio::join!(
+        claim(r, t0(), PRIORITY_LOW),
+        claim(r, t0(), PRIORITY_LOW),
+        claim(r, t0(), PRIORITY_LOW),
+        claim(r, t0(), PRIORITY_LOW),
+        claim(r, t0(), PRIORITY_LOW),
+        claim(r, t0(), PRIORITY_LOW),
+    );
+    let claimed: Vec<Uuid> = [a, b, c, d, e, f]
+        .into_iter()
+        .flatten()
+        .map(|j| j.episode_id)
+        .collect();
+    assert_eq!(claimed.len(), 4, "{claimed:?}");
+    assert_eq!(claimed.into_iter().collect::<HashSet<_>>(), expected);
+}
+
+async fn lease_token_checks<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    r.enqueue(e.id, p.id, PRIORITY_NEW, 0, t0()).await.unwrap();
+    assert_eq!(claim(r, t0(), PRIORITY_LOW).await.unwrap().attempts, 1);
+
+    assert!(r.renew_lease(e.id, 1, t0() + mins(60)).await.unwrap());
+    assert_eq!(job(r, e.id).await.lease_until, Some(t0() + mins(60)));
+    assert!(!r.renew_lease(e.id, 2, t0() + mins(70)).await.unwrap());
+    assert_eq!(job(r, e.id).await.lease_until, Some(t0() + mins(60)));
+    assert!(r.job_is_current(e.id, 1).await.unwrap());
+    assert!(!r.job_is_current(e.id, 2).await.unwrap());
+    assert!(!r.job_is_current(Uuid::now_v7(), 1).await.unwrap());
+
+    // Another worker reclaims the job after the lease: the old token is lost.
+    let reclaimed = claim(r, t0() + mins(61), PRIORITY_LOW).await.unwrap();
+    assert_eq!(reclaimed.attempts, 2);
+    assert!(!r.job_is_current(e.id, 1).await.unwrap());
+    assert!(!r.renew_lease(e.id, 1, t0() + mins(200)).await.unwrap());
+    assert!(r.job_is_current(e.id, 2).await.unwrap());
+
+    assert!(
+        r.finish_job(e.id, 2, &outcome(JobStatus::Done, None), t0() + mins(62))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !r.job_is_current(e.id, 2).await.unwrap(),
+        "done is not running"
+    );
+    assert!(!r.renew_lease(e.id, 2, t0() + mins(200)).await.unwrap());
+}
+
+async fn finish_job_rules<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    r.enqueue(e.id, p.id, PRIORITY_NEW, 0, t0()).await.unwrap();
+    claim(r, t0(), PRIORITY_LOW).await.unwrap();
+
+    assert!(
+        !r.finish_job(e.id, 2, &outcome(JobStatus::Done, None), t0())
+            .await
+            .unwrap(),
+        "a stale token is dropped"
+    );
+    assert_eq!(job(r, e.id).await.status, JobStatus::Running);
+
+    let retry = JobOutcome {
+        status: JobStatus::Queued,
+        reason: Some("network".to_string()),
+        not_before: Some(t0() + mins(10)),
+        analysed_duration_ms: Some(149_000),
+    };
+    assert!(r.finish_job(e.id, 1, &retry, t0() + mins(1)).await.unwrap());
+    let j = job(r, e.id).await;
+    assert_eq!(j.status, JobStatus::Queued);
+    assert_eq!(j.reason.as_deref(), Some("network"));
+    assert_eq!(j.not_before, t0() + mins(10), "a retry sets not_before");
+    assert_eq!((j.lease_until, j.updated_at), (None, t0() + mins(1)));
+    assert_eq!((j.attempts, j.analysed_duration_ms), (1, Some(149_000)));
+    assert!(
+        !r.finish_job(e.id, 1, &retry, t0() + mins(2)).await.unwrap(),
+        "a queued job is not finished"
+    );
+
+    let again = claim(r, t0() + mins(10), PRIORITY_LOW).await.unwrap();
+    assert_eq!(again.attempts, 2);
+    let done = JobOutcome {
+        status: JobStatus::Done,
+        reason: None,
+        not_before: None,
+        analysed_duration_ms: None,
+    };
+    assert!(r.finish_job(e.id, 2, &done, t0() + mins(12)).await.unwrap());
+    let j = job(r, e.id).await;
+    assert_eq!(j.status, JobStatus::Done);
+    assert_eq!(j.reason, None);
+    assert_eq!(
+        j.analysed_duration_ms,
+        Some(149_000),
+        "None keeps the stored duration"
+    );
+    assert_eq!(j.not_before, t0() + mins(10), "None keeps not_before");
+}
+
+async fn reset_running_rules<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let [a, b, c] = [
+        episode(r, p.id, year(2024)).await,
+        episode(r, p.id, year(2024)).await,
+        episode(r, p.id, year(2024)).await,
+    ];
+    // b reaches its 3rd attempt through two expired one-minute leases.
+    r.enqueue(b.id, p.id, PRIORITY_PLAYING, 0, t0())
+        .await
+        .unwrap();
+    for (at, attempts) in [(0, 1), (2, 2), (4, 3)] {
+        let now = t0() + mins(at);
+        let j = r
+            .claim_next(now, now + mins(1), PRIORITY_PLAYING)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((j.episode_id, j.attempts), (b.id, attempts));
+    }
+    r.enqueue(a.id, p.id, PRIORITY_PLAYING, 0, t0() + mins(4))
+        .await
+        .unwrap();
+    assert_eq!(
+        claim(r, t0() + mins(4), PRIORITY_PLAYING)
+            .await
+            .unwrap()
+            .episode_id,
+        a.id
+    );
+    r.enqueue(c.id, p.id, PRIORITY_NEW, 0, t0() + mins(4))
+        .await
+        .unwrap();
+
+    assert_eq!(r.reset_running(t0() + mins(6)).await.unwrap(), 2);
+    let ja = job(r, a.id).await;
+    assert_eq!(ja.status, JobStatus::Queued);
+    assert_eq!(
+        (ja.lease_until, ja.attempts, ja.updated_at),
+        (None, 1, t0() + mins(6))
+    );
+    let jb = job(r, b.id).await;
+    assert_eq!(jb.status, JobStatus::Failed);
+    assert_eq!(jb.reason.as_deref(), Some("crashed"));
+    let jc = job(r, c.id).await;
+    assert_eq!(
+        (jc.status, jc.updated_at),
+        (JobStatus::Queued, t0() + mins(4))
+    );
+    assert_eq!(r.reset_running(t0() + mins(7)).await.unwrap(), 0);
+}
+
+async fn requeue_outdated_rules<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let old_fp = episode(r, p.id, year(2021)).await;
+    let old_seg = episode(r, p.id, year(2022)).await;
+    let current = episode(r, p.id, year(2023)).await;
+    let failed = episode(r, p.id, year(2024)).await;
+
+    fingerprint(r, &old_fp, false, 0, &[]).await;
+    fingerprint(r, &old_seg, false, 1, &[]).await;
+    r.replace_for_episode(
+        old_seg.id,
+        &[seg(old_seg.id, 0, 9_000, SegmentKind::Intro, 0)],
+    )
+    .await
+    .unwrap();
+    fingerprint(r, &current, false, 1, &[]).await;
+    r.replace_for_episode(
+        current.id,
+        &[seg(current.id, 0, 9_000, SegmentKind::Intro, 1)],
+    )
+    .await
+    .unwrap();
+    r.enqueue(failed.id, p.id, PRIORITY_PLAYING, 0, t0())
+        .await
+        .unwrap();
+    let j = claim(r, t0(), PRIORITY_PLAYING).await.unwrap();
+    r.store_fingerprint(&new_fp(&failed, false, 0), &[], j.attempts, t0())
+        .await
+        .unwrap()
+        .unwrap();
+    r.finish_job(
+        failed.id,
+        j.attempts,
+        &outcome(JobStatus::Failed, Some("decode_error")),
+        t0(),
+    )
+    .await
+    .unwrap();
+
+    let at = t0() + mins(1);
+    assert_eq!(r.requeue_outdated(1, at).await.unwrap(), 2);
+    for e in [&old_fp, &old_seg] {
+        let j = job(r, e.id).await;
+        assert_eq!(j.status, JobStatus::Queued);
+        assert_eq!(
+            (j.priority, j.attempts, j.not_before),
+            (PRIORITY_LOW, 0, at)
+        );
+        assert!(j.reason.is_none() && j.lease_until.is_none());
+    }
+    assert_eq!(job(r, current.id).await.status, JobStatus::Done);
+    assert_eq!(job(r, failed.id).await.status, JobStatus::Failed);
+}
+
+async fn queued_or_running_counts<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let q = podcast(r, 1).await;
+    let done = episode(r, p.id, year(2020)).await;
+    let failed = episode(r, p.id, year(2021)).await;
+    let running = episode(r, p.id, year(2022)).await;
+    let queued = episode(r, p.id, year(2023)).await;
+    let other = episode(r, q.id, year(2023)).await;
+
+    run_job(r, &done, JobStatus::Done, None, t0()).await;
+    run_job(r, &failed, JobStatus::Failed, Some("http_404"), t0()).await;
+    run_job(r, &running, JobStatus::Running, None, t0()).await;
+    r.enqueue(queued.id, p.id, PRIORITY_NEW, 0, t0())
+        .await
+        .unwrap();
+    r.enqueue(other.id, q.id, PRIORITY_NEW, 0, t0())
+        .await
+        .unwrap();
+
+    assert_eq!(r.queued_or_running_for_podcast(p.id).await.unwrap(), 2);
+    assert_eq!(r.queued_or_running_for_podcast(q.id).await.unwrap(), 1);
+    assert_eq!(
+        r.queued_or_running_for_podcast(Uuid::now_v7())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scheduling
+// ---------------------------------------------------------------------------
+
+async fn usage_ledger<R: Repo>(r: &R) {
+    let d1 = day();
+    let d2 = d1.succ_opt().unwrap();
+    assert_eq!(r.usage_for(d1).await.unwrap(), 0);
+    r.add_usage(d1, 100).await.unwrap();
+    r.add_usage(d1, 50).await.unwrap();
+    r.add_usage(d2, 7).await.unwrap();
+    assert_eq!(r.usage_for(d1).await.unwrap(), 150);
+    assert_eq!(r.usage_for(d2).await.unwrap(), 7);
+    assert_eq!(r.usage_for(d2.succ_opt().unwrap()).await.unwrap(), 0);
+}
+
+async fn marker_and_subscribed_podcasts<R: Repo>(r: &R) {
+    let p = podcast(r, 3).await;
+    let unsubscribed = podcast(r, 0).await;
+    let s = podcast(r, 1).await;
+
+    assert_eq!(r.analysis_started_at(p.id).await.unwrap(), None);
+    r.mark_analysis_started(p.id, t0()).await.unwrap();
+    assert_eq!(r.analysis_started_at(p.id).await.unwrap(), Some(t0()));
+    r.mark_analysis_started(p.id, t0() + mins(5)).await.unwrap();
+    assert_eq!(
+        r.analysis_started_at(p.id).await.unwrap(),
+        Some(t0()),
+        "the first marker stays"
+    );
+
+    let subscribed = r.subscribed_podcasts().await.unwrap();
+    assert_eq!(subscribed, vec![(p.id, 3), (s.id, 1)]);
+    assert!(!subscribed.iter().any(|(id, _)| *id == unsubscribed.id));
+}
+
+async fn episode_candidates_order_and_filters<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let new = episode(r, p.id, year(2024)).await;
+    let old = episode(r, p.id, year(2020)).await;
+    let undated_newer = episode(r, p.id, None).await;
+    let undated_older = episode(r, p.id, None).await;
+    // Each field a feed read sets is enough on its own: only a date...
+    let (mut released_only, _) = bare_episode(r, p.id).await;
+    released_only.released = year(2022);
+    EpisodeRepo::update(r, &released_only).await.unwrap();
+    // ...or only a guid (a feed item with no type and no date).
+    let (mut guid_only, _) = bare_episode(r, p.id).await;
+    guid_only.guid = Some("guid-only".to_string());
+    EpisodeRepo::update(r, &guid_only).await.unwrap();
+    // Created by an episode-action upload (URL only, created last): never a
+    // candidate, though it would sort first among the undated episodes.
+    let (planted, _) = bare_episode(r, p.id).await;
+    // On SQLite the formats are mixed so that text comparison would get both
+    // the order and the `created_after` filter wrong; julianday() does not.
+    let at = |d: u32, h: u32| Utc.with_ymd_and_hms(2026, 1, d, h, 0, 0).unwrap();
+    r.set_created_at(new.id, at(2, 11), Style::Rfc3339).await;
+    r.set_created_at(old.id, at(2, 13), Style::Space).await;
+    r.set_created_at(undated_newer.id, at(3, 5), Style::Space)
+        .await;
+    r.set_created_at(undated_older.id, at(3, 4), Style::Default)
+        .await;
+    r.set_created_at(guid_only.id, at(1, 1), Style::Default)
+        .await;
+    r.set_created_at(released_only.id, at(2, 10), Style::Space)
+        .await;
+    r.set_created_at(planted.id, at(4, 0), Style::Rfc3339).await;
+
+    let ids = |c: Vec<EpisodeCandidate>| c.into_iter().map(|c| c.id).collect::<Vec<_>>();
+    let all = r.episode_candidates(p.id, None, false, 10).await.unwrap();
+    let urls = EpisodeRepo::primary_urls(r, &[new.id]).await.unwrap();
+    assert!(all[0].url.is_some());
+    assert_eq!(all[0].url, urls.get(&new.id).cloned(), "the primary URL");
+    assert_eq!(all[0].mimetype.as_deref(), Some("audio/mpeg"));
+    assert_eq!(
+        ids(all),
+        vec![
+            new.id,
+            released_only.id,
+            old.id,
+            undated_newer.id,
+            undated_older.id,
+            guid_only.id
+        ],
+        "(released IS NULL), released DESC, created_at DESC; no action-created episode"
+    );
+    assert_eq!(
+        ids(r.episode_candidates(p.id, None, false, 2).await.unwrap()),
+        vec![new.id, released_only.id]
+    );
+    // The planted episode does not take a slot of the window.
+    assert_eq!(
+        ids(r.episode_candidates(p.id, None, false, 4).await.unwrap()),
+        vec![new.id, released_only.id, old.id, undated_newer.id]
+    );
+
+    let after = Some(at(2, 12));
+    assert_eq!(
+        ids(r.episode_candidates(p.id, after, false, 10).await.unwrap()),
+        vec![old.id, undated_newer.id, undated_older.id]
+    );
+
+    r.enqueue(old.id, p.id, PRIORITY_NEW, 0, t0())
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(r.episode_candidates(p.id, None, true, 10).await.unwrap()),
+        vec![
+            new.id,
+            released_only.id,
+            undated_newer.id,
+            undated_older.id,
+            guid_only.id
+        ]
+    );
+    assert_eq!(
+        ids(r.episode_candidates(p.id, after, true, 10).await.unwrap()),
+        vec![undated_newer.id, undated_older.id]
+    );
+    assert!(
+        r.episode_candidates(Uuid::now_v7(), None, false, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn drop_queued_for_unsubscribed_rules<R: Repo>(r: &R) {
+    let gone = podcast(r, 0).await;
+    let kept = podcast(r, 1).await;
+    let running = episode(r, gone.id, year(2023)).await;
+    let queued = episode(r, gone.id, year(2024)).await;
+    let other = episode(r, kept.id, year(2024)).await;
+
+    run_job(r, &running, JobStatus::Running, None, t0()).await;
+    r.enqueue(queued.id, gone.id, PRIORITY_NEW, 0, t0())
+        .await
+        .unwrap();
+    r.enqueue(other.id, kept.id, PRIORITY_NEW, 0, t0())
+        .await
+        .unwrap();
+    r.mark_analysis_started(gone.id, t0()).await.unwrap();
+    r.mark_analysis_started(kept.id, t0()).await.unwrap();
+
+    assert_eq!(r.drop_queued_for_unsubscribed().await.unwrap(), 1);
+    assert!(r.job_for_episode(queued.id).await.unwrap().is_none());
+    assert_eq!(job(r, running.id).await.status, JobStatus::Running);
+    assert_eq!(
+        r.analysis_started_at(gone.id).await.unwrap(),
+        None,
+        "marker deleted"
+    );
+    assert!(r.job_for_episode(other.id).await.unwrap().is_some());
+    assert_eq!(r.analysis_started_at(kept.id).await.unwrap(), Some(t0()));
+}
+
+// ---------------------------------------------------------------------------
+// Fingerprints
+// ---------------------------------------------------------------------------
+
+async fn store_fingerprint_rules<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let a = episode(r, p.id, year(2023)).await;
+    let b = episode(r, p.id, year(2024)).await;
+
+    r.enqueue(a.id, p.id, PRIORITY_PLAYING, 0, t0())
+        .await
+        .unwrap();
+    let ja = claim(r, t0(), PRIORITY_PLAYING).await.unwrap();
+    assert!(
+        r.store_fingerprint(&new_fp(&a, false, 1), &[(1, 1)], ja.attempts + 1, t0())
+            .await
+            .unwrap()
+            .is_none(),
+        "a stale token aborts"
+    );
+    assert_eq!(r.analysed_count(p.id).await.unwrap(), 0);
+
+    // More than one batch of postings.
+    let postings: Vec<(i64, i32)> = (0..1_200)
+        .map(|i| (i64::from(u32::MAX) - i, i as i32))
+        .collect();
+    let a1 = r
+        .store_fingerprint(&new_fp(&a, false, 1), &postings, ja.attempts, t0())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r.count(format!(
+            "SELECT COUNT(*) FROM fingerprint_postings WHERE fp_id = {a1}"
+        ))
+        .await,
+        1_200
+    );
+    assert_eq!(
+        r.count(format!(
+            "SELECT COUNT(*) FROM fingerprint_postings WHERE fp_id = {a1} AND key = {}",
+            u32::MAX
+        ))
+        .await,
+        1,
+        "keys keep the full u32 range"
+    );
+    let data = r.load_fingerprint(a1).await.unwrap().unwrap();
+    let expected = new_fp(&a, false, 1);
+    assert_eq!(data.meta.id, a1);
+    assert_eq!((data.meta.episode_id, data.meta.podcast_id), (a.id, p.id));
+    assert_eq!(
+        (
+            data.meta.private,
+            data.meta.algo_version,
+            data.meta.duration_ms
+        ),
+        (false, 1, 150_000)
+    );
+    assert_eq!(data.fingerprint, expected.fingerprint);
+    assert_eq!(data.energy, expected.energy);
+    assert!(r.load_fingerprint(a1 + 1_000).await.unwrap().is_none());
+
+    r.enqueue(b.id, p.id, PRIORITY_PLAYING, 0, t0())
+        .await
+        .unwrap();
+    let jb = claim(r, t0(), PRIORITY_PLAYING).await.unwrap();
+    assert_eq!(jb.episode_id, b.id);
+    let b1 = r
+        .store_fingerprint(&new_fp(&b, true, 1), &[(7, 1)], jb.attempts, t0())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(b1 > a1);
+    assert!(r.load_fingerprint(b1).await.unwrap().unwrap().meta.private);
+    r.replace_matches(b1, &[fp_match(b1, a1, (0, 10), (5, 15))])
+        .await
+        .unwrap();
+
+    // Replacing b's fingerprint cascades its postings and matches, and the
+    // new row never reuses the old (highest) id.
+    let b2 = r
+        .store_fingerprint(&new_fp(&b, false, 1), &[(8, 2)], jb.attempts, t0())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(b2 > b1, "ids are never reused ({b2} after {b1})");
+    assert!(r.load_fingerprint(b1).await.unwrap().is_none());
+    assert_eq!(
+        r.count(format!(
+            "SELECT COUNT(*) FROM fingerprint_postings WHERE fp_id = {b1}"
+        ))
+        .await,
+        0
+    );
+    assert!(r.matches_for(a1).await.unwrap().is_empty());
+    assert_eq!(r.analysed_count(p.id).await.unwrap(), 2);
+
+    r.finish_job(b.id, jb.attempts, &outcome(JobStatus::Done, None), t0())
+        .await
+        .unwrap();
+    assert!(
+        r.store_fingerprint(&new_fp(&b, false, 1), &[], jb.attempts, t0())
+            .await
+            .unwrap()
+            .is_none(),
+        "a finished job refuses the write"
+    );
+    assert!(r.load_fingerprint(b2).await.unwrap().is_some());
+
+    // A match against a fingerprint deleted concurrently is a conflict.
+    let err = r
+        .replace_matches(a1, &[fp_match(a1, b2 + 1_000, (0, 1), (0, 1))])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+}
+
+async fn newer_retained_count_rules<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e1 = episode(r, p.id, year(2020)).await;
+    let e2 = episode(r, p.id, year(2021)).await;
+    let e3 = episode(r, p.id, year(2022)).await;
+    let e4 = episode(r, p.id, None).await;
+    for e in [&e1, &e3, &e4] {
+        fingerprint(r, e, false, 1, &[]).await;
+    }
+    // Newest first: e3, e2, e1, then e4 (no release date).
+    assert_eq!(r.newer_retained_count(p.id, e3.id).await.unwrap(), 0);
+    assert_eq!(r.newer_retained_count(p.id, e2.id).await.unwrap(), 1);
+    assert_eq!(r.newer_retained_count(p.id, e1.id).await.unwrap(), 1);
+    assert_eq!(r.newer_retained_count(p.id, e4.id).await.unwrap(), 2);
+    assert_eq!(
+        r.newer_retained_count(p.id, Uuid::now_v7()).await.unwrap(),
+        0
+    );
+}
+
+async fn prune_returns_deleted_and_partners<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let q = podcast(r, 1).await;
+    let e1 = episode(r, p.id, year(2020)).await;
+    let e2 = episode(r, p.id, year(2021)).await;
+    let e3 = episode(r, p.id, year(2022)).await;
+    let e4 = episode(r, p.id, None).await;
+    let x = episode(r, q.id, year(2022)).await;
+    let f1 = fingerprint(r, &e1, false, 1, &[(1, 1)]).await;
+    let f2 = fingerprint(r, &e2, false, 1, &[]).await;
+    let f3 = fingerprint(r, &e3, false, 1, &[]).await;
+    let f4 = fingerprint(r, &e4, false, 1, &[(2, 2)]).await;
+    let fx = fingerprint(r, &x, false, 1, &[]).await;
+
+    let order: Vec<i64> = r
+        .fingerprints_for_podcast(p.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(
+        order,
+        vec![f3, f2, f1, f4],
+        "newest first, NULL released last"
+    );
+
+    r.replace_matches(f4, &[fp_match(f4, f3, (0, 9), (0, 9))])
+        .await
+        .unwrap();
+    r.replace_matches(
+        f1,
+        &[
+            fp_match(f1, fx, (0, 9), (0, 9)),
+            fp_match(f1, f4, (20, 29), (20, 29)),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let (mut deleted, partners) = r.prune_fingerprints(p.id, 2).await.unwrap();
+    deleted.sort_unstable();
+    let mut expected_deleted = vec![f1, f4];
+    expected_deleted.sort_unstable();
+    let mut expected_partners = vec![f3, fx];
+    expected_partners.sort_unstable();
+    assert_eq!(deleted, expected_deleted);
+    assert_eq!(
+        partners, expected_partners,
+        "surviving partners only, other podcasts included"
+    );
+
+    let left: Vec<i64> = r
+        .fingerprints_for_podcast(p.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(left, vec![f3, f2]);
+    assert!(r.matches_for(f3).await.unwrap().is_empty());
+    assert!(r.matches_for(fx).await.unwrap().is_empty());
+    assert_eq!(
+        r.count(format!(
+            "SELECT COUNT(*) FROM fingerprint_postings WHERE fp_id IN ({f1}, {f4})"
+        ))
+        .await,
+        0
+    );
+    assert_eq!(r.analysed_count(p.id).await.unwrap(), 2);
+    assert_eq!(r.analysed_count(q.id).await.unwrap(), 1);
+    assert_eq!(
+        r.prune_fingerprints(p.id, 2).await.unwrap(),
+        (vec![], vec![])
+    );
+    assert_eq!(
+        r.prune_fingerprints(p.id, 20).await.unwrap(),
+        (vec![], vec![])
+    );
+}
+
+async fn lookup_postings_rules<R: Repo>(r: &R) {
+    let own = podcast(r, 1).await;
+    let public_b = podcast(r, 1).await;
+    let private_c = podcast(r, 1).await;
+    let public_d = podcast(r, 1).await;
+    let ea = episode(r, own.id, year(2024)).await;
+    let eb = episode(r, public_b.id, year(2024)).await;
+    let ec = episode(r, private_c.id, year(2024)).await;
+    let ed = episode(r, public_d.id, year(2024)).await;
+
+    let mut own_postings = vec![(100, 1)];
+    own_postings.extend((10..20).map(|i| (200, i)));
+    let fa = fingerprint(r, &ea, false, 1, &own_postings).await;
+    let fb = fingerprint(r, &eb, false, 1, &[(100, 5), (200, 1), (200, 2)]).await;
+    let mut private_postings = vec![(100, 6)];
+    private_postings.extend((1..6).map(|i| (200, i)));
+    fingerprint(r, &ec, true, 1, &private_postings).await;
+    let fd = fingerprint(r, &ed, false, 1, &[(200, 3), (300, 4)]).await;
+
+    let found = |v: Vec<Posting>| v.iter().map(posting).collect::<Vec<_>>();
+    assert_eq!(
+        found(r.lookup_postings(&[100], own.id, 256).await.unwrap()),
+        vec![(100, fb, 5, public_b.id)],
+        "own podcast and private fingerprints are excluded"
+    );
+    let key_200 = vec![
+        (200, fb, 1, public_b.id),
+        (200, fb, 2, public_b.id),
+        (200, fd, 3, public_d.id),
+    ];
+    assert_eq!(
+        found(r.lookup_postings(&[200], own.id, 3).await.unwrap()),
+        key_200,
+        "the cutoff counts only eligible postings (3), not own or private ones"
+    );
+    assert!(
+        r.lookup_postings(&[200], own.id, 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Several batches, with duplicates and keys nobody has.
+    let mut keys: Vec<i64> = (1_000..2_200).collect();
+    keys.extend([300, 100, 200, 100]);
+    let mut all = found(r.lookup_postings(&keys, own.id, 3).await.unwrap());
+    all.sort_unstable();
+    let mut expected = vec![(100, fb, 5, public_b.id), (300, fd, 4, public_d.id)];
+    expected.extend(key_200);
+    expected.sort_unstable();
+    assert_eq!(all, expected);
+
+    assert_eq!(
+        found(r.lookup_postings(&[100], public_b.id, 256).await.unwrap()),
+        vec![(100, fa, 1, own.id)]
+    );
+    assert!(
+        r.lookup_postings(&[300], public_d.id, 256)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        r.lookup_postings(&[], own.id, 256)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn matches_both_orientations<R: Repo>(r: &R) {
+    let pa = podcast(r, 1).await;
+    let pb = podcast(r, 1).await;
+    let pc = podcast(r, 1).await;
+    let ea = episode(r, pa.id, year(2024)).await;
+    let eb = episode(r, pb.id, year(2024)).await;
+    let ec = episode(r, pc.id, year(2024)).await;
+    let fa = fingerprint(r, &ea, false, 1, &[]).await;
+    let fb = fingerprint(r, &eb, true, 1, &[]).await;
+    let fc = fingerprint(r, &ec, false, 1, &[]).await;
+
+    r.replace_matches(
+        fa,
+        &[
+            fp_match(fa, fb, (10, 50), (100, 140)),
+            fp_match(fa, fc, (60, 90), (0, 30)),
+        ],
+    )
+    .await
+    .unwrap();
+    let views = |v: Vec<MatchView>| v.iter().map(view).collect::<Vec<_>>();
+    assert_eq!(
+        views(r.matches_for(fa).await.unwrap()),
+        vec![
+            (10, 50, fb, eb.id, pb.id, true),
+            (60, 90, fc, ec.id, pc.id, false)
+        ]
+    );
+    assert_eq!(
+        views(r.matches_for(fb).await.unwrap()),
+        vec![(100, 140, fa, ea.id, pa.id, false)],
+        "seen from b, the other side is a (public)"
+    );
+    assert_eq!(
+        views(r.matches_for(fc).await.unwrap()),
+        vec![(0, 30, fa, ea.id, pa.id, false)]
+    );
+
+    // Replacing b's matches removes every row involving b.
+    r.replace_matches(fb, &[fp_match(fb, fc, (1, 2), (3, 4))])
+        .await
+        .unwrap();
+    assert_eq!(
+        views(r.matches_for(fa).await.unwrap()),
+        vec![(60, 90, fc, ec.id, pc.id, false)]
+    );
+    assert_eq!(
+        views(r.matches_for(fb).await.unwrap()),
+        vec![(1, 2, fc, ec.id, pc.id, false)]
+    );
+    assert_eq!(
+        views(r.matches_for(fc).await.unwrap()),
+        vec![
+            (0, 30, fa, ea.id, pa.id, false),
+            (3, 4, fb, eb.id, pb.id, true)
+        ]
+    );
+
+    r.replace_matches(fa, &[]).await.unwrap();
+    assert!(r.matches_for(fa).await.unwrap().is_empty());
+    assert_eq!(r.matches_for(fc).await.unwrap().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Segments and admin
+// ---------------------------------------------------------------------------
+
+async fn segments_rules<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e1 = episode(r, p.id, year(2022)).await;
+    let e2 = episode(r, p.id, year(2023)).await;
+    let e3 = episode(r, p.id, year(2024)).await;
+
+    let ad = EpisodeSegment {
+        confidence: 0.75,
+        ..seg(e1.id, 40_000, 60_000, SegmentKind::Ad, 1)
+    };
+    let intro = seg(e1.id, 800, 12_000, SegmentKind::Intro, 1);
+    r.replace_for_episode(e1.id, &[ad.clone(), intro.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        segments(r, e1.id).await,
+        vec![seg_tuple(&intro), seg_tuple(&ad)]
+    );
+
+    let outro = seg(e1.id, 140_000, 149_000, SegmentKind::Outro, 1);
+    r.replace_for_episode(e1.id, std::slice::from_ref(&outro))
+        .await
+        .unwrap();
+    assert_eq!(segments(r, e1.id).await, vec![seg_tuple(&outro)]);
+
+    let ids = [e1.id, e2.id, e3.id];
+    assert_eq!(
+        r.episodes_with_segments(&ids).await.unwrap(),
+        HashSet::from([e1.id])
+    );
+    assert!(r.episodes_with_segments(&[]).await.unwrap().is_empty());
+    r.replace_for_episode(e2.id, &[seg(e2.id, 0, 5_000, SegmentKind::Unknown, 1)])
+        .await
+        .unwrap();
+    assert_eq!(
+        r.episodes_with_segments(&ids).await.unwrap(),
+        HashSet::from([e1.id, e2.id])
+    );
+    r.replace_for_episode(e1.id, &[]).await.unwrap();
+    assert!(segments(r, e1.id).await.is_empty());
+    assert_eq!(
+        r.episodes_with_segments(&ids).await.unwrap(),
+        HashSet::from([e2.id])
+    );
+
+    assert_eq!(r.analysed_count(p.id).await.unwrap(), 0);
+    fingerprint(r, &e3, false, 1, &[]).await;
+    assert_eq!(r.analysed_count(p.id).await.unwrap(), 1);
+
+    let missing = Uuid::now_v7();
+    let err = r
+        .replace_for_episode(missing, &[seg(missing, 0, 5_000, SegmentKind::Ad, 1)])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+}
+
+async fn requeue_scope<R: Repo>(r: &R) {
+    let p = podcast(r, 5).await;
+    let q = podcast(r, 0).await;
+    let done_fp = episode(r, p.id, year(2020)).await;
+    let done_transient = episode(r, p.id, year(2021)).await;
+    let failed = episode(r, p.id, year(2022)).await;
+    let unsupported = episode(r, p.id, year(2023)).await;
+    let running = episode(r, p.id, year(2024)).await;
+    let queued = episode(r, p.id, year(2025)).await;
+    let other = episode(r, q.id, year(2024)).await;
+
+    fingerprint(r, &done_fp, false, 1, &[]).await;
+    run_job(r, &done_transient, JobStatus::Done, None, t0()).await;
+    run_job(r, &failed, JobStatus::Failed, Some("http_404"), t0()).await;
+    run_job(
+        r,
+        &unsupported,
+        JobStatus::Unsupported,
+        Some("not_audio"),
+        t0(),
+    )
+    .await;
+    run_job(r, &other, JobStatus::Failed, Some("too_large"), t0()).await;
+    run_job(r, &running, JobStatus::Running, None, t0()).await;
+    r.enqueue(queued.id, p.id, PRIORITY_NEW, 0, t0())
+        .await
+        .unwrap();
+
+    let at = t0() + mins(1);
+    assert_eq!(r.requeue(Some(p.id), at).await.unwrap(), 3);
+    for e in [&done_fp, &failed, &unsupported] {
+        let j = job(r, e.id).await;
+        assert_eq!(j.status, JobStatus::Queued);
+        assert_eq!(
+            (j.priority, j.sort_rank, j.attempts),
+            (PRIORITY_BACKFILL, 5, 0)
+        );
+        assert_eq!((j.not_before, j.updated_at, j.lease_until), (at, at, None));
+        assert!(j.reason.is_none());
+    }
+    assert_eq!(
+        job(r, done_transient.id).await.status,
+        JobStatus::Done,
+        "no fingerprint"
+    );
+    assert_eq!(job(r, running.id).await.status, JobStatus::Running);
+    let jq = job(r, queued.id).await;
+    assert_eq!((jq.status, jq.priority), (JobStatus::Queued, PRIORITY_NEW));
+    assert_eq!(
+        job(r, other.id).await.status,
+        JobStatus::Failed,
+        "other podcast untouched"
+    );
+
+    assert_eq!(r.requeue(None, t0() + mins(2)).await.unwrap(), 1);
+    let jo = job(r, other.id).await;
+    assert_eq!(
+        (jo.status, jo.priority, jo.sort_rank),
+        (JobStatus::Queued, PRIORITY_BACKFILL, 0)
+    );
+}
+
+async fn purge_one_and_all<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let q = podcast(r, 1).await;
+    let e1 = episode(r, p.id, year(2022)).await;
+    let e2 = episode(r, p.id, year(2023)).await;
+    let e3 = episode(r, p.id, year(2024)).await;
+    let f = episode(r, q.id, year(2024)).await;
+
+    let fp_e1 = fingerprint(r, &e1, false, 1, &[(5, 5)]).await;
+    r.replace_for_episode(e1.id, &[seg(e1.id, 0, 9_000, SegmentKind::Intro, 1)])
+        .await
+        .unwrap();
+    r.enqueue(e2.id, p.id, PRIORITY_NEW, 0, t0()).await.unwrap();
+    r.replace_for_episode(e3.id, &[seg(e3.id, 0, 9_000, SegmentKind::Intro, 1)])
+        .await
+        .unwrap();
+    r.mark_analysis_started(p.id, t0()).await.unwrap();
+    let fp_f = fingerprint(r, &f, false, 1, &[(5, 6)]).await;
+    r.replace_for_episode(f.id, &[seg(f.id, 0, 9_000, SegmentKind::Ad, 1)])
+        .await
+        .unwrap();
+    r.mark_analysis_started(q.id, t0()).await.unwrap();
+    r.replace_matches(fp_f, &[fp_match(fp_f, fp_e1, (0, 60), (0, 60))])
+        .await
+        .unwrap();
+
+    assert_eq!(r.purge(Some(p.id)).await.unwrap(), 3, "e1, e2 and e3");
+    for e in [&e1, &e2, &e3] {
+        assert!(r.job_for_episode(e.id).await.unwrap().is_none());
+        assert!(segments(r, e.id).await.is_empty());
+        assert!(
+            EpisodeRepo::find_by_id(r, e.id).await.unwrap().is_some(),
+            "episodes stay"
+        );
+    }
+    assert!(r.fingerprints_for_podcast(p.id).await.unwrap().is_empty());
+    assert_eq!(r.analysis_started_at(p.id).await.unwrap(), None);
+    assert_eq!(
+        r.count(format!(
+            "SELECT COUNT(*) FROM fingerprint_postings WHERE fp_id = {fp_e1}"
+        ))
+        .await,
+        0
+    );
+    // q keeps everything but its matches with p.
+    assert_eq!(job(r, f.id).await.status, JobStatus::Done);
+    assert_eq!(r.analysed_count(q.id).await.unwrap(), 1);
+    assert_eq!(segments(r, f.id).await.len(), 1);
+    assert_eq!(r.analysis_started_at(q.id).await.unwrap(), Some(t0()));
+    assert!(r.matches_for(fp_f).await.unwrap().is_empty());
+    assert_eq!(r.purge(Some(p.id)).await.unwrap(), 0);
+
+    assert_eq!(r.purge(None).await.unwrap(), 1);
+    assert!(r.job_for_episode(f.id).await.unwrap().is_none());
+    assert_eq!(r.analysed_count(q.id).await.unwrap(), 0);
+    assert!(segments(r, f.id).await.is_empty());
+    assert_eq!(r.analysis_started_at(q.id).await.unwrap(), None);
+    let stats = r.stats(day(), 10).await.unwrap();
+    assert_eq!(
+        (stats.queued, stats.done, stats.intro, stats.ad),
+        (0, 0, 0, 0)
+    );
+}
+
+async fn stats_rules<R: Repo>(r: &R) {
+    let mut p = podcast(r, 1).await;
+    p.title = "A show".to_string();
+    PodcastRepo::update(r, &p).await.unwrap();
+    // q's title is still its URL: it must not reach the admin card.
+    let q = podcast(r, 1).await;
+
+    let done = episode(r, p.id, year(2020)).await;
+    let failed = episode(r, p.id, year(2021)).await;
+    let unsupported = episode(r, p.id, year(2022)).await;
+    let (failed_bare, _) = bare_episode(r, q.id).await;
+    let running = episode(r, p.id, year(2023)).await;
+    let queued = [
+        episode(r, p.id, year(2024)).await,
+        episode(r, q.id, year(2024)).await,
+    ];
+
+    fingerprint(r, &done, false, 1, &[]).await;
+    run_job(
+        r,
+        &failed,
+        JobStatus::Failed,
+        Some("http_404"),
+        t0() + mins(5),
+    )
+    .await;
+    run_job(
+        r,
+        &unsupported,
+        JobStatus::Unsupported,
+        Some("not_audio"),
+        t0() + mins(6),
+    )
+    .await;
+    run_job(
+        r,
+        &failed_bare,
+        JobStatus::Failed,
+        Some("timeout"),
+        t0() + mins(7),
+    )
+    .await;
+    run_job(r, &running, JobStatus::Running, None, t0() + mins(8)).await;
+    for e in &queued {
+        r.enqueue(e.id, e.podcast_id, PRIORITY_NEW, 0, t0())
+            .await
+            .unwrap();
+    }
+    r.replace_for_episode(
+        done.id,
+        &[
+            seg(done.id, 0, 9_000, SegmentKind::Intro, 1),
+            seg(done.id, 140_000, 149_000, SegmentKind::Outro, 1),
+            seg(done.id, 40_000, 60_000, SegmentKind::Ad, 1),
+        ],
+    )
+    .await
+    .unwrap();
+    r.replace_for_episode(
+        failed.id,
+        &[seg(failed.id, 0, 9_000, SegmentKind::Intro, 1)],
+    )
+    .await
+    .unwrap();
+    r.add_usage(day(), 1_000).await.unwrap();
+
+    let s = r.stats(day(), 10).await.unwrap();
+    assert_eq!(
+        (s.queued, s.running, s.done, s.failed, s.unsupported),
+        (2, 1, 1, 2, 1)
+    );
+    assert_eq!((s.intro, s.outro, s.ad, s.unknown), (2, 1, 1, 0));
+    assert_eq!(s.bytes_today, 1_000);
+    let errors: Vec<(String, String, JobStatus, String, DateTime<Utc>)> = s
+        .recent_errors
+        .iter()
+        .map(|e| {
+            (
+                e.episode_title.clone(),
+                e.podcast_title.clone(),
+                e.status,
+                e.reason.clone(),
+                e.updated_at,
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        vec![
+            (
+                String::new(),
+                String::new(),
+                JobStatus::Failed,
+                "timeout".into(),
+                t0() + mins(7)
+            ),
+            (
+                unsupported.title.clone(),
+                "A show".into(),
+                JobStatus::Unsupported,
+                "not_audio".into(),
+                t0() + mins(6)
+            ),
+            (
+                failed.title.clone(),
+                "A show".into(),
+                JobStatus::Failed,
+                "http_404".into(),
+                t0() + mins(5)
+            ),
+        ],
+        "newest first, titles that are URLs blanked"
+    );
+    assert_eq!(r.stats(day(), 2).await.unwrap().recent_errors.len(), 2);
+    assert_eq!(
+        r.stats(day().succ_opt().unwrap(), 10)
+            .await
+            .unwrap()
+            .bytes_today,
+        0
+    );
+}
+
+async fn subscriptions_and_episode_lookup<R: Repo>(r: &R) {
+    let user = UserRepo::create(r, &format!("u{}", Uuid::now_v7().simple()), "hash", None)
+        .await
+        .unwrap();
+    let stranger = UserRepo::create(r, &format!("u{}", Uuid::now_v7().simple()), "hash", None)
+        .await
+        .unwrap();
+    let device = DeviceRepo::upsert(
+        r,
+        &Device {
+            id: Uuid::now_v7(),
+            user_id: user.id,
+            device_id: "phone".to_string(),
+            caption: String::new(),
+            device_type: DeviceType::Mobile,
+            sync_group_id: None,
+            created_at: t0(),
+            updated_at: t0(),
+        },
+    )
+    .await
+    .unwrap();
+    let p = podcast(r, 0).await;
+    let q = podcast(r, 0).await;
+
+    assert!(!r.is_subscribed(user.id, p.id).await.unwrap());
+    r.subscribe(user.id, device.id, p.id, "https://feeds.example.com/p.xml")
+        .await
+        .unwrap();
+    assert!(r.is_subscribed(user.id, p.id).await.unwrap());
+    assert!(!r.is_subscribed(user.id, q.id).await.unwrap());
+    assert!(!r.is_subscribed(stranger.id, p.id).await.unwrap());
+
+    let (e, url) = bare_episode(r, p.id).await;
+    let alias = format!("https://cdn.example.com/{}.mp3", Uuid::now_v7());
+    r.exec(format!(
+        "INSERT INTO episode_urls (id, episode_id, url, \"order\") VALUES ('{}', '{}', '{alias}', 1)",
+        Uuid::now_v7(),
+        e.id
+    ))
+    .await;
+    let found = |o: Option<Episode>| o.map(|e| e.id);
+    assert_eq!(
+        found(EpisodeRepo::find_by_url(r, p.id, &url).await.unwrap()),
+        Some(e.id)
+    );
+    assert_eq!(
+        found(EpisodeRepo::find_by_url(r, p.id, &alias).await.unwrap()),
+        Some(e.id),
+        "any URL order"
+    );
+    assert_eq!(
+        found(EpisodeRepo::find_by_url(r, q.id, &url).await.unwrap()),
+        None
+    );
+    assert_eq!(
+        found(
+            EpisodeRepo::find_by_url(r, p.id, "https://media.example.com/unknown.mp3")
+                .await
+                .unwrap()
+        ),
+        None
+    );
+    assert_eq!(
+        r.count(format!(
+            "SELECT COUNT(*) FROM episodes WHERE podcast_id = '{}'",
+            p.id
+        ))
+        .await,
+        1,
+        "find_by_url never creates"
+    );
+}

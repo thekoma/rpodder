@@ -5,13 +5,14 @@ members = [
     "crates/rpodder-core",
     "crates/rpodder-db",
     "crates/rpodder-feed",
+    "crates/rpodder-audio",
 ]
 
 [workspace.package]
 version = "2026.11.1"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/TODO/rpodder"
+repository = "https://github.com/thekoma/rpodder"
 
 [workspace.dependencies]
 # async runtime
@@ -66,3 +67,4 @@ anyhow = "1"
 rpodder-core = { path = "crates/rpodder-core" }
 rpodder-db = { path = "crates/rpodder-db" }
 rpodder-feed = { path = "crates/rpodder-feed" }
+rpodder-audio = { path = "crates/rpodder-audio" }

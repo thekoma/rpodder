@@ -1,0 +1,276 @@
+//! Recurring-segment detection (docs/specs/skip-segments-phase1.md): settings,
+//! wake signals, the job scheduler and, with the `audio-analysis` feature, the
+//! workers that download, fingerprint and match episodes.
+//!
+//! Logs from this module carry ids and reason codes only, never feed or
+//! enclosure URLs (they can hold tokens of paid feeds).
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+use rpodder_core::error::AppError;
+use rpodder_core::privacy::is_likely_private_url;
+use rpodder_core::types::{Episode, Podcast};
+use rpodder_db::Db;
+
+use crate::config::AppConfig;
+
+/// `with_repo!(db, |repo| body)`: run `body` with the repo of `db` (a `&Db`).
+macro_rules! with_repo {
+    ($db:expr, |$repo:ident| $body:expr) => {
+        match $db {
+            rpodder_db::Db::Postgres(pool) => {
+                let $repo = rpodder_db::postgres::PgRepo::new(pool.clone());
+                $body
+            }
+            rpodder_db::Db::Sqlite(pool) => {
+                let $repo = rpodder_db::sqlite::SqliteRepo::new(pool.clone());
+                $body
+            }
+        }
+    };
+}
+
+pub mod limiter;
+pub mod metrics;
+pub mod scheduler;
+
+#[cfg(feature = "audio-analysis")]
+pub mod pipeline;
+#[cfg(feature = "audio-analysis")]
+pub mod thread;
+#[cfg(feature = "audio-analysis")]
+pub mod worker;
+
+/// Analysis settings, clamped from [`AppConfig`].
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "audio-analysis"), allow(dead_code))]
+pub struct AnalysisSettings {
+    /// Concurrent downloads and decodes (1..=8).
+    pub workers: usize,
+    /// Newest analysable episodes queued when a podcast enters analysis.
+    pub backfill: i64,
+    /// Fingerprints kept per podcast (at least 3).
+    pub keep: i64,
+    /// Daily download cap; `None` = no cap.
+    pub daily_cap_bytes: Option<i64>,
+    /// Per-transfer rate limit in bytes per second; `None` = no limit.
+    pub max_rate_bytes: Option<u64>,
+    /// Downloads above this size are aborted.
+    pub max_episode_bytes: u64,
+    /// Background work starts 10 s plus a random delay up to this.
+    pub start_delay_max: Duration,
+}
+
+const MAX_WORKERS: usize = 8;
+/// The learning gate needs 3 analysed episodes, so fewer are never kept.
+const MIN_KEEP: u32 = 3;
+const MIB: u64 = 1024 * 1024;
+
+impl From<&AppConfig> for AnalysisSettings {
+    fn from(cfg: &AppConfig) -> Self {
+        let daily = cfg.analysis_daily_mb.saturating_mul(MIB);
+        Self {
+            workers: cfg.analysis_workers.clamp(1, MAX_WORKERS),
+            backfill: i64::from(cfg.analysis_backfill_episodes),
+            keep: i64::from(cfg.analysis_episodes_per_podcast.max(MIN_KEEP)),
+            daily_cap_bytes: (cfg.analysis_daily_mb > 0)
+                .then(|| i64::try_from(daily).unwrap_or(i64::MAX)),
+            max_rate_bytes: (cfg.analysis_max_rate_kb > 0)
+                .then(|| cfg.analysis_max_rate_kb.saturating_mul(1024)),
+            max_episode_bytes: cfg.analysis_max_episode_mb.max(1).saturating_mul(MIB),
+            start_delay_max: Duration::from_secs(
+                cfg.analysis_start_delay_max_minutes.saturating_mul(60),
+            ),
+        }
+    }
+}
+
+/// Whether audio analysis runs on this instance: the Cargo feature is built
+/// in and `RPODDER_AUDIO_ANALYSIS_ENABLED` is not false.
+pub fn enabled(cfg: &AppConfig) -> bool {
+    cfg!(feature = "audio-analysis") && cfg.audio_analysis_enabled
+}
+
+/// Fired by [`notify_podcast_updated`], awaited only by the scheduler.
+static SCHEDULER_WAKE: Notify = Notify::const_new();
+/// Fired by [`notify_work`], awaited only by the workers.
+static WORK_WAKE: Notify = Notify::const_new();
+/// Podcasts waiting for the scheduler (bounded by the number of podcasts).
+static PENDING: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Default::default);
+/// Set once the scheduler runs; until then podcast updates are not recorded.
+static SCHEDULER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Serialises fingerprint store / match / prune / recompute across workers
+/// and the admin purge (one process).
+pub static MATCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn pending() -> MutexGuard<'static, HashSet<Uuid>> {
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A feed read found new episodes of `podcast_id`: let the scheduler queue
+/// them. A no-op while the scheduler is not running.
+pub fn notify_podcast_updated(podcast_id: Uuid) {
+    if !SCHEDULER_RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
+    pending().insert(podcast_id);
+    SCHEDULER_WAKE.notify_one();
+}
+
+/// Jobs were queued or re-queued: wake idle workers.
+pub fn notify_work() {
+    WORK_WAKE.notify_waiters();
+}
+
+/// Whether any address of the podcast looks like a tokenized (paid) feed.
+/// Its fingerprints never count as evidence for other podcasts, and its
+/// segments are shown only to its subscribers.
+pub async fn podcast_is_private(db: &Db, podcast_id: Uuid) -> Result<bool, AppError> {
+    let urls: Vec<(String,)> = match db {
+        Db::Postgres(pool) => {
+            sqlx::query_as("SELECT url FROM podcast_urls WHERE podcast_id = $1")
+                .bind(podcast_id)
+                .fetch_all(pool)
+                .await
+        }
+        Db::Sqlite(pool) => {
+            sqlx::query_as("SELECT url FROM podcast_urls WHERE podcast_id = ?")
+                .bind(podcast_id.to_string())
+                .fetch_all(pool)
+                .await
+        }
+    }
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(urls.iter().any(|(url,)| is_likely_private_url(url)))
+}
+
+/// Whether a request about `podcast_id` concerns a private feed: the URL the
+/// client sent looks private, or any stored address of the podcast does (a
+/// clean alias must not reveal what the tokenized feed hides).
+pub async fn feed_is_private(
+    db: &Db,
+    request_url: &str,
+    podcast_id: Uuid,
+) -> Result<bool, AppError> {
+    if is_likely_private_url(request_url) {
+        return Ok(true);
+    }
+    podcast_is_private(db, podcast_id).await
+}
+
+/// Whether the episode came from a read of its podcast's feed: the feed was
+/// read at least once, and the episode has a field a feed read sets (media
+/// type, guid, release date). Episodes created by episode-action uploads carry
+/// a URL the client chose and none of those fields; analysing them would let
+/// any user make the server download any public URL.
+///
+/// `AnalysisRepo::episode_candidates` applies the episode half in SQL
+/// (`FROM_FEED_SQL` in `crates/rpodder-db/src/lib.rs`): change both together.
+/// The podcast half is enforced there by `scheduler::ensure_jobs_for_podcast`,
+/// which returns early while `last_update` is None, and re-checked here by the
+/// worker.
+pub fn from_feed(podcast: &Podcast, episode: &Episode) -> bool {
+    podcast.last_update.is_some()
+        && (episode.mimetype.is_some() || episode.guid.is_some() || episode.released.is_some())
+}
+
+/// Take the podcasts waiting for the scheduler.
+#[cfg_attr(not(feature = "audio-analysis"), allow(dead_code))]
+fn take_pending() -> Vec<Uuid> {
+    pending().drain().collect()
+}
+
+#[cfg(feature = "audio-analysis")]
+pub async fn start(
+    db: std::sync::Arc<rpodder_db::Db>,
+    settings: AnalysisSettings,
+) -> anyhow::Result<()> {
+    use rpodder_core::repo::AnalysisRepo;
+    use std::sync::Arc;
+
+    let now = chrono::Utc::now();
+    let reset = with_repo!(&*db, |repo| AnalysisRepo::reset_running(&repo, now).await)?;
+    let outdated = with_repo!(&*db, |repo| {
+        AnalysisRepo::requeue_outdated(&repo, rpodder_audio::time::ALGO_VERSION, now).await
+    })?;
+
+    let delay = Duration::from_secs(10) + random_delay(settings.start_delay_max);
+    let start_at = tokio::time::Instant::now() + delay;
+
+    SCHEDULER_RUNNING.store(true, Ordering::SeqCst);
+    tokio::spawn(scheduler::run(db.clone(), settings.clone(), start_at));
+
+    let shared = Arc::new(settings.clone());
+    for n in 0..settings.workers {
+        let thread = thread::AnalysisThread::spawn(&format!("rpodder-analysis-{n}"))?;
+        let fetcher = rpodder_feed::MediaFetcher::new(&rpodder_feed::analysis_user_agent());
+        let worker = worker::Worker::new(db.clone(), shared.clone(), fetcher, thread, start_at);
+        tokio::spawn(worker.run());
+    }
+
+    tracing::info!(
+        workers = settings.workers,
+        backfill = settings.backfill,
+        keep = settings.keep,
+        daily_cap_bytes = settings.daily_cap_bytes,
+        max_rate_bytes = settings.max_rate_bytes,
+        max_episode_bytes = settings.max_episode_bytes,
+        start_in_secs = delay.as_secs(),
+        reset_jobs = reset,
+        outdated_jobs = outdated,
+        "audio analysis started"
+    );
+    Ok(())
+}
+
+/// A random delay in `0..=max`, at one-second resolution.
+#[cfg(feature = "audio-analysis")]
+fn random_delay(max: Duration) -> Duration {
+    use rand::RngExt;
+    let secs = max.as_secs();
+    if secs == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs(rand::rng().random_range(0..=secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(json: serde_json::Value) -> AppConfig {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn settings_are_clamped() {
+        let s = AnalysisSettings::from(&config(serde_json::json!({
+            "analysis_workers": 50,
+            "analysis_episodes_per_podcast": 1,
+            "analysis_daily_mb": 0,
+            "analysis_max_rate_kb": 0,
+            "analysis_max_episode_mb": 0,
+        })));
+        assert_eq!(s.workers, MAX_WORKERS);
+        assert_eq!(s.keep, 3);
+        assert_eq!(s.daily_cap_bytes, None);
+        assert_eq!(s.max_rate_bytes, None);
+        assert_eq!(s.max_episode_bytes, MIB);
+
+        let d = AnalysisSettings::from(&config(serde_json::json!({})));
+        assert_eq!(d.workers, 1);
+        assert_eq!(d.backfill, 3);
+        assert_eq!(d.keep, 20);
+        assert_eq!(d.daily_cap_bytes, Some(2048 * 1024 * 1024));
+        assert_eq!(d.max_rate_bytes, Some(2048 * 1024));
+        assert_eq!(d.max_episode_bytes, 512 * MIB);
+        assert_eq!(d.start_delay_max, Duration::from_secs(3600));
+    }
+}

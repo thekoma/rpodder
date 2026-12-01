@@ -5,7 +5,59 @@
 //! for both PostgreSQL and SQLite via sqlx.
 
 pub mod postgres;
+mod postgres_analysis;
 pub mod sqlite;
+mod sqlite_analysis;
+
+/// Rows per bulk insert and keys per postings lookup in the analysis repos.
+pub(crate) const ANALYSIS_BATCH: usize = 500;
+
+/// A running job whose lease expired on its 3rd attempt is marked `crashed`
+/// instead of being claimed again.
+pub(crate) const ANALYSIS_MAX_ATTEMPTS: i32 = 3;
+
+pub(crate) fn parse_job_status(
+    s: &str,
+) -> rpodder_core::repo::Result<rpodder_core::types::JobStatus> {
+    rpodder_core::types::JobStatus::parse(s).ok_or_else(|| {
+        rpodder_core::error::AppError::Internal(format!("unknown analysis job status '{s}'"))
+    })
+}
+
+pub(crate) fn parse_segment_kind(
+    s: &str,
+) -> rpodder_core::repo::Result<rpodder_core::types::SegmentKind> {
+    rpodder_core::types::SegmentKind::parse(s).ok_or_else(|| {
+        rpodder_core::error::AppError::Internal(format!("unknown segment kind '{s}'"))
+    })
+}
+
+/// A foreign-key violation means a row this write references (a fingerprint
+/// or an episode) was deleted concurrently, e.g. by a CLI purge. It becomes
+/// `Conflict` so the worker retries the job; anything else is `Internal`.
+pub(crate) fn analysis_db_err(e: sqlx::Error, fk_code: &str) -> rpodder_core::error::AppError {
+    if let sqlx::Error::Database(dbe) = &e
+        && (dbe.is_foreign_key_violation() || dbe.code().as_deref() == Some(fk_code))
+    {
+        return rpodder_core::error::AppError::Conflict(
+            "a referenced row was deleted concurrently".to_string(),
+        );
+    }
+    rpodder_core::error::AppError::Internal(e.to_string())
+}
+
+/// SQL condition (both backends, episodes aliased `e`) for episodes that came
+/// from a read of their feed: the feed updater sets the media type, guid or
+/// release date, while episodes created by episode-action uploads carry only
+/// a client-supplied URL. Audio analysis must never download those.
+///
+/// This is the episode half of `analysis::from_feed` in rpodder-server
+/// (`crates/rpodder-server/src/analysis/mod.rs`); keep the two in step. The
+/// podcast half (its feed was read at least once) is not checked here:
+/// `ensure_jobs_for_podcast` returns early for a podcast never read, and the
+/// worker re-checks the whole rule with `from_feed`.
+pub(crate) const FROM_FEED_SQL: &str =
+    "(e.mimetype IS NOT NULL OR e.guid IS NOT NULL OR e.released IS NOT NULL)";
 
 /// SQL shared by both backends for `EpisodeActionRepo::latest_plays`. `{user}`,
 /// `{podcast}` and `{limit}` are placeholders the caller substitutes with its
@@ -98,6 +150,7 @@ const MIGRATIONS: &[Migration] = migrations![
     "003_sync_group_name",
     "004_content_hash",
     "005_episode_actions_created_at_index",
+    "006_audio_analysis",
 ];
 
 /// Database backend, determined from the connection URL.

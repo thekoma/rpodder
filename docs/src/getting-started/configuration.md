@@ -101,6 +101,21 @@ Exposed metrics include:
 - **Process**: `rpodder_uptime_seconds`, `rpodder_available_cpus`, `process_resident_memory_bytes`, `process_virtual_memory_bytes`, `process_open_fds`, `process_max_fds`
 - **DB pool**: `rpodder_db_pool_size`, `rpodder_db_pool_idle`
 
+### Audio analysis
+
+rpodder can find recurring segments (intro and outro jingles, repeated sponsor reads) by downloading episode audio and comparing fingerprints. Nothing is stored or re-served except the fingerprints. See [Audio analysis](../admin-guide/audio-analysis.md) for what it does and what it costs.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RPODDER_AUDIO_ANALYSIS_ENABLED` | `true` | Turn audio analysis on or off for the whole instance. Builds made with `--no-default-features` don't include it |
+| `RPODDER_ANALYSIS_WORKERS` | `1` | Episodes downloaded and decoded at the same time (1 to 8). Leave it at 1 on a Raspberry Pi |
+| `RPODDER_ANALYSIS_BACKFILL_EPISODES` | `3` | Newest episodes queued when a podcast starts being analysed |
+| `RPODDER_ANALYSIS_EPISODES_PER_PODCAST` | `20` | Fingerprints kept per podcast (minimum 3). Older ones are pruned |
+| `RPODDER_ANALYSIS_DAILY_MB` | `2048` | Most it downloads per UTC day, in MB. `0` removes the cap. Once reached, only the episode someone is playing is analysed until midnight |
+| `RPODDER_ANALYSIS_MAX_RATE_KB` | `2048` | Download speed per transfer, in KB/s. `0` removes the limit |
+| `RPODDER_ANALYSIS_MAX_EPISODE_MB` | `512` | An episode larger than this is given up on |
+| `RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES` | `60` | After a start, background analysis waits 10 seconds plus a random delay of up to this many minutes, so restarts and upgrades don't all start downloading at once. The episode being played is analysed at once |
+
 ### Podcast Index
 
 [Podcast Index](https://podcastindex.org/) is an open, free podcast database with over 4 million podcasts. It powers rpodder's external search and trending charts, giving your users access to the entire podcast ecosystem — not just what's already indexed locally.

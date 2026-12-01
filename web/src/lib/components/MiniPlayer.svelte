@@ -6,6 +6,9 @@
   import { player } from '#lib/player.svelte.js';
   import { isSafeMediaUrl } from '#lib/playerLogic.js';
   import { formatClock } from '#lib/format.js';
+  import {
+    durationMatches, markerBoxes, segmentAt, statusLabel, summary, visibleSegments,
+  } from '#lib/segments.js';
   import Cover from './Cover.svelte';
 
   const RATES = [1, 1.25, 1.5, 2];
@@ -16,6 +19,20 @@
   let shown = $derived(dragging ? dragValue : player.position);
   let remaining = $derived(Math.max(0, player.duration - shown));
   let percent = $derived(player.duration > 0 ? Math.min(100, (shown / player.duration) * 100) : 0);
+
+  let segs = $derived(visibleSegments(player.analysis, player.mediaDuration));
+  // The sliders' max is player.duration, so the markers line up with the thumb.
+  let boxes = $derived(markerBoxes(segs, player.duration));
+  let durOk = $derived(durationMatches(player.mediaDuration, player.analysis?.analysed_duration_ms ?? null));
+  let label = $derived(statusLabel(player.analysis, durOk));
+  let segSummary = $derived(summary(segs));
+  let valueText = $derived.by(() => {
+    const seg = segmentAt(segs, shown);
+    const where = seg
+      ? seg.kind === 'unknown' ? ', in marked segment' : `, in ${seg.kind}`
+      : '';
+    return formatClock(shown) + where;
+  });
 
   // Collapse the sheet whenever the player goes away.
   $effect(() => {
@@ -65,8 +82,11 @@
   <section aria-label="Player"
     class="fixed inset-x-0 z-40 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] md:bottom-0 bg-panel border-t border-rule shadow-[var(--shadow)]">
     <!-- Progress rule -->
-    <div class="h-[3px] bg-rule" aria-hidden="true">
-      <div class="h-full bg-red transition-[width] duration-200 ease-out" style="width: {percent}%"></div>
+    <div class="h-[3px] bg-rule relative" aria-hidden="true">
+      {#each boxes as b}
+        <div class="absolute inset-y-0 seg seg-{b.kind}" style="left:{b.left}%;width:{b.width}%"></div>
+      {/each}
+      <div class="h-full bg-red relative transition-[width] duration-200 ease-out" style="width: {percent}%"></div>
     </div>
 
     <div class="max-w-6xl mx-auto px-3 md:px-4 h-16 md:h-[4.5rem] flex items-center gap-3 md:gap-4">
@@ -115,13 +135,26 @@
 
         <div class="hidden md:flex items-center gap-3 flex-1 min-w-0">
           <span class="text-xs text-ink-2 data w-14 text-right">{formatClock(shown)}</span>
-          <input type="range" min="0" max={Math.max(1, Math.floor(player.duration))} step="1"
-            value={Math.floor(shown)} oninput={onInput} onchange={onChange}
-            aria-label="Seek" disabled={player.duration <= 0}
-            class="flex-1 min-w-0 cursor-pointer disabled:cursor-default" />
+          <div class="relative flex-1 min-w-0">
+            <input type="range" min="0" max={Math.max(1, Math.floor(player.duration))} step="1"
+              value={Math.floor(shown)} oninput={onInput} onchange={onChange}
+              aria-label="Seek" disabled={player.duration <= 0}
+              aria-valuetext={valueText}
+              aria-describedby={segSummary ? 'seg-summary-desktop' : undefined}
+              class="w-full cursor-pointer disabled:cursor-default" />
+            <div class="seg-rail relative h-1.5 mt-1 mx-2" aria-hidden="true">
+              {#each boxes as b}
+                <div class="absolute inset-y-0 seg seg-{b.kind}" style="left:{b.left}%;width:{b.width}%"></div>
+              {/each}
+            </div>
+            {#if segSummary}<span id="seg-summary-desktop" class="sr-only">{segSummary}</span>{/if}
+          </div>
           <span class="text-xs text-ink-2 data w-16">-{formatClock(remaining)}</span>
           <button onclick={nextRate} title="Playback speed" aria-label="Playback speed {player.rate}×"
             class="btn btn-secondary btn-sm data w-14">{player.rate}×</button>
+          {#if label}
+            <span class="hidden md:inline text-xs text-ink-2 truncate max-w-40" title={label.title} aria-live="polite">{label.text}</span>
+          {/if}
           <div class="flex items-center gap-1">
             <button onclick={() => player.toggleMute()} aria-label={volumeLabel} title={volumeLabel}
               class="btn btn-quiet btn-icon">
@@ -176,12 +209,26 @@
           </div>
         {:else}
           <div class="w-full">
-            <input type="range" min="0" max={Math.max(1, Math.floor(player.duration))} step="1"
-              value={Math.floor(shown)} oninput={onInput} onchange={onChange}
-              aria-label="Seek" disabled={player.duration <= 0} class="w-full cursor-pointer" />
+            <div class="relative w-full">
+              <input type="range" min="0" max={Math.max(1, Math.floor(player.duration))} step="1"
+                value={Math.floor(shown)} oninput={onInput} onchange={onChange}
+                aria-label="Seek" disabled={player.duration <= 0}
+                aria-valuetext={valueText}
+                aria-describedby={segSummary ? 'seg-summary-sheet' : undefined}
+                class="w-full cursor-pointer" />
+              <div class="seg-rail relative h-1.5 mt-1 mx-2" aria-hidden="true">
+                {#each boxes as b}
+                  <div class="absolute inset-y-0 seg seg-{b.kind}" style="left:{b.left}%;width:{b.width}%"></div>
+                {/each}
+              </div>
+              {#if segSummary}<span id="seg-summary-sheet" class="sr-only">{segSummary}</span>{/if}
+            </div>
             <div class="flex justify-between text-xs text-ink-2 data mt-1">
               <span>{formatClock(shown)}</span><span>-{formatClock(remaining)}</span>
             </div>
+            {#if label}
+              <p class="text-xs text-ink-2 text-center mt-1" title={label.title} aria-live="polite">{label.text}</p>
+            {/if}
           </div>
 
           <div class="flex items-center justify-center gap-6">
@@ -222,6 +269,19 @@
 {/if}
 
 <style>
+  .seg-intro,
+  .seg-outro {
+    background: var(--seg-jingle);
+  }
+  .seg-ad {
+    background: var(--seg-ad);
+  }
+  .seg-rail .seg-ad {
+    background: repeating-linear-gradient(135deg, var(--seg-ad) 0 3px, transparent 3px 6px);
+  }
+  .seg-unknown {
+    outline: 1px solid var(--ink-2);
+  }
   .sheet-in {
     animation: sheet-in 220ms cubic-bezier(0.16, 1, 0.3, 1);
   }

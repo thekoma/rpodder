@@ -48,6 +48,7 @@ API specification: https://gpoddernet.readthedocs.io/en/latest/api/
 | GET | `/api/2/tag/{tag}/{count}.json` | Podcasts for a tag | TODO |
 | GET | `/api/2/data/podcast.json` | Podcast metadata | TODO |
 | GET | `/api/2/data/episode.json` | Episode metadata | TODO |
+| GET | `/api/2/data/podcast/episodes.json` | Episodes of a podcast; each has a `has_segments` boolean (see Recurring segments) | Done |
 | GET | `/suggestions/{count}.{format}` | Podcast suggestions for user | TODO |
 
 ## Phase 3 — Advanced Features
@@ -88,6 +89,34 @@ API specification: https://gpoddernet.readthedocs.io/en/latest/api/
 | Method | Endpoint | Description | Status |
 |--------|----------|-------------|--------|
 | GET | `/api/2/favorites/{username}.json` | Get favorite episodes | TODO |
+
+## Recurring segments (rpodder extension)
+
+Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads found by audio analysis. Details: [Episodes API](src/api/episodes.md#segments-and-chapters).
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/2/me/segments?podcast={url}&episode={url}` | Segments and analysis status for one episode (authenticated) |
+| GET | `/api/2/chapters/{username}.json` | Also returns segments as chapters (`Intro`, `Outro`, `Ad`); a `POST` that writes them back is ignored |
+| GET | `/api/admin/analysis` | Admin: queue, segment and download statistics |
+| POST | `/api/admin/analysis/reanalyse?podcast={url}` | Admin: queue episodes again (all podcasts without `podcast`) |
+| POST | `/api/admin/analysis/purge?podcast={url}` | Admin: delete segments, fingerprints and jobs (all podcasts without `podcast`) |
+
+`GET /api/2/me/segments` response:
+
+```json
+{
+  "status": "done",
+  "reason": null,
+  "analysed_duration_ms": 150000,
+  "algo_version": 1,
+  "segments": [
+    {"id": "0193a5c2-7e4f-7a31-9c1d-2b5e8f0a1c44", "start_ms": 800, "end_ms": 12000, "kind": "intro", "confidence": 0.88}
+  ]
+}
+```
+
+`status` is one of `disabled`, `queued`, `running`, `learning`, `done`, `failed`, `unsupported`. `reason` explains `failed` and `unsupported` (for example `not_subscribed`, `not_audio`, `unsupported_format`, `http_403`). `kind` is `intro`, `outro`, `ad` or `unknown`.
 
 ## Response Format Notes
 

@@ -2,6 +2,7 @@ use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 
 use crate::state::AppState;
+use rpodder_core::repo::AnalysisRepo;
 use rpodder_db::Db;
 
 #[derive(Serialize)]
@@ -208,6 +209,23 @@ pub async fn metrics(State(state): State<AppState>) -> Result<String, StatusCode
     out.push_str("# HELP rpodder_available_cpus Number of available CPUs\n");
     out.push_str("# TYPE rpodder_available_cpus gauge\n");
     out.push_str(&format!("rpodder_available_cpus {num_cpus}\n"));
+
+    // --- Audio analysis ---
+    if crate::analysis::enabled(&state.config) {
+        let today = chrono::Utc::now().date_naive();
+        let stats = match &*state.db {
+            Db::Postgres(pool) => {
+                let repo = rpodder_db::postgres::PgRepo::new(pool.clone());
+                AnalysisRepo::stats(&repo, today, 0).await
+            }
+            Db::Sqlite(pool) => {
+                let repo = rpodder_db::sqlite::SqliteRepo::new(pool.clone());
+                AnalysisRepo::stats(&repo, today, 0).await
+            }
+        }
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        crate::analysis::metrics::render(&mut out, &stats);
+    }
 
     // DB pool metrics
     match &*state.db {

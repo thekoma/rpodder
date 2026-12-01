@@ -4,10 +4,12 @@
 //! parses them with feed-rs, and maps the results to rpodder domain types.
 
 mod fetcher;
+mod media;
 mod parser;
 mod site;
 
 pub use fetcher::{FeedFetcher, FetchError, FetchResult, MAX_FEED_BYTES, allow_private_addresses};
+pub use media::{MediaFetcher, analysis_user_agent};
 pub use parser::{ParsedEpisode, parse_feed};
 pub use site::{lookup_allowed, website};
 

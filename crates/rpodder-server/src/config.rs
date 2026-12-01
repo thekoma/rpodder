@@ -89,6 +89,34 @@ pub struct AppConfig {
     /// Metrics server bind port (default: 9091)
     #[serde(default = "default_metrics_port")]
     pub metrics_port: u16,
+
+    // --- Audio analysis (recurring jingles and ads) ---
+    /// Instance switch for audio analysis (default: true). Without the
+    /// `audio-analysis` Cargo feature it is always off.
+    #[serde(default = "default_true")]
+    pub audio_analysis_enabled: bool,
+    /// Concurrent downloads and decodes, 1..=8 (default: 1).
+    #[serde(default = "default_analysis_workers")]
+    pub analysis_workers: usize,
+    /// Newest analysable episodes queued when a podcast enters analysis (default: 3).
+    #[serde(default = "default_analysis_backfill_episodes")]
+    pub analysis_backfill_episodes: u32,
+    /// Fingerprints kept per podcast, at least 3 (default: 20).
+    #[serde(default = "default_analysis_episodes_per_podcast")]
+    pub analysis_episodes_per_podcast: u32,
+    /// Daily download cap in MB, per UTC day; 0 = no cap (default: 2048).
+    #[serde(default = "default_analysis_daily_mb")]
+    pub analysis_daily_mb: u64,
+    /// Per-transfer rate limit in KB/s; 0 = no limit (default: 2048).
+    #[serde(default = "default_analysis_max_rate_kb")]
+    pub analysis_max_rate_kb: u64,
+    /// Downloads larger than this many MB are aborted (default: 512).
+    #[serde(default = "default_analysis_max_episode_mb")]
+    pub analysis_max_episode_mb: u64,
+    /// Background analysis starts 10 s plus a random 0..=N minutes after
+    /// startup (default: 60). The episode being played is analysed at once.
+    #[serde(default = "default_analysis_start_delay_max_minutes")]
+    pub analysis_start_delay_max_minutes: u64,
 }
 
 fn default_database_url() -> String {
@@ -120,6 +148,27 @@ fn default_session_duration_days() -> u32 {
 }
 fn default_metrics_port() -> u16 {
     9091
+}
+fn default_analysis_workers() -> usize {
+    1
+}
+fn default_analysis_backfill_episodes() -> u32 {
+    3
+}
+fn default_analysis_episodes_per_podcast() -> u32 {
+    20
+}
+fn default_analysis_daily_mb() -> u64 {
+    2048
+}
+fn default_analysis_max_rate_kb() -> u64 {
+    2048
+}
+fn default_analysis_max_episode_mb() -> u64 {
+    512
+}
+fn default_analysis_start_delay_max_minutes() -> u64 {
+    60
 }
 
 impl AppConfig {

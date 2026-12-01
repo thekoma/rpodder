@@ -14,6 +14,11 @@ Endpoints:
                    <link> (text post). Mimics what 2026.10.1-2026.10.2 stored.
   /media/tone.wav    — 180 s playable WAV (440 Hz tone), supports Range.
   /media/missing.mp3 — 404.
+  /feed/jingle-a — 4 episodes (ep1 oldest) of 150 s, sharing an intro, an outro
+                   and an ad (ep1-3; ep4 has the "spot2" clip instead). For the
+                   audio-analysis E2E (tests/docker/tests/12_segments.sh).
+  /feed/jingle-b, /feed/jingle-c — one episode each, carrying only "spot2".
+  /media/jingle-<feed>-<n>.wav — 8 kHz mono 16-bit WAV, 150 s, supports Range.
   /stats         — JSON counters: how many times each feed was fetched
                    and how many 304s were returned.
   /reset         — Reset counters and dynamic state.
@@ -22,6 +27,9 @@ Environment:
   MOCK_PUBLIC_URL — base URL written into /feed/player enclosures, i.e. the
                     address a browser uses to reach this server
                     (default: http://host.docker.internal:8888).
+  MOCK_INTERNAL_URL — base URL written into /feed/jingle-* enclosures, i.e. the
+                    address the rpodder container uses to reach this server
+                    (default: http://mock-rss:8888).
 
 Usage:
   python3 mock-rss.py [port]     (default: 8888)
@@ -31,10 +39,15 @@ import io
 import json
 import math
 import os
+import random
 import re
+import struct
 import sys
 import threading
 import wave
+from array import array
+from datetime import datetime, timezone
+from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Global state
@@ -45,6 +58,7 @@ state = {
         "static_fetched": 0,
         "static_304": 0,
         "dynamic_fetched": 0,
+        "jingle_media": 0,
     },
 }
 
@@ -54,7 +68,132 @@ state_lock = threading.Lock()
 
 STATIC_ETAG = '"static-feed-v1"'
 PUBLIC_URL = os.environ.get("MOCK_PUBLIC_URL", "http://host.docker.internal:8888").rstrip("/")
+INTERNAL_URL = os.environ.get("MOCK_INTERNAL_URL", "http://mock-rss:8888").rstrip("/")
 TONE_SECONDS = 180
+
+# --- Jingle fixtures (audio analysis) --------------------------------------
+# Same structure and timings as rpodder-audio's testkit (bytes differ).
+# 8 kHz mono 16-bit WAV, 150 s. The programme is seeded random tones
+# (200-2000 Hz, a new tone every 250 ms, light noise), one seed per episode.
+# Shared clips are fixed melodies of 300 ms notes; each clip's stated length
+# INCLUDES 0.4 s of digital silence before and after.
+JINGLE_RATE = 8000
+JINGLE_SECONDS = 150.0
+CLIP_SILENCE = 0.4
+CLIP_SECONDS = {"intro": 12.0, "outro": 10.0, "ad": 20.0, "spot2": 16.0}
+CLIP_SEEDS = {"intro": 1001, "outro": 1002, "ad": 1003, "spot2": 1004}
+# Layout per (feed, episode):
+#   feed a, ep k: leading silence 0.1+0.1k s, then intro [lead, lead+12];
+#                 outro [139.6, 149.6] then 0.4 s of silence;
+#                 ad at 40/52/31 s (ep1-3, 20 s long: 40-60, 52-72, 31-51);
+#                 ep4: spot2 at 80-96 s, no ad.
+#   feed b: spot2 at 30-46 s (programme seed 2001)
+#   feed c: spot2 at 50-66 s (programme seed 2002)
+JINGLE_EPISODES = {
+    ("a", 1): {"seed": 101, "lead": 0.2, "ad": 40.0},
+    ("a", 2): {"seed": 102, "lead": 0.3, "ad": 52.0},
+    ("a", 3): {"seed": 103, "lead": 0.4, "ad": 31.0},
+    ("a", 4): {"seed": 104, "lead": 0.5, "spot2": 80.0},
+    ("b", 1): {"seed": 2001, "spot2": 30.0},
+    ("c", 1): {"seed": 2002, "spot2": 50.0},
+}
+JINGLE_FEED_TITLES = {"a": "Jingle A", "b": "Jingle B", "c": "Jingle C"}
+JINGLE_FEED_EPISODES = {"a": 4, "b": 1, "c": 1}
+_jingle_cache = {}
+_jingle_lock = threading.Lock()
+
+
+def _clip_samples(name):
+    """Silence + a fixed melody of 300 ms notes + silence."""
+    rng = random.Random(CLIP_SEEDS[name])
+    total = int(CLIP_SECONDS[name] * JINGLE_RATE)
+    pad = int(CLIP_SILENCE * JINGLE_RATE)
+    note = int(0.3 * JINGLE_RATE)
+    out = array("h", bytes(2 * total))
+    pos = pad
+    while pos < total - pad:
+        freq = rng.randint(300, 1800)
+        n = min(note, total - pad - pos)
+        for i in range(n):
+            out[pos + i] = int(9000 * math.sin(2 * math.pi * freq * i / JINGLE_RATE))
+        pos += n
+    return out
+
+
+def _wav_bytes(samples):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(JINGLE_RATE)
+        w.writeframes(struct.pack("<%dh" % len(samples), *samples))
+    return buf.getvalue()
+
+
+def make_jingle_wav(feed, n):
+    spec = JINGLE_EPISODES[(feed, n)]
+    total = int(JINGLE_SECONDS * JINGLE_RATE)
+    rng = random.Random(spec["seed"])
+    block = int(0.25 * JINGLE_RATE)
+    out = array("h", bytes(2 * total))
+    for start in range(0, total, block):
+        freq = rng.randint(200, 2000)
+        for i in range(min(block, total - start)):
+            tone = 8000 * math.sin(2 * math.pi * freq * i / JINGLE_RATE)
+            out[start + i] = int(tone + rng.randint(-300, 300))
+
+    def put(name, at):
+        clip = _clip_samples(name)
+        base = int(at * JINGLE_RATE)
+        out[base : base + len(clip)] = clip
+
+    if "lead" in spec:
+        lead = spec["lead"]
+        out[0 : int(lead * JINGLE_RATE)] = array("h", bytes(2 * int(lead * JINGLE_RATE)))
+        put("intro", lead)
+        put("outro", JINGLE_SECONDS - 0.4 - CLIP_SECONDS["outro"])
+        tail = int((JINGLE_SECONDS - 0.4) * JINGLE_RATE)
+        out[tail:total] = array("h", bytes(2 * (total - tail)))
+    if "ad" in spec:
+        put("ad", spec["ad"])
+    if "spot2" in spec:
+        put("spot2", spec["spot2"])
+    return _wav_bytes(out)
+
+
+def jingle_wav(feed, n):
+    key = (feed, n)
+    with _jingle_lock:
+        if key not in _jingle_cache:
+            _jingle_cache[key] = make_jingle_wav(feed, n)
+        return _jingle_cache[key]
+
+
+def make_jingle_feed(feed):
+    items = []
+    for n in range(1, JINGLE_FEED_EPISODES[feed] + 1):
+        pub = format_datetime(datetime(2026, 6, n, 10, 0, 0, tzinfo=timezone.utc))
+        url = f"{INTERNAL_URL}/media/jingle-{feed}-{n}.wav"
+        items.append(
+            f"""    <item>
+      <title>{JINGLE_FEED_TITLES[feed]} ep{n}</title>
+      <description>Synthetic audio with shared jingles</description>
+      <guid>jingle-{feed}-{n}</guid>
+      <pubDate>{pub}</pubDate>
+      <itunes:duration>{int(JINGLE_SECONDS)}</itunes:duration>
+      <enclosure url="{url}" type="audio/wav" length="{int(JINGLE_SECONDS * JINGLE_RATE) * 2 + 44}"/>
+    </item>"""
+        )
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+<channel>
+  <title>{JINGLE_FEED_TITLES[feed]}</title>
+  <link>{INTERNAL_URL}</link>
+  <description>Mock feed for audio analysis</description>
+  <language>en</language>
+{chr(10).join(items)}
+</channel>
+</rss>"""
 
 
 def make_tone_wav(seconds=TONE_SECONDS, rate=8000, freq=440):
@@ -194,6 +333,12 @@ class MockHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b'{"status":"fixed"}')
+        elif (m := re.fullmatch(r"/feed/jingle-([abc])", self.path)):
+            self.handle_jingle_feed(m.group(1))
+        elif (m := re.fullmatch(r"/media/jingle-([abc])-(\d+)\.wav", self.path)) and (
+            m.group(1), int(m.group(2))
+        ) in JINGLE_EPISODES:
+            self.handle_jingle_media(m.group(1), int(m.group(2)))
         elif self.path == "/media/tone.wav":
             self.handle_tone()
         elif self.path == "/stats":
@@ -210,7 +355,28 @@ class MockHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def handle_tone(self):
-        size = len(TONE_WAV)
+        self.serve_wav(TONE_WAV)
+
+    def handle_jingle_media(self, feed, n):
+        data = jingle_wav(feed, n)
+        # Count full fetches only: a Range request that does not start at
+        # byte 0 is a seek, not another analysis pass.
+        m = re.match(r"bytes=(\d*)-", self.headers.get("Range", ""))
+        if not m or m.group(1) in ("", "0"):
+            with state_lock:
+                state["stats"]["jingle_media"] += 1
+        self.serve_wav(data)
+
+    def handle_jingle_feed(self, feed):
+        body = make_jingle_feed(feed).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/rss+xml")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def serve_wav(self, data):
+        size = len(data)
         start, end = 0, size - 1
         m = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", ""))
         if m and (m.group(1) or m.group(2)):
@@ -233,7 +399,7 @@ class MockHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(end - start + 1))
         self.end_headers()
         try:
-            self.wfile.write(TONE_WAV[start : end + 1])
+            self.wfile.write(data[start : end + 1])
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -285,7 +451,12 @@ class MockHandler(BaseHTTPRequestHandler):
         with state_lock:
             state["dynamic_episode_count"] = 1
             state["repaired_fixed"] = False
-            state["stats"] = {"static_fetched": 0, "static_304": 0, "dynamic_fetched": 0}
+            state["stats"] = {
+                "static_fetched": 0,
+                "static_304": 0,
+                "dynamic_fetched": 0,
+                "jingle_media": 0,
+            }
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
