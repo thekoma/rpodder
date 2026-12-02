@@ -113,3 +113,63 @@ async fn server_info_reports_whether_the_directory_is_public() {
     let (_, info) = private.get("", "/auth/sso/info").await;
     assert_eq!(info["public_directory"], json!(false));
 }
+
+/// `data/episode.json` tries the URLs as given, then normalised: a podcast
+/// and an episode stored as the feed updater stores them are found with a
+/// trailing slash or an upper-case host, the exact URLs still match, and an
+/// unrelated URL is still 404.
+#[tokio::test]
+async fn episode_data_falls_back_to_normalised_urls() {
+    use rpodder_core::repo::{EpisodeRepo, PodcastRepo};
+    use rpodder_core::url::normalize_url;
+
+    let app = TestApp::new().await;
+    let feed = normalize_url("https://feeds.example.com/fallback.xml");
+    let media = normalize_url("https://media.example.com/fallback-1.mp3");
+    let repo = app.repo();
+    let (mut p, _) = PodcastRepo::get_or_create_for_url(&repo, &feed)
+        .await
+        .unwrap();
+    p.title = "Fallback show".to_string();
+    p.description = "A podcast".to_string();
+    p.last_update = Some(chrono::Utc::now());
+    PodcastRepo::update(&repo, &p).await.unwrap();
+    let (mut e, _) = EpisodeRepo::get_or_create_for_url(&repo, p.id, &media)
+        .await
+        .unwrap();
+    e.title = "Fallback episode".to_string();
+    EpisodeRepo::update(&repo, &e).await.unwrap();
+
+    let get = |podcast: &str, url: &str| {
+        let uri = format!(
+            "/api/2/data/episode.json?podcast={}&url={}",
+            urlencoding::encode(podcast),
+            urlencoding::encode(url)
+        );
+        let app = app.clone();
+        async move {
+            let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let (status, _, json) = app.send_full(req).await;
+            (status, json)
+        }
+    };
+    for (podcast, url) in [
+        (feed.clone(), media.clone()),
+        (format!("{feed}/"), format!("{media}/")),
+        (
+            "https://FEEDS.EXAMPLE.COM/fallback.xml".to_string(),
+            "https://MEDIA.example.com/fallback-1.mp3".to_string(),
+        ),
+    ] {
+        let (status, json) = get(&podcast, &url).await;
+        assert_eq!(status, StatusCode::OK, "{podcast} {url}: {json}");
+        assert_eq!(json["title"], "Fallback episode");
+        // The stored URL, and the podcast URL as the caller sent it.
+        assert_eq!(json["url"], media.as_str());
+        assert_eq!(json["podcast_url"], podcast.as_str());
+    }
+    let (status, _) = get(&feed, "https://media.example.com/other.mp3").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = get("https://feeds.example.com/other.xml", &media).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

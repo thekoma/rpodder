@@ -328,6 +328,7 @@ const MIGRATIONS: &[Migration] = migrations![
     "010_analysis_jobs_requested_by",
     "011_fingerprints_last_used",
     "012_analysis_requests_backfill",
+    "013_listening_skips",
 ];
 
 /// Database backend, determined from the connection URL.
@@ -628,6 +629,7 @@ mod tests {
         assert_eq!(sqlite_jobs(&pool, &episodes).await, shifted());
 
         for down in [
+            include_str!("../../../migrations/sqlite/013_listening_skips.down.sql"),
             include_str!("../../../migrations/sqlite/012_analysis_requests_backfill.down.sql"),
             include_str!("../../../migrations/sqlite/011_fingerprints_last_used.down.sql"),
             include_str!("../../../migrations/sqlite/010_analysis_jobs_requested_by.down.sql"),

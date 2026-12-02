@@ -1,18 +1,22 @@
 // Persistent web audio player with gpodder position sync.
 import { browser } from '$app/env';
-import { getPositions, getSegments, probeCopy, uploadEpisodeActions, type CopyProbe, type PlayItem, type Segment, type SegmentsResponse } from './api';
+import { SvelteSet } from 'svelte/reactivity';
+import { getPositions, getSegments, probeCopy, reportSkips, uploadEpisodeActions, type CopyProbe, type PlayItem, type Segment, type SegmentsResponse } from './api';
 import { auth, isAuthError, onSessionEnd, sessionExpired } from './auth.svelte';
 import { localGet, localSet, podcastPositions } from './positions';
 import {
   buildPlayAction,
   chooseSource,
   effectiveTotal,
+  isFinished,
   isoNow,
   localTimestamp,
   isSafeMediaUrl,
   normalizeUrl,
   pickResume,
   remoteAccepted,
+  RESTORE_REWIND_S,
+  restorePlan,
   resumeAt,
   sameUser,
   shouldUpload,
@@ -21,6 +25,7 @@ import {
 import { POLL_MAX_MS, POLL_MS, durationMatches, shouldAskCopy, shouldPoll, visibleSegments } from './segments';
 import { END_SLACK_S, chain as skipChain, decide, eligible as eligibleSeg } from './skipScheduler';
 import { effectivePrefs, loadSkipPrefs } from './skipPrefs.svelte';
+import { reportOnToastChange, secondsByKind, takeReport, type SkipReport } from './skipReport';
 import { WEB_DEVICE_ID, clearWebSettingsCache, ensureWebDevice, getWebSettingsCached } from './webDevice';
 
 export interface PlayerEpisode {
@@ -62,6 +67,11 @@ function reportInterval(): number {
 
 type PlayerError = 'secure-version-failed' | 'load' | null;
 
+// The episode to bring back after a page reload; one entry per account, removed when the player is closed.
+function lastKey(username: string): string {
+  return `rpodder_player_last_${username.toLowerCase()}`;
+}
+
 const VOLUME_KEY = 'rpodder_player_volume';
 
 // The listener's volume, kept in this browser.
@@ -92,7 +102,18 @@ class Player {
   // The most recent automatic or offered skip; kept after the toast goes so Undo stays reachable.
   lastSkip = $state<{ chain: Segment[]; from: number; wasPlaying: boolean } | null>(null);
   skipOffer = $state<Segment | null>(null);
-  toast = $state<{ id: number; chain: Segment[]; finished: boolean } | null>(null);
+  toast = $state<{ id: number; chain: Segment[]; finished: boolean; report: SkipReport | null } | null>(null);
+  /** Cuts the player skipped itself in this play, in order. */
+  skippedIds = $state<string[]>([]);
+  /** Ids not to auto-skip again in this play: skipped, undone, replayed or played anyway. */
+  disarmed = new SvelteSet<string>();
+  /**
+   * After a restore: the position the playhead was put back to. Cuts that end before it were skipped
+   * before the reload and are drawn as skipped. A listener seek before it lowers it to the target.
+   */
+  restoredAt = $state<number | null>(null);
+  /** From the start of a load until its start position is known (at most POSITIONING_TIMEOUT_MS). */
+  loading = $state(false);
   rate = $state(1);
   volume = $state(initialVolume.volume);
   muted = $state(initialVolume.muted);
@@ -130,11 +151,13 @@ class Player {
   #probe: Promise<CopyProbe | null> | null = null;
   // Skipping: ids not to auto-skip again in this playback, the previous tick's position, and
   // flags that tell an automatic jump from a listener's seek.
-  #disarmed = new Set<string>();
   #prevPos = 0;
   #userSeekPending = false;
   #justPositioned = false;
   #toastId = 0;
+  // A restored episode waits paused: its stored position stays as it is until the first real play.
+  #restoredIdle = false;
+  #restoreTried = false;
   #src: string | null = null;
   #upgraded = false;
   #ready = false;
@@ -186,6 +209,7 @@ class Player {
     a.addEventListener('play', () => { if (current()) this.playing = true; });
     a.addEventListener('playing', () => {
       if (!current()) return;
+      this.#restoredIdle = false;
       this.playing = true;
       this.#channel?.postMessage({ type: 'playing', tab: TAB_ID });
       if (!this.#ready || this.#positioning) return;
@@ -217,11 +241,13 @@ class Player {
     });
 
     window.addEventListener('pagehide', () => {
+      this.#flushReport();
       if (!this.#ready) return;
       this.#saveLocal();
       void this.#endSegment();
     });
     document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') this.#flushReport();
       if (document.visibilityState !== 'hidden' || !this.#ready) return;
       this.#saveLocal();
       if (this.#segment) void this.#upload(this.#segment.started, Math.floor(a.currentTime));
@@ -270,13 +296,33 @@ class Player {
     this.copyUnanswered = false;
     this.#probe = null;
     this.mediaDuration = 0;
-    this.#disarmed = new Set();
+    this.disarmed.clear();
+    this.skippedIds = [];
     this.#prevPos = 0;
     this.#userSeekPending = false;
     this.#justPositioned = false;
     this.lastSkip = null;
     this.skipOffer = null;
-    this.toast = null;
+    // A reset follows a change of account, a session end or a stale load: the cookie may no longer
+    // be this user's, so that toast's report is dropped, never sent. #load (an episode change by the
+    // same user) and close() flush it before they get here.
+    this.#setToast(null, { drop: true });
+  }
+
+  // Every change of the toast goes through here, so its skip report is sent once, when the toast
+  // is replaced or closed without Undo.
+  #setToast(next: Player['toast'], opts?: { drop?: boolean }) {
+    const send = reportOnToastChange(this.toast, !!opts?.drop);
+    this.toast = next;
+    if (send) void reportSkips(send);
+  }
+
+  // Sends the pending report now (the page is hiding, an episode is closing) and keeps the toast.
+  // shortcut: a skip whose Undo comes after the tab was shown again was already counted.
+  #flushReport() {
+    const { toast, send } = takeReport(this.toast);
+    this.toast = toast;
+    if (send) void reportSkips(send);
   }
 
   #handleEnded(endSeconds: number) {
@@ -312,7 +358,7 @@ class Player {
       justPositioned: this.#justPositioned,
       durationS: this.duration,
       prefs,
-      disarmed: this.#disarmed,
+      disarmed: this.disarmed,
     });
     this.#userSeekPending = false;
     this.#prevPos = now;
@@ -335,10 +381,14 @@ class Player {
     const wasPlaying = !(this.#audio?.paused ?? true);
     const moved = finishes ? this.#finishFromSkip(from) : this.#autoSkipTo(to);
     if (!moved) return;
-    for (const s of ch) this.#disarmed.add(s.id);
+    for (const s of ch) this.disarmed.add(s.id);
+    this.skippedIds = [...new Set([...this.skippedIds, ...ch.map(s => s.id)])];
     this.lastSkip = { chain: ch, from, wasPlaying };
     this.skipOffer = null;
-    this.toast = { id: ++this.#toastId, chain: ch, finished: finishes };
+    const ep = this.episode;
+    const skipped = secondsByKind(ch, from, finishes ? this.duration : to);
+    const report = ep && skipped.length > 0 ? { podcast: ep.podcastUrl, episode: ep.url, skipped } : null;
+    this.#setToast({ id: ++this.#toastId, chain: ch, finished: finishes, report });
     const a = this.#audio;
     try {
       navigator.mediaSession?.setPositionState?.({
@@ -403,7 +453,7 @@ class Player {
   }
 
   dismissToast(): void {
-    this.toast = null;
+    this.#setToast(null);
   }
 
   /** Undo the last skip: back to where it started. The chain stays disarmed. */
@@ -413,7 +463,10 @@ class Player {
     if (!a || !last) return;
     // After a finishing skip the element has ended; only restart it if it was playing then.
     const restart = a.ended && last.wasPlaying;
-    this.toast = null;
+    // shortcut: an Undo from the popover after the toast closed does not uncount the skip.
+    this.#setToast(null, { drop: true });
+    const undone = new Set(last.chain.map(s => s.id));
+    this.skippedIds = this.skippedIds.filter(id => !undone.has(id));
     this.seek(last.chain[0].start_ms / 1000);
     if (restart) a.play().catch(() => { /* autoplay blocked */ });
   }
@@ -431,7 +484,8 @@ class Player {
 
   /** Play a segment that would have been skipped. */
   playAnyway(seg: Segment): void {
-    this.#disarmed.add(seg.id);
+    this.disarmed.add(seg.id);
+    this.skippedIds = this.skippedIds.filter(id => id !== seg.id);
     if (this.skipOffer?.id === seg.id) this.skipOffer = null;
     this.seek(seg.start_ms / 1000);
   }
@@ -591,6 +645,8 @@ class Player {
     const ep = this.episode;
     const u = this.#username;
     if (!a || !ep || !u || !this.#ready || this.#positioning) return;
+    // A restored episode that was never played keeps its stored position (no rewind on every reload).
+    if (position === undefined && this.#restoredIdle) return;
     const pos = Math.floor(position ?? a.currentTime);
     const prev = this.recent[normalizeUrl(ep.url)] ?? localGet(u, ep.url);
     const known: KnownPosition = {
@@ -731,9 +787,8 @@ class Player {
     }
   }
 
-  async play(username: string, ep: PlayerEpisode): Promise<void> {
-    if (!browser) return;
-    if (!isSafeMediaUrl(ep.url)) { this.error = 'load'; return; }
+  // The account the player works for; a different one starts from a clean player.
+  #adoptUser(username: string) {
     if (!sameUser(username, this.#username)) {
       this.reset();
       this.#username = username;
@@ -742,14 +797,80 @@ class Player {
       this.recent = {};
       this.#recentOwner = username;
     }
+  }
+
+  async play(username: string, ep: PlayerEpisode): Promise<void> {
+    if (!browser) return;
+    if (!isSafeMediaUrl(ep.url)) { this.error = 'load'; return; }
+    this.#adoptUser(username);
     // Same episode: toggle, unless its load failed (then retry).
     if (this.episode && !this.error && normalizeUrl(ep.url) === normalizeUrl(this.episode.url)) {
       this.toggle();
       return;
     }
+    await this.#load(username, ep, { autoplay: true });
+  }
+
+  /**
+   * Brings the episode of the last session back after a page reload: paused, a few seconds before
+   * where it stopped. Runs at most once per page load, and only when nothing is loaded.
+   */
+  restore(username: string): void {
+    if (!browser || this.#restoreTried) return;
+    this.#restoreTried = true;
+    if (this.episode) return;
+    let raw: string | null = null;
+    let url: unknown = null;
+    try {
+      raw = localStorage.getItem(lastKey(username));
+      url = raw ? JSON.parse(raw)?.url : null;
+    } catch {
+      // unreadable storage or a corrupt entry: nothing to restore
+    }
+    const plan = restorePlan(raw, typeof url === 'string' ? localGet(username, url) : null);
+    if (!plan) return;
+    this.#adoptUser(username);
+    void this.#load(username, plan.ep, { autoplay: false, at: plan.at });
+  }
+
+  #clearLast() {
+    const u = this.#username;
+    if (!u) return;
+    try {
+      localStorage.removeItem(lastKey(u));
+    } catch {
+      // ignore
+    }
+  }
+
+  // The start of a load, once its position is known. A restore rewinds a little, remembers where
+  // the playhead was put (so the cuts before it show as skipped) and drops a finished episode.
+  // Returns the position the listener left at, or null when the restore ended in a reset.
+  #begin(ep: PlayerEpisode, pos: KnownPosition | null, autoplay: boolean): number | null {
+    const duration = ep.duration ?? null;
+    if (autoplay) {
+      const target = resumeAt(pos, duration);
+      this.#startAt(target);
+      return target;
+    }
+    if (isFinished(pos, duration)) {
+      this.#clearLast();
+      this.reset();
+      return null;
+    }
+    const target = resumeAt(pos, duration);
+    const start = Math.max(0, target - RESTORE_REWIND_S);
+    this.restoredAt = start > 0 ? start : null;
+    this.#startAt(start);
+    return target;
+  }
+
+  async #load(username: string, ep: PlayerEpisode, opts: { autoplay: boolean; at?: number }): Promise<void> {
     const gen = ++this.#gen;
     const a = this.#ensureAudio();
 
+    // Switching episodes as the same user still counts the old toast's skip.
+    this.#flushReport();
     if (this.episode && this.#ready && !this.#positioning) {
       this.#saveLocal();
       void this.#endSegment();
@@ -760,8 +881,16 @@ class Player {
     this.#seekBurstUntil = 0;
     this.#ready = false;
     this.#pendingStart = null;
+    this.#restoredIdle = !opts.autoplay;
+    this.restoredAt = null;
+    this.loading = true;
 
     this.episode = ep;
+    try {
+      localStorage.setItem(lastKey(username), JSON.stringify(ep));
+    } catch {
+      // ignore
+    }
     void loadSkipPrefs(username);
     this.#clearAnalysis();
     const ag = this.#analysisGen;
@@ -769,22 +898,22 @@ class Player {
     void this.#refreshAnalysis(ag, ep, true);
     this.error = null;
     this.playing = false;
-    this.position = 0;
+    this.position = opts.autoplay ? 0 : Math.max(0, (opts.at ?? 0) - RESTORE_REWIND_S);
     this.duration = ep.duration ?? 0;
     this.#lastUploaded = null;
     this.#remoteKnown = false;
     this.#setMediaMetadata(ep);
 
     // Start playback synchronously, inside the user gesture (WebKit), muted until the
-    // resume position is known and applied.
+    // resume position is known and applied. A restore only loads, and waits for a press on Play.
     const { src, upgraded } = chooseSource(location.protocol, ep.url);
     this.#upgraded = upgraded;
     this.#positioning = true;
-    this.#mute();
+    if (opts.autoplay) this.#mute();
     a.src = src;
     this.#src = a.src;
     a.playbackRate = this.rate;
-    a.play().catch(() => { /* autoplay blocked or superseded: stay paused */ });
+    if (opts.autoplay) a.play().catch(() => { /* autoplay blocked or superseded: stay paused */ });
 
     // The reads may be slow (cold server): wait at most POSITIONING_TIMEOUT_MS muted, then resume
     // from the local position with uploads blocked, and let the reads finish in the background.
@@ -799,13 +928,13 @@ class Player {
     if (first !== 'timeout') {
       this.#remoteKnown = first.remoteKnown;
       if (first.remoteKnown) this.#lastRemoteRead = Date.now();
-      this.#startAt(resumeAt(pickResume(first.positions.get(key), this.recent[key]), ep.duration ?? null));
+      this.#begin(ep, pickResume(first.positions.get(key), this.recent[key]), opts.autoplay);
       return;
     }
 
     const resumedFrom = this.#localKnown(ep);
-    const start = resumeAt(resumedFrom, ep.duration ?? null);
-    this.#startAt(start);
+    const start = this.#begin(ep, resumedFrom, opts.autoplay);
+    if (start === null) return;
     const late = await lookup;
     if (late === 'stale' || this.#stale(gen) || !late.remoteKnown) return;
     if (remoteAccepted(late.positions.get(key), resumedFrom, start, this.#mediaDuration(ep))) {
@@ -816,6 +945,7 @@ class Player {
   }
 
   #startAt(start: number) {
+    this.loading = false;
     this.#pendingStart = start;
     this.position = start;
     this.#finishPositioning();
@@ -827,6 +957,7 @@ class Player {
     if (!a.paused) { a.pause(); return; }
     if (this.#positioning) {
       // still resolving the start position: just (re)start, muted until it is applied
+      this.#mute();
       a.play().catch(() => { /* autoplay blocked */ });
       return;
     }
@@ -880,9 +1011,20 @@ class Player {
 
   seek(seconds: number): void {
     const a = this.#audio;
-    if (!a || !this.#ready || this.#positioning) return;
+    if (!a) return;
+    if (!this.#ready && this.#positioning && this.#pendingStart !== null) {
+      // A restore waiting for metadata: the start moves, nothing is saved.
+      const known = Number.isFinite(this.duration) && this.duration > 0 ? this.duration : Infinity;
+      const t = Math.max(0, Math.min(seconds, known));
+      this.#pendingStart = t;
+      this.position = t;
+      if (this.restoredAt !== null && t < this.restoredAt) this.restoredAt = t;
+      return;
+    }
+    if (!this.#ready || this.#positioning) return;
     const max = Number.isFinite(a.duration) ? a.duration : Infinity;
     const target = Math.max(0, Math.min(seconds, max));
+    if (this.restoredAt !== null && target < this.restoredAt) this.restoredAt = target;
     this.#userSeekPending = true;
     this.#justPositioned = false;
     this.#beginSeekBurst(target);
@@ -932,6 +1074,8 @@ class Player {
 
   async close(opts?: { timeoutMs?: number }): Promise<void> {
     const timeoutMs = opts?.timeoutMs ?? 3000;
+    this.#flushReport();
+    this.#clearLast();
     let pending: Promise<void> = Promise.resolve();
     if (this.episode && this.#ready && !this.#positioning) {
       this.#saveLocal();
@@ -952,6 +1096,9 @@ class Player {
     this.#pendingStart = null;
     this.#positioning = false;
     this.#segment = null;
+    this.#restoredIdle = false;
+    this.restoredAt = null;
+    this.loading = false;
     this.#restoreVolume();
     const a = this.#audio;
     if (a) {

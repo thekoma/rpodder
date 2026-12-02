@@ -495,56 +495,77 @@ async fn episode_analysis(
 // GET /api/2/data/episode.json?podcast=X&url=Y
 // ---------------------------------------------------------------------------
 
+/// Title, stored URL, description, link, release date, duration, file size
+/// and media type of an episode, as `episode_data` reads them.
+type EpRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+);
+
+/// The episode of `podcast_id` stored under exactly `url` in `episode_urls`.
+async fn episode_row(
+    state: &AppState,
+    podcast_id: uuid::Uuid,
+    url: &str,
+) -> Result<Option<EpRow>, StatusCode> {
+    match &*state.db {
+        Db::Postgres(pool) => sqlx::query_as(
+            "SELECT e.title, eu.url, e.description, e.link, e.released::text, e.duration, e.filesize, e.mimetype
+             FROM episodes e
+             JOIN episode_urls eu ON eu.episode_id = e.id
+             WHERE eu.url = $1 AND e.podcast_id = $2",
+        )
+        .bind(url)
+        .bind(podcast_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+        Db::Sqlite(pool) => sqlx::query_as(
+            "SELECT e.title, eu.url, e.description, e.link, e.released, e.duration, e.filesize, e.mimetype
+             FROM episodes e
+             JOIN episode_urls eu ON eu.episode_id = e.id
+             WHERE eu.url = ? AND e.podcast_id = ?",
+        )
+        .bind(url)
+        .bind(podcast_id.to_string())
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// GET /api/2/data/episode.json?podcast=<feed url>&url=<episode url>
+///
+/// Both URLs are tried as given first, exactly as before, and only on a miss
+/// in their normalised form (the form the feed updater stores): a trailing
+/// slash, an empty fragment or an upper-case host still finds the episode.
 pub async fn episode_data(
     State(state): State<AppState>,
     Query(params): Query<EpisodeDataQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let podcast = with_repo!(state, |repo| {
+    let found = with_repo!(state, |repo| {
         PodcastRepo::find_by_url(&repo, &params.podcast).await
     })
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .ok_or(StatusCode::NOT_FOUND)?;
-
-    // Find episode by URL in episode_urls table
-    type EpRow = (
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-        Option<String>,
-    );
-    let episode: Option<EpRow> = match &*state.db {
-        Db::Postgres(pool) => {
-            sqlx::query_as(
-                "SELECT e.title, eu.url, e.description, e.link, e.released::text, e.duration, e.filesize, e.mimetype
-                 FROM episodes e
-                 JOIN episode_urls eu ON eu.episode_id = e.id
-                 WHERE eu.url = $1 AND e.podcast_id = $2",
-            )
-            .bind(&params.url)
-            .bind(podcast.id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        }
-        Db::Sqlite(pool) => {
-            sqlx::query_as(
-                "SELECT e.title, eu.url, e.description, e.link, e.released, e.duration, e.filesize, e.mimetype
-                 FROM episodes e
-                 JOIN episode_urls eu ON eu.episode_id = e.id
-                 WHERE eu.url = ? AND e.podcast_id = ?",
-            )
-            .bind(&params.url)
-            .bind(podcast.id.to_string())
-            .fetch_optional(pool)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        }
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let podcast = match found {
+        Some(podcast) => podcast,
+        None => with_repo!(state, |repo| {
+            PodcastRepo::find_by_url(&repo, &normalize_url(&params.podcast)).await
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?,
     };
 
+    let episode = match episode_row(&state, podcast.id, &params.url).await? {
+        Some(row) => Some(row),
+        None => episode_row(&state, podcast.id, &normalize_url(&params.url)).await?,
+    };
     let (title, url, description, _link, released, duration, filesize, mimetype) =
         episode.ok_or(StatusCode::NOT_FOUND)?;
 

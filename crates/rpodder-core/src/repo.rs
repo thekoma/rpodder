@@ -734,3 +734,20 @@ pub trait CopyRepo: Send + Sync {
         episode_id: Uuid,
     ) -> impl std::future::Future<Output = Result<Option<i64>>> + Send;
 }
+
+// ---------------------------------------------------------------------------
+// Listening (docs/specs/player-phase-a.md; phase D adds the reads)
+// ---------------------------------------------------------------------------
+
+pub trait ListeningRepo: Send + Sync {
+    /// Adds each (kind, seconds) to the user's counter for the podcast and UTC day; each entry
+    /// adds 1 to that counter's `skips`. All entries in one transaction. The handler passes
+    /// distinct kinds; a repeated kind would simply be applied twice.
+    fn add_skips(
+        &self,
+        user_id: Uuid,
+        podcast_id: Uuid,
+        day: chrono::NaiveDate,
+        skips: &[(SegmentKind, i64)],
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+}

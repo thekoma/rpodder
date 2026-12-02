@@ -1,62 +1,58 @@
 <script lang="ts">
+  import { browser } from '$app/env';
   import {
-    Play, Pause, RotateCcw, RotateCw, X, ChevronDown, Download, CircleAlert, Volume1, Volume2, VolumeX,
+    Play, Pause, RotateCcw, RotateCw, X, ChevronDown, Download, CircleAlert, Volume1, Volume2, VolumeX, PanelRight,
   } from '@lucide/svelte';
   import { auth } from '#lib/auth.svelte.js';
   import { player } from '#lib/player.svelte.js';
   import { isSafeMediaUrl } from '#lib/playerLogic.js';
   import { formatClock } from '#lib/format.js';
-  import {
-    durationMatches, markerBoxes, segmentAt, statusLabel, statusLed, summary, visibleSegments,
-  } from '#lib/segments.js';
+  import { durationMatches, statusLabel, statusLed } from '#lib/segments.js';
+  import { spaceToggles } from '#lib/seekBar.js';
+  import { nowPlaying, setNowPlayingOpen } from '#lib/nowPlaying.svelte.js';
   import Cover from './Cover.svelte';
+  import SeekBar from './SeekBar.svelte';
+  import CutsList from './CutsList.svelte';
+  import EpisodeDetails from './EpisodeDetails.svelte';
   import SkipPopover from './SkipPopover.svelte';
   import { effectivePrefs } from '#lib/skipPrefs.svelte.js';
   import { eligible } from '#lib/skipScheduler.js';
 
   const RATES = [1, 1.25, 1.5, 2];
 
-  let dragging = $state(false);
-  let dragValue = $state(0);
   let expanded = $state(false);
-  let shown = $derived(dragging ? dragValue : player.position);
-  let remaining = $derived(Math.max(0, player.duration - shown));
-  let percent = $derived(player.duration > 0 ? Math.min(100, (shown / player.duration) * 100) : 0);
+  let remaining = $derived(Math.max(0, player.duration - player.position));
 
-  let segs = $derived(visibleSegments(player.analysis, player.mediaDuration));
-  // The sliders' max is player.duration, so the markers line up with the thumb.
-  let boxes = $derived(markerBoxes(segs, player.duration));
   let durOk = $derived(durationMatches(player.mediaDuration, player.analysis?.analysed_duration_ms ?? null));
   let label = $derived(statusLabel(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
   let led = $derived(statusLed(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
-  let segSummary = $derived(summary(segs));
-  // Same order as `boxes`: segments that will not be skipped are drawn as outlines.
-  let off = $derived(segs.map(s => !eligible(s, effectivePrefs())));
   // A stale offer disappears as soon as the preferences make it ineligible.
   let offer = $derived(player.skipOffer && eligible(player.skipOffer, effectivePrefs()) ? player.skipOffer : null);
   let offerLabel = $derived(offer ? `Skip ${offer.kind === 'unknown' ? 'segment' : offer.kind}` : '');
-  let valueText = $derived.by(() => {
-    const seg = segmentAt(segs, shown);
-    const where = seg
-      ? seg.kind === 'unknown' ? ', in marked segment' : `, in ${seg.kind}`
-      : '';
-    return formatClock(shown) + where;
-  });
 
   // Collapse the sheet whenever the player goes away.
   $effect(() => {
     if (!player.episode) expanded = false;
   });
 
-  function onInput(e: Event) {
-    dragging = true;
-    dragValue = Number((e.currentTarget as HTMLInputElement).value);
-  }
+  // From 1024 px the docked panel takes over from the sheet, so growing past it closes the sheet.
+  let large = $state(false);
+  $effect(() => {
+    if (!browser) return;
+    const mq = matchMedia('(min-width: 1024px)');
+    large = mq.matches;
+    const on = () => {
+      large = mq.matches;
+      if (large) expanded = false;
+    };
+    mq.addEventListener('change', on);
+    return () => mq.removeEventListener('change', on);
+  });
 
-  function onChange(e: Event) {
-    const v = Number((e.currentTarget as HTMLInputElement).value);
-    dragging = false;
-    player.seek(v);
+  // From lg the toggle opens the side panel; between md and lg it opens the sheet.
+  function togglePanel() {
+    if (large) setNowPlayingOpen(!nowPlaying.open);
+    else expanded = true;
   }
 
   let silent = $derived(player.muted || player.volume === 0);
@@ -73,6 +69,15 @@
 
   function onKey(e: KeyboardEvent) {
     if (!e.defaultPrevented && expanded && e.key === 'Escape') expanded = false;
+    // Space resumes or pauses only when nothing has focus: a focused control keeps its own Space.
+    if (player.episode && !player.error && spaceToggles({
+      key: e.key, repeat: e.repeat, isComposing: e.isComposing, ctrlKey: e.ctrlKey, metaKey: e.metaKey,
+      altKey: e.altKey, shiftKey: e.shiftKey,
+      targetIsPage: e.target === document.body || e.target === document.documentElement,
+    })) {
+      e.preventDefault();
+      player.toggle();
+    }
   }
 
   function errorText(code: string): string {
@@ -95,13 +100,7 @@
     class="fixed inset-x-0 z-40 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] md:bottom-0 bg-panel border-t border-rule shadow-[var(--shadow)]">
     <!-- The analysis state in words, for screen readers; sighted users get the LED on the skip button. -->
     <span class="sr-only" aria-live="polite">{label?.text ?? ''}</span>
-    <!-- Progress rule -->
-    <div class="h-[3px] bg-rule relative" aria-hidden="true">
-      {#each boxes as b, i}
-        <div class="absolute inset-y-0 seg seg-{b.kind}" class:seg-off={off[i]} style="left:{b.left}%;width:{b.width}%"></div>
-      {/each}
-      <div class="h-full bg-red relative transition-[width] duration-200 ease-out" style="width: {percent}%"></div>
-    </div>
+    <SeekBar variant="bar" />
 
     <div class="max-w-6xl mx-auto px-3 md:px-4 h-16 md:h-[4.5rem] flex items-center gap-3 md:gap-4">
       <!-- Episode: tapping opens the full sheet on phones -->
@@ -117,7 +116,7 @@
           <span class="block text-xs text-ink-2 truncate">{ep.podcastTitle}</span>
         </span>
       </button>
-      <div class="hidden md:flex items-center gap-3 min-w-0 w-72 shrink-0">
+      <div class="hidden md:flex items-center gap-3 min-w-0 flex-1">
         <Cover src={ep.imageUrl} title={ep.podcastTitle} size="sm" />
         <div class="min-w-0">
           <p class="text-sm font-semibold truncate" title={ep.title}>{ep.title}</p>
@@ -152,54 +151,44 @@
           {#if offer}
             <button onclick={() => player.skipOffered()} class="hidden md:inline-flex btn btn-primary btn-sm min-w-6 min-h-6">{offerLabel}</button>
           {/if}
+          <span class="hidden md:inline text-xs text-ink-2 data whitespace-nowrap">
+            {formatClock(player.position)}{player.duration > 0 ? ` / ${formatClock(player.duration)}` : ''}
+          </span>
         </div>
 
-        <div class="hidden md:flex items-center gap-3 flex-1 min-w-0">
-          <span class="text-xs text-ink-2 data w-14 text-right">{formatClock(shown)}</span>
-          <div class="relative flex-1 min-w-0">
-            <input type="range" min="0" max={Math.max(1, Math.floor(player.duration))} step="1"
-              value={Math.floor(shown)} oninput={onInput} onchange={onChange}
-              aria-label="Seek" disabled={player.duration <= 0}
-              aria-valuetext={valueText}
-              aria-describedby={segSummary ? 'seg-summary-desktop' : undefined}
-              class="w-full cursor-pointer disabled:cursor-default" />
-            <div class="seg-rail relative h-1.5 mt-1 mx-2" aria-hidden="true">
-              {#each boxes as b, i}
-                <div class="absolute inset-y-0 seg seg-{b.kind}" class:seg-off={off[i]} style="left:{b.left}%;width:{b.width}%"></div>
-              {/each}
-            </div>
-            {#if segSummary}<span id="seg-summary-desktop" class="sr-only">{segSummary}</span>{/if}
-          </div>
-          <span class="text-xs text-ink-2 data w-16">-{formatClock(remaining)}</span>
+        <div class="hidden md:flex items-center gap-2 shrink-0">
           <button onclick={nextRate} title="Playback speed" aria-label="Playback speed {player.rate}×"
             class="btn btn-secondary btn-sm data w-14">{player.rate}×</button>
-          <span class="hidden md:inline-flex"><SkipPopover suffix="desktop" /></span>
-          <div class="flex items-center gap-1">
-            <button onclick={() => player.toggleMute()} aria-label={volumeLabel} title={volumeLabel}
-              class="btn btn-quiet btn-icon">
-              {#if silent}<VolumeX class="w-5 h-5" />{:else if player.volume < 0.5}<Volume1 class="w-5 h-5" />{:else}<Volume2 class="w-5 h-5" />{/if}
-            </button>
-            {#if player.volumeAdjustable}
-              <input type="range" min="0" max="1" step="0.05" value={silent ? 0 : player.volume} oninput={onVolume}
-                aria-label="Volume" class="w-24 cursor-pointer" />
-            {/if}
-          </div>
+          <SkipPopover suffix="desktop" />
+          <button onclick={() => player.toggleMute()} aria-label={volumeLabel} title={volumeLabel}
+            class="btn btn-quiet btn-icon">
+            {#if silent}<VolumeX class="w-5 h-5" />{:else if player.volume < 0.5}<Volume1 class="w-5 h-5" />{:else}<Volume2 class="w-5 h-5" />{/if}
+          </button>
+          {#if player.volumeAdjustable}
+            <input type="range" min="0" max="1" step="0.05" value={silent ? 0 : player.volume} oninput={onVolume}
+              aria-label="Volume" class="hidden lg:block w-24 cursor-pointer" />
+          {/if}
         </div>
       {/if}
 
+      <button onclick={togglePanel} aria-label="Now playing" title="Now playing" aria-controls="now-playing-panel"
+        aria-expanded={large ? nowPlaying.open : expanded}
+        class="hidden md:inline-flex btn btn-quiet btn-icon {large && nowPlaying.open ? 'bg-panel-2 text-ink' : ''}">
+        <PanelRight class="w-5 h-5" />
+      </button>
       {#if isSafeMediaUrl(ep.url)}
         <a href={ep.url} download target="_blank" rel="noopener noreferrer" title="Download episode" aria-label="Download episode"
-          class="hidden md:inline-flex btn btn-quiet btn-icon"><Download class="w-5 h-5" /></a>
+          class="hidden lg:inline-flex btn btn-quiet btn-icon"><Download class="w-5 h-5" /></a>
       {/if}
       <button onclick={() => player.close()} aria-label="Close player" title="Close player"
         class="hidden md:inline-flex btn btn-quiet btn-icon"><X class="w-5 h-5" /></button>
     </div>
   </section>
 
-  <!-- Phone: full now-playing sheet -->
+  <!-- Narrow windows: full now-playing sheet -->
   {#if expanded}
     <div role="dialog" aria-modal="true" aria-label="Now playing"
-      class="md:hidden fixed inset-0 z-[60] bg-panel flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sheet-in">
+      class="lg:hidden fixed inset-0 z-[60] bg-panel flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sheet-in">
       <div class="h-14 px-2 flex items-center justify-between border-b border-rule">
         <button onclick={() => { expanded = false; }} aria-label="Close sheet" class="btn btn-quiet btn-icon">
           <ChevronDown class="w-6 h-6" />
@@ -228,22 +217,9 @@
           </div>
         {:else}
           <div class="w-full">
-            <div class="relative w-full">
-              <input type="range" min="0" max={Math.max(1, Math.floor(player.duration))} step="1"
-                value={Math.floor(shown)} oninput={onInput} onchange={onChange}
-                aria-label="Seek" disabled={player.duration <= 0}
-                aria-valuetext={valueText}
-                aria-describedby={segSummary ? 'seg-summary-sheet' : undefined}
-                class="w-full cursor-pointer" />
-              <div class="seg-rail relative h-1.5 mt-1 mx-2" aria-hidden="true">
-                {#each boxes as b, i}
-                  <div class="absolute inset-y-0 seg seg-{b.kind}" class:seg-off={off[i]} style="left:{b.left}%;width:{b.width}%"></div>
-                {/each}
-              </div>
-              {#if segSummary}<span id="seg-summary-sheet" class="sr-only">{segSummary}</span>{/if}
-            </div>
+            <SeekBar variant="sheet" />
             <div class="flex justify-between text-xs text-ink-2 data mt-1">
-              <span>{formatClock(shown)}</span><span>-{formatClock(remaining)}</span>
+              <span>{formatClock(player.position)}</span><span>-{formatClock(remaining)}</span>
             </div>
             {#if offer}
               <div class="flex justify-center mt-2">
@@ -285,31 +261,15 @@
             {/if}
           </div>
         {/if}
+
+        <div class="w-full"><CutsList /></div>
+        <div class="w-full"><EpisodeDetails compact /></div>
       </div>
     </div>
   {/if}
 {/if}
 
 <style>
-  .seg-intro,
-  .seg-outro {
-    background: var(--seg-jingle);
-  }
-  .seg-ad {
-    background: var(--seg-ad);
-  }
-  .seg-rail .seg-ad {
-    background: repeating-linear-gradient(135deg, var(--seg-ad) 0 3px, transparent 3px 6px);
-  }
-  .seg-unknown {
-    outline: 1px solid var(--ink-2);
-  }
-  /* Segments that will not be skipped (disabled kind, unknown, reported or suppressed): outline only. */
-  .seg.seg-off,
-  .seg-rail .seg.seg-off {
-    background: none;
-    outline: 1px solid var(--ink-2);
-  }
   .sheet-in {
     animation: sheet-in 220ms cubic-bezier(0.16, 1, 0.3, 1);
   }

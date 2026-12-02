@@ -8,6 +8,7 @@ mod episode_sync;
 mod feed_refresh;
 mod holdings;
 mod opml_export;
+mod skips;
 mod subscription_sync;
 mod web_player;
 

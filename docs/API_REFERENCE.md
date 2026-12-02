@@ -47,7 +47,7 @@ API specification: https://gpoddernet.readthedocs.io/en/latest/api/
 | GET | `/api/2/tags/{count}.json` | Top tags | TODO |
 | GET | `/api/2/tag/{tag}/{count}.json` | Podcasts for a tag | TODO |
 | GET | `/api/2/data/podcast.json` | Podcast metadata | TODO |
-| GET | `/api/2/data/episode.json` | Episode metadata | TODO |
+| GET | `/api/2/data/episode.json` | Episode metadata. Tries the URLs as given, then their normalised form | Done |
 | GET | `/api/2/data/podcast/episodes.json` | Episodes of a podcast; each has a `has_segments` boolean and, for subscribed callers with a session, an `analysis` object (see Recurring segments) | Done |
 | GET | `/suggestions/{count}.{format}` | Podcast suggestions for user | TODO |
 
@@ -97,6 +97,7 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/2/me/segments?podcast={url}&episode={url}` | Segments and analysis status for one episode (authenticated). Optional `duration_ms`, `copy_url` and `copy_bytes` ask for the segments moved onto the client's own copy of the file |
+| POST | `/api/2/me/skips` | Count segments the player skipped: `{"podcast": "…", "episode": "…", "skipped": [{"kind": "ad\|intro\|outro", "seconds": n}]}` (1 to 3 kinds) → `204` (authenticated; `400`, `404`). Counters per user, podcast, UTC day and kind |
 | POST | `/api/2/me/segments/report` | Report a segment as wrongly marked: `{"segment_id": "…"}` → `{"reported": true}` (authenticated, idempotent) |
 | DELETE | `/api/2/me/segments/report` | Withdraw your report, same body → `{"reported": false}` |
 | POST | `/api/2/me/analysis/requests` | Queue an episode (and up to 5 following ones) for analysis: `{"podcast": "…", "episode": "…", "following": 0..5}` → `{"result": "queued\|already\|unsupported", "queued": n, "deferred": null\|{"reason", "resumes_at"}}` (authenticated, subscribed; `400`, `403`, `404`, `429` when 20 requested jobs already wait) |

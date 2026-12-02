@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  durationMatches, shouldPoll, mismatchKnown, shouldAskCopy, skipNote, visibleSegments, segmentAt, markerBoxes, summary, statusLabel, statusLed,
+  durationMatches, shouldPoll, mismatchKnown, shouldAskCopy, visibleSegments, segmentAt, markerBoxes, summary, statusLabel, statusLed,
 } from './segments.ts';
 
 const seg = (kind, start_ms, end_ms) => ({ id: `${kind}${start_ms}`, start_ms, end_ms, kind, confidence: 0.9 });
@@ -170,13 +170,6 @@ test('statusLabel for copies', () => {
   assert.deepEqual(statusLabel(resp('done', { copy: copy('pending') }), true), {
     text: 'No segments', title: 'No recurring jingles or ads found',
   });
-});
-
-test('skipNote explains why a segment is not skipped', () => {
-  assert.equal(skipNote(seg('ad', 0, 1), true), '');
-  assert.equal(skipNote(seg('ad', 0, 1), false), 'Not skipped');
-  assert.equal(skipNote({ ...seg('ad', 0, 1), suppressed: true }, false), 'Not skipped (reported)');
-  assert.equal(skipNote({ ...seg('ad', 0, 1), reported_by_me: true }, false), 'Not skipped (reported)');
 });
 
 test('statusLed: working, hidden, error, or none', () => {

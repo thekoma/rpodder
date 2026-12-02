@@ -17,6 +17,8 @@ import {
   sameUser,
   remoteAccepted,
   heldByUrl,
+  isFinished,
+  restorePlan,
   type KnownPosition,
   type UploadGuard,
 } from './playerLogic.ts';
@@ -181,4 +183,58 @@ test('remoteAccepted: a late remote read must not be newer than where playback r
   assert.equal(remoteAccepted(pos(900, '2026-01-01T11:00:00'), null, 0, null), false, 'resumed from 0, remote has a position');
   assert.equal(remoteAccepted(pos(3590, '2026-01-01T11:00:00', 3600), null, 0, null), true, 'remote finished: same restart point');
   assert.equal(remoteAccepted(pos(100, '2026-01-01T11:00:00'), local, 100.7, null), true, 'same position');
+});
+
+const kp = (position, total) => ({ position, total, timestamp: '2026-12-02T10:00:00', device: null });
+
+test('isFinished: an unknown total is not finished', () => {
+  assert.equal(isFinished(null, 100), false);
+  assert.equal(isFinished(kp(5000, null), null), false);
+  assert.equal(isFinished(kp(5000, null), 0), false);
+});
+
+test('isFinished: the total comes from the entry, else from the duration', () => {
+  assert.equal(isFinished(kp(971, 1000), null), true);
+  assert.equal(isFinished(kp(900, 1000), 100), false);
+  assert.equal(isFinished(kp(971, null), 1000), true);
+  assert.equal(isFinished(kp(900, null), 1000), false);
+});
+
+test('isFinished: exactly total - 30 is finished', () => {
+  assert.equal(isFinished(kp(970, 1000), null), true);
+  assert.equal(isFinished(kp(969, 1000), null), false);
+});
+
+const entry = (over = {}) => JSON.stringify({
+  url: 'https://cdn.example.com/a.mp3', title: 'Ep', podcastUrl: 'https://example.com/feed', podcastTitle: 'Show',
+  imageUrl: 'https://example.com/i.jpg', duration: 3000, ...over,
+});
+
+test('restorePlan: null for null, non-JSON, a missing field or an unsafe URL', () => {
+  assert.equal(restorePlan(null, null), null);
+  assert.equal(restorePlan('not json', null), null);
+  assert.equal(restorePlan('42', null), null);
+  for (const k of ['url', 'title', 'podcastUrl', 'podcastTitle']) {
+    assert.equal(restorePlan(entry({ [k]: undefined }), null), null);
+    assert.equal(restorePlan(entry({ [k]: 5 }), null), null);
+  }
+  assert.equal(restorePlan(entry({ url: 'javascript:alert(1)' }), null), null);
+  assert.equal(restorePlan(entry({ url: 'file:///etc/passwd' }), null), null);
+});
+
+test('restorePlan: null for a finished entry, with the total from the entry and from the duration', () => {
+  assert.equal(restorePlan(entry(), kp(2980, 3000)), null);
+  assert.equal(restorePlan(entry(), kp(2980, null)), null);
+  assert.equal(restorePlan(entry({ duration: null }), kp(2980, 3000)), null);
+  assert.notEqual(restorePlan(entry(), kp(2900, 3000)), null);
+});
+
+test('restorePlan: at is 0 without an entry, the position otherwise', () => {
+  assert.equal(restorePlan(entry(), null).at, 0);
+  assert.equal(restorePlan(entry(), kp(1234, 3000)).at, 1234);
+  assert.equal(restorePlan(entry(), kp(-4, 3000)).at, 0);
+  const plan = restorePlan(entry(), null);
+  assert.equal(plan.ep.url, 'https://cdn.example.com/a.mp3');
+  assert.equal(plan.ep.duration, 3000);
+  assert.equal(plan.ep.imageUrl, 'https://example.com/i.jpg');
 });

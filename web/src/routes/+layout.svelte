@@ -10,9 +10,11 @@
   import { page } from '$app/state';
   import MiniPlayer from '#lib/components/MiniPlayer.svelte';
   import SkipToast from '#lib/components/SkipToast.svelte';
+  import NowPlayingPanel from '#lib/components/NowPlayingPanel.svelte';
   import Toasts from '#lib/components/Toasts.svelte';
   import ThemeSwitch from '#lib/components/ThemeSwitch.svelte';
   import { player } from '#lib/player.svelte.js';
+  import { nowPlaying } from '#lib/nowPlaying.svelte.js';
   import { localClear } from '#lib/positions.js';
   import { getWebSettings, peekWebSettings } from '#lib/webDevice.js';
 
@@ -32,6 +34,11 @@
   let path = $derived(page.url.pathname);
   let authPage = $derived(['/login', '/register', '/reset-password'].includes(path));
   let hasPlayer = $derived(auth.loggedIn && !!player.episode);
+
+  // Bring back the episode of the last session after a page reload (paused; once per page load).
+  $effect(() => {
+    if (browser && auth.loggedIn && auth.username) player.restore(auth.username);
+  });
 
   // Close the account menu on navigation.
   $effect(() => {
@@ -162,21 +169,25 @@
 
   <Toasts />
 
-  <main class="flex-1 w-full max-w-6xl mx-auto px-4 pt-6 sm:pt-8
-    {auth.loggedIn ? (hasPlayer ? 'pb-44 md:pb-28' : 'pb-24 md:pb-10') : 'pb-10'}">
-    {@render children()}
+  <!-- The docked Now playing panel (from 1024 px) pushes the page content instead of covering it. -->
+  <div class="flex-1 flex flex-col {nowPlaying.open && player.episode ? 'lg:pr-[25rem]' : ''}">
+    <main class="flex-1 w-full max-w-6xl mx-auto px-4 pt-6 sm:pt-8
+      {auth.loggedIn ? (hasPlayer ? 'pb-44 md:pb-28' : 'pb-24 md:pb-10') : 'pb-10'}">
+      {@render children()}
 
-    {#if buildInfo}
-      <footer class="mt-16 pt-4 border-t border-rule text-xs text-ink-3 data flex flex-wrap gap-x-3 gap-y-1">
-        <span>rpodder {buildInfo.version}</span>
-        {#if buildInfo.build_tag !== 'dev'}<span>{buildInfo.build_tag}</span>{/if}
-        {#if buildInfo.build_sha !== 'local' && buildInfo.build_sha !== 'unknown'}<span>{buildInfo.build_sha.substring(0, 7)}</span>{/if}
-        <span>{buildInfo.database}</span>
-      </footer>
-    {/if}
-  </main>
+      {#if buildInfo}
+        <footer class="mt-16 pt-4 border-t border-rule text-xs text-ink-3 data flex flex-wrap gap-x-3 gap-y-1">
+          <span>rpodder {buildInfo.version}</span>
+          {#if buildInfo.build_tag !== 'dev'}<span>{buildInfo.build_tag}</span>{/if}
+          {#if buildInfo.build_sha !== 'local' && buildInfo.build_sha !== 'unknown'}<span>{buildInfo.build_sha.substring(0, 7)}</span>{/if}
+          <span>{buildInfo.database}</span>
+        </footer>
+      {/if}
+    </main>
+  </div>
 
   <MiniPlayer />
+  <NowPlayingPanel />
   <SkipToast />
 
   <!-- Phone tab bar -->

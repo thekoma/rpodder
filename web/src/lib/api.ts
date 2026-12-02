@@ -1,4 +1,5 @@
 // rpodder API client
+import type { SkipReport } from './skipReport';
 
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
@@ -801,5 +802,32 @@ export async function requestAnalysis(podcast: string, episode: string, followin
     return { ok: true, body: await resp.json() };
   } catch {
     return { ok: false, status: 0 };
+  }
+}
+
+// --- Player: skip counters and episode details ---
+
+/**
+ * Reports the seconds skipped in one skip event. Fire and forget: the status is ignored and nothing
+ * is retried. It never calls `sessionExpired` (`request` is plain fetch).
+ */
+export async function reportSkips(r: SkipReport): Promise<void> {
+  try {
+    await request('/api/2/me/skips', { method: 'POST', keepalive: true, body: JSON.stringify(r) });
+  } catch {
+    // shortcut: a failed report is not retried
+  }
+}
+
+export interface EpisodeData { description?: string | null; released?: string | null; duration?: number | null }
+
+/** The episode's description and dates (the mygpo `data/episode.json`); null on any failure. */
+export async function getEpisodeData(podcastUrl: string, episodeUrl: string): Promise<EpisodeData | null> {
+  try {
+    const resp = await request(`/api/2/data/episode.json?podcast=${enc(podcastUrl)}&url=${enc(episodeUrl)}`);
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
   }
 }

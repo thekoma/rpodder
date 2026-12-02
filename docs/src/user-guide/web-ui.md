@@ -61,9 +61,29 @@ Three tabs:
 
 ![The player bar](../assets/screenshots/player.png)
 
-On a podcast's page (signed in), each episode with an audio file has a **play** button. Playback continues in the player bar at the bottom while you browse other pages. The bar shows progress as a red line along its top edge, and has skip back 15 s / forward 30 s, a seek bar, playback speed, volume with a mute button, download and close. The volume is remembered in this browser (on iPhone and iPad only muting is available: iOS doesn't let web pages set the volume).
+On a podcast's page (signed in), each episode with an audio file has a **play** button. Playback continues in the player bar at the bottom while you browse other pages. The bar has skip back 15 s / forward 30 s, playback speed, a mute button, a **Now playing** button and close. From a wide window it also has the volume slider and download. The volume is remembered in this browser (on iPhone and iPad only muting is available: iOS doesn't let web pages set the volume).
 
 On a phone the bar is compact: tap it to open the full **Now playing** screen with large controls.
+
+#### The seek bar
+
+There is one seek bar: the red line along the top edge of the player bar. On a computer it is a thin line that thickens when you hover it, with a round knob. A label above it shows the time under the pointer, and, when the pointer is over a marked segment, what it is and whether it will be skipped ("1:21:59 · Ad, 17 s · will skip"). Click to jump, or drag to scrub. With the bar focused, the arrow keys move 5 seconds, **Page Up** and **Page Down** 60 seconds, and **Home** and **End** go to the start and the end. On a phone the line in the bar is only a progress display; seek in the full Now playing screen, whose bar is larger and always shows its knob.
+
+**Space** plays or pauses when nothing else has the keyboard focus.
+
+#### Cuts stay visible
+
+When the player skips a segment (see [Skipping](#skipping)), its place on the seek bar becomes a gap in the red line, and it stays one for the rest of the listen. After you reload the page, the segments before your position that would have been skipped show as gaps again. Segments that are still to come show their marks: hatched for ads, a solid colour for jingles, outlined when they won't be skipped. Click a gap, or choose **Replay** in the cuts list, to hear what was cut; that segment then counts as kept.
+
+The **Cuts** list shows every segment of the episode with its start time, kind and length, whether it is skipped, will be skipped or kept, a **Replay** or **Play** button, and a flag button, **Don't skip this**. The header shows how many cuts were skipped and how much time that saved. The list is in the Now playing panel and screen; the skip menu keeps only the toggles and **Last skip · Undo**.
+
+#### The Now playing panel
+
+From 1024 px wide, the **Now playing** button in the player bar opens a panel on the right with the episode's cover, title, podcast, date and length, the Cuts list, and the description. The page content moves aside. The panel stays open (or closed) as you left it in this browser, and it doesn't take the keyboard focus or close with Esc: use its close button. On narrower windows the same button, or a tap on the bar on a phone, opens the full screen sheet with the controls, the cuts and the description.
+
+#### After a reload
+
+If you reload the page or close and reopen the tab while an episode is open, the player bar comes back paused with the same episode, 5 seconds before where you were, so you can pick up the thread. Press **Play**, or **Space**, to continue; it never starts by itself. The bar is disabled for a moment while the episode loads. Closing the player, or signing out, forgets the episode. The position is kept in this browser; with position sync on it also comes from your other devices as before.
 
 <div class="screenshot-pair" markdown>
 ![Library on a phone](../assets/screenshots/mobile-library.png)
@@ -99,10 +119,10 @@ Tip: for an old episode, use **Analyse this and the next 5**. An episode is comp
 
 ### Segment markers
 
-When audio analysis is on, the player can show **skip markers for recurring segments**: audio that comes back in episode after episode of the same podcast, such as an intro or outro jingle or a repeated sponsor read. Markers are drawn on the seek bar and along the thin progress line of the compact bar:
+When audio analysis is on, the player can show **skip markers for recurring segments**: audio that comes back in episode after episode of the same podcast, such as an intro or outro jingle or a repeated sponsor read. Markers are drawn on the seek bar:
 
 - **Solid colour**: an intro or outro jingle.
-- **Hatched pattern** (on the seek bar; a solid colour on the thin line): a repeated sponsor read or similar insert.
+- **Hatched pattern**: a repeated sponsor read or similar insert.
 - **Outline only**: a segment that will **not** be skipped: a recurring segment of another kind, a kind you switched off, or one that was reported as wrong (see below).
 
 Markers need a few episodes to learn from, so a podcast shows none until three of its episodes have been analysed. A small light on the skip button (the scissors next to the speed button; on a phone, on the cover in the player bar) tells you where the analysis stands:
@@ -141,14 +161,18 @@ When the publisher inserts different ads per download, the player asks the serve
 Playback jumps over intros, outros and repeated sponsor reads on its own. Two toggles, **Skip jingles** (intros and outros) and **Skip ads** (sponsor reads), are on by default. You find them in the player's skip menu (the scissors button next to the speed button) and in **Settings** under playback; they are saved with your account, so they apply in every browser. Until your settings have loaded, nothing is skipped.
 
 - When playback reaches a marked segment, the player jumps to its end and shows a toast such as **Skipped ad · 0:32 · Undo**. It stays for 8 seconds; hovering it or tabbing to it keeps it open, and Esc dismisses it. **Undo** goes back to where the segment started, and that segment is not skipped again in this listen.
-- After the toast has gone, **Last skip · Undo** stays in the skip menu until the next skip.
-- If you **seek or scrub into a segment** yourself, nothing is skipped. A **Skip ad**, **Skip intro** or **Skip outro** button appears instead, and the menu lists each segment with **Play anyway**.
+- After the toast has gone, **Last skip · Undo** stays in the skip menu until the next skip. The skipped segment stays visible as a gap in the seek bar.
+- If you **seek or scrub into a segment** yourself, nothing is skipped. A **Skip ad**, **Skip intro** or **Skip outro** button appears instead, and the Cuts list has **Play** on each segment.
 - An outro that runs to the end of the episode finishes the episode: the toast says **Skipped outro · Episode finished**, and the listen is recorded as finished. Undo returns to the start of the outro.
 - Nothing is skipped when the file you are playing differs from the one that was analysed (the indicator shows **Markers hidden**), and segments of unknown kind are never skipped.
 
+#### Counting skips
+
+When a skip toast closes without **Undo**, the player tells the server how many seconds of ads, intros or outros it skipped. The server adds them up per day and podcast, for your own listening statistics, which are coming. Nobody else sees them, and they are deleted with your account.
+
 #### Reporting a wrong segment
 
-If a segment is marked wrongly, open the skip menu and choose **Don't skip this** on its row. Ads found only in your copy (see above) have no **Don't skip this**: they exist for your copy only, so there is nothing to report. **Undo** after a skip, and **Play anyway** in the menu, work as for any segment. It stops being skipped for you straight away, and you can choose **Undo report** to bring it back. When 2 users, or 1 administrator, report the same segment, it is no longer skipped for anyone on this server and the row reads **Not skipped (reported)**. Others never see who reported it.
+If a segment is marked wrongly, open the Cuts list in the Now playing panel or screen and choose the flag button, **Don't skip this**, on its row. Ads found only in your copy (see above) have no **Don't skip this**: they exist for your copy only, so there is nothing to report. **Undo** after a skip, and **Play** in the Cuts list, work as for any segment. It stops being skipped for you straight away, and you can choose **Undo report** to bring it back. When 2 users, or 1 administrator, report the same segment, it is no longer skipped for anyone on this server and the row reads **kept (reported)**. Others never see who reported it.
 
 Your podcast apps are unaffected. Analysed segments of the podcasts you subscribe to are also offered to chapter-aware clients through the [chapters API](../api/episodes.md#segments-and-chapters). The publisher's file is never changed or re-served.
 

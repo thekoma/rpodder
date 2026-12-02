@@ -1,4 +1,5 @@
-// Pure player logic (no imports, erasable TypeScript only so `node --test` can run it).
+// Pure player logic (type-only imports, erasable TypeScript only so `node --test` can run it).
+import type { PlayerEpisode } from './player.svelte';
 
 // Mirror of rpodder_core::url::normalize_url.
 export function normalizeUrl(raw: string): string {
@@ -79,11 +80,52 @@ export function pickResume(
   return remote.timestamp > local.timestamp ? remote : local;
 }
 
+export const RESTORE_REWIND_S = 5;
+
+/**
+ * The finished rule on its own: the total is the entry's, else the duration; finished when it is
+ * known and the position is within 30 s of it. An unknown total is not finished.
+ */
+export function isFinished(pos: KnownPosition | null, duration: number | null): boolean {
+  if (!pos) return false;
+  const total = pos.total ?? duration;
+  return total !== null && total > 0 && pos.position >= total - 30;
+}
+
 export function resumeAt(pos: KnownPosition | null, duration: number | null): number {
   if (!pos) return 0;
-  const total = pos.total ?? duration;
-  if (total !== null && total > 0 && pos.position >= total - 30) return 0;
+  if (isFinished(pos, duration)) return 0;
   return Math.max(0, pos.position);
+}
+
+/**
+ * Parses the last-episode entry and decides whether to restore it. Null when the value is missing,
+ * not JSON, lacks a string url/title/podcastUrl/podcastTitle, has an unsafe media URL, or is
+ * finished. Otherwise the episode and the stored position (0 without an entry).
+ */
+export function restorePlan(raw: string | null, entry: KnownPosition | null): { ep: PlayerEpisode; at: number } | null {
+  if (!raw) return null;
+  let v: unknown;
+  try {
+    v = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!v || typeof v !== 'object') return null;
+  const o = v as Record<string, unknown>;
+  if (typeof o.url !== 'string' || typeof o.title !== 'string'
+    || typeof o.podcastUrl !== 'string' || typeof o.podcastTitle !== 'string') return null;
+  if (!isSafeMediaUrl(o.url)) return null;
+  const ep: PlayerEpisode = {
+    url: o.url,
+    title: o.title,
+    podcastUrl: o.podcastUrl,
+    podcastTitle: o.podcastTitle,
+    imageUrl: typeof o.imageUrl === 'string' ? o.imageUrl : null,
+    duration: typeof o.duration === 'number' && Number.isFinite(o.duration) ? o.duration : null,
+  };
+  if (isFinished(entry, ep.duration ?? null)) return null;
+  return { ep, at: entry ? Math.max(0, entry.position) : 0 };
 }
 
 export function evict<T extends { timestamp: string }>(entries: Record<string, T>, cap: number): Record<string, T> {

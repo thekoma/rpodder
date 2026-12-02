@@ -189,6 +189,31 @@ A value that doesn't parse or is out of range is ignored; it never causes a `400
 | `failed` | Analysis failed, with a `reason` such as `network`, `timeout`, `http_403`, `too_large`, `too_long`, `decode_error` or `forbidden_address` |
 | `unsupported` | Can't be analysed, with a `reason`: `not_audio`, `unsupported_format`, `unsupported_codec`, `empty_audio`, `not_subscribed` (nobody on this server subscribes to the podcast) or `not_in_feed` (the episode is known only from a client's episode action, not from the podcast's feed) |
 
+### Counting skips
+
+```
+POST /api/2/me/skips
+```
+
+Records that the web player skipped segments for this user. The player sends one report when a skip toast closes without **Undo**; the counters feed listening statistics. Requires authentication; there is no username in the path.
+
+```json
+{"podcast": "https://example.com/feed.xml", "episode": "https://example.com/ep12.mp3",
+ "skipped": [{"kind": "ad", "seconds": 15}, {"kind": "intro", "seconds": 8}]}
+```
+
+`podcast` and `episode` are looked up as for `/api/2/me/segments`. `skipped` has 1 to 3 entries, one per kind; `kind` is `ad`, `intro` or `outro` (`unknown` is refused) and `seconds` is a whole number from 1 to 43,200.
+
+| Status | Meaning |
+|--------|---------|
+| `204` | Counted. No body |
+| `400` | The body isn't a JSON object of that shape, `skipped` has 0 or more than 3 entries, a `kind` is unknown or repeated, or `seconds` is out of range |
+| `401` | Not authenticated |
+| `404` | Unknown podcast or episode, or a private feed the user isn't subscribed to |
+| `413` | Body too large |
+
+The server keeps, per user, podcast, UTC day and kind, the sum of `seconds` and a count `skips` of the reports that included that kind. One jump over two ads in a row is one report, so it counts once. The day is the UTC day on which the server received the report. The counters belong to the user, are deleted with the account, and are never shown to others. Analysis doesn't need to be on for the call to be accepted; with analysis off the player never sends it.
+
 ### Copies with different ads
 
 Some hosts insert different ads per download, so the file a client plays can differ in length from the analysed one, and the analysed positions don't apply to it. A client that sees this (its duration differs from `analysed_duration_ms` by more than 2 seconds) asks again with `duration_ms`, and with the final URL of the file it plays as `copy_url` and that URL's `Content-Length` as `copy_bytes`. The server then fetches that copy and aligns it to the analysed one. The `copy` field answers:

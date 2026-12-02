@@ -111,7 +111,7 @@ Get metadata for a specific podcast. If the podcast has no metadata yet, rpodder
 GET /api/2/data/episode.json?podcast={feed_url}&url={episode_url}
 ```
 
-Get metadata for a specific episode.
+Get metadata for a specific episode. The `podcast` and `url` values are tried as given first; when nothing matches, rpodder tries their normalised form (for example without a trailing slash), so a client that kept a slightly different URL still finds the episode.
 
 ## Podcast episodes
 

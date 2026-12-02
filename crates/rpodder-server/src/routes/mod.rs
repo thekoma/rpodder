@@ -15,5 +15,6 @@ pub mod registration;
 pub mod segment_reports;
 pub mod segments;
 pub mod settings;
+pub mod skips;
 pub mod subscriptions;
 pub mod sync;

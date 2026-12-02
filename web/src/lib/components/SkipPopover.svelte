@@ -3,12 +3,10 @@
   import { Scissors } from '@lucide/svelte';
   import { auth } from '#lib/auth.svelte.js';
   import { player } from '#lib/player.svelte.js';
-  import { skipPrefs, setSkipPref, effectivePrefs, loadSkipPrefs } from '#lib/skipPrefs.svelte.js';
-  import { eligible } from '#lib/skipScheduler.js';
-  import { durationMatches, skipNote, statusLabel, statusLed, visibleSegments } from '#lib/segments.js';
-  import { reportSegment, unreportSegment, type Segment } from '#lib/api.js';
-  import { notify, notifyError } from '#lib/toast.svelte.js';
+  import { skipPrefs, setSkipPref, loadSkipPrefs } from '#lib/skipPrefs.svelte.js';
+  import { durationMatches, statusLabel, statusLed } from '#lib/segments.js';
   import { formatClock } from '#lib/format.js';
+  import { kindName } from '#lib/seekBar.js';
 
   // `suffix` keeps ids unique when the popover exists twice (docked bar and phone sheet).
   let { suffix, align = 'right' }: { suffix: string; align?: 'left' | 'right' } = $props();
@@ -19,35 +17,11 @@
   let firstToggle = $state<HTMLInputElement | null>(null);
   let panel = $state<HTMLElement | null>(null);
 
-  let segs = $derived(visibleSegments(player.analysis, player.mediaDuration));
   let durOk = $derived(durationMatches(player.mediaDuration, player.analysis?.analysed_duration_ms ?? null));
   let label = $derived(statusLabel(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
   let led = $derived(statusLed(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
   // The button names the state too, since the LED itself has no words.
   let buttonName = $derived(label ? `Skip settings, ${label.text}` : 'Skip settings');
-
-  const KIND_LABEL: Record<string, string> = { intro: 'Intro', outro: 'Outro', ad: 'Ad', unknown: 'Other' };
-
-  let reporting = $state<string | null>(null);
-
-  function noteFor(s: Segment): string {
-    const n = skipNote(s, eligible(s, effectivePrefs()));
-    return n ? ` · ${n}` : '';
-  }
-
-  async function report(seg: Segment) {
-    if (reporting) return;
-    reporting = seg.id;
-    const undo = !!seg.reported_by_me;
-    const ok = undo ? await unreportSegment(seg.id) : await reportSegment(seg.id);
-    if (ok) {
-      notify(undo ? 'Report withdrawn' : "Thanks, this segment won't be skipped for you");
-      await player.refreshAnalysisNow();
-    } else {
-      notifyError("Couldn't send the report, try again.");
-    }
-    reporting = null;
-  }
 
   async function toggle() {
     open = !open;
@@ -124,26 +98,9 @@
         {@const last = player.lastSkip}
         {@const len = last.chain.reduce((n, s) => n + (s.end_ms - s.start_ms) / 1000, 0)}
         <p class="text-sm flex items-center gap-2 flex-wrap">
-          <span>Last skip: {KIND_LABEL[last.chain[0].kind]} {formatClock(len)}</span>
+          <span>Last skip: {kindName(last.chain[0].kind)} {formatClock(len)}</span>
           <button onclick={() => player.undoSkip()} class="btn btn-secondary btn-sm min-w-6 min-h-6">Undo</button>
         </p>
-      {/if}
-
-      {#if segs.length > 0}
-        <ul class="text-sm divide-y divide-rule border border-rule rounded-[6px]" aria-label="Segments in this episode">
-          {#each segs as s (s.id)}
-            <li class="px-2 py-1.5 flex items-center gap-2 flex-wrap">
-              <span class="data text-xs">{formatClock(s.start_ms / 1000)}–{formatClock(s.end_ms / 1000)}</span>
-              <span class="flex-1 min-w-0">{KIND_LABEL[s.kind]}{noteFor(s)}</span>
-              <button onclick={() => player.playAnyway(s)} class="btn btn-quiet btn-sm min-w-6 min-h-6">Play anyway</button>
-              {#if s.kind !== 'unknown' && s.reportable !== false}
-                <button onclick={() => report(s)} disabled={reporting !== null} class="btn btn-quiet btn-sm min-w-6 min-h-6">
-                  {s.reported_by_me ? 'Undo report' : "Don't skip this"}
-                </button>
-              {/if}
-            </li>
-          {/each}
-        </ul>
       {/if}
     </div>
 </div>

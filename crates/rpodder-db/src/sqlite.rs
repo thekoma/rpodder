@@ -1957,6 +1957,39 @@ impl repo::SessionRepo for SqliteRepo {
     }
 }
 
+impl repo::ListeningRepo for SqliteRepo {
+    async fn add_skips(
+        &self,
+        user_id: Uuid,
+        podcast_id: Uuid,
+        day: chrono::NaiveDate,
+        skips: &[(SegmentKind, i64)],
+    ) -> Result<()> {
+        let err = |e: sqlx::Error| AppError::Internal(e.to_string());
+        let (user, podcast) = (uuid_str(&user_id), uuid_str(&podcast_id));
+        let day = day.format("%Y-%m-%d").to_string();
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        for (kind, seconds) in skips {
+            sqlx::query(
+                "INSERT INTO listening_skips (user_id, podcast_id, day, kind, seconds, skips)
+                 VALUES (?, ?, ?, ?, ?, 1)
+                 ON CONFLICT (user_id, podcast_id, day, kind) DO UPDATE
+                 SET seconds = listening_skips.seconds + excluded.seconds,
+                     skips = listening_skips.skips + 1",
+            )
+            .bind(&user)
+            .bind(&podcast)
+            .bind(&day)
+            .bind(kind.as_str())
+            .bind(seconds)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+        }
+        tx.commit().await.map_err(err)
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct SqliteSessionRow {
     id: String,

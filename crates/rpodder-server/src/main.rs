@@ -485,6 +485,7 @@ fn api_router(state: AppState) -> Router {
         .route("/api/2/me/password", post(routes::admin::change_password))
         .route("/api/2/me/build", get(routes::health::build_info))
         .route("/api/2/me/segments", get(routes::segments::me_segments))
+        .route("/api/2/me/skips", post(routes::skips::report_skips))
         .route(
             "/api/2/me/analysis/requests",
             post(routes::analysis_requests::request_analysis),

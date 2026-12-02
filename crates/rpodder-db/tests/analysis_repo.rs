@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use rpodder_core::error::AppError;
 use rpodder_core::repo::{
-    AnalysisRepo, CopyRepo, DeviceRepo, EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo,
-    UserRepo,
+    AnalysisRepo, CopyRepo, DeviceRepo, EpisodeRepo, ListeningRepo, PodcastRepo, SegmentRepo,
+    SubscriptionRepo, UserRepo,
 };
 use rpodder_core::types::*;
 use rpodder_db::Db;
@@ -162,6 +162,7 @@ trait Repo:
     + UserRepo
     + DeviceRepo
     + SubscriptionRepo
+    + ListeningRepo
     + Raw
 {
 }
@@ -175,6 +176,7 @@ impl<T> Repo for T where
         + UserRepo
         + DeviceRepo
         + SubscriptionRepo
+        + ListeningRepo
         + Raw
 {
 }
@@ -297,6 +299,7 @@ both!(
     list_for_podcast_breaks_ties_by_created_at,
     migrations_down_then_up_on_existing_rows,
     matches_for_returns_other_start,
+    listening_add_skips_upserts,
 );
 
 // ---------------------------------------------------------------------------
@@ -3403,4 +3406,52 @@ async fn matches_for_returns_other_start<R: Repo>(r: &R) {
         .find(|m| m.start <= item && item < m.end)
         .unwrap();
     assert_eq!(spot.other_start + (item - spot.start), 7_411);
+}
+
+// ---------------------------------------------------------------------------
+// Listening skips (docs/specs/player-phase-a.md)
+// ---------------------------------------------------------------------------
+
+async fn listening_add_skips_upserts<R: Repo>(r: &R) {
+    let u = user(r, false).await;
+    let p = podcast(r, 1).await;
+    let (d1, d2) = (day(), day().succ_opt().unwrap());
+    r.add_skips(
+        u,
+        p.id,
+        d1,
+        &[(SegmentKind::Ad, 15), (SegmentKind::Intro, 8)],
+    )
+    .await
+    .unwrap();
+    r.add_skips(u, p.id, d1, &[(SegmentKind::Ad, 30)])
+        .await
+        .unwrap();
+    r.add_skips(u, p.id, d2, &[(SegmentKind::Ad, 5)])
+        .await
+        .unwrap();
+
+    // CAST: `skips` is INTEGER, read back as i64 on both backends.
+    let read = |kind: &str, d: NaiveDate, column: &str| {
+        format!(
+            "SELECT CAST({column} AS BIGINT) FROM listening_skips
+             WHERE user_id = '{u}' AND podcast_id = '{}' AND day = '{}' AND kind = '{kind}'",
+            p.id,
+            d.format("%Y-%m-%d")
+        )
+    };
+    // Two calls on the same day add up seconds and skips.
+    assert_eq!(r.count(read("ad", d1, "seconds")).await, 45);
+    assert_eq!(r.count(read("ad", d1, "skips")).await, 2);
+    // Another kind gets its own row.
+    assert_eq!(r.count(read("intro", d1, "seconds")).await, 8);
+    assert_eq!(r.count(read("intro", d1, "skips")).await, 1);
+    // Another day gets its own row.
+    assert_eq!(r.count(read("ad", d2, "seconds")).await, 5);
+    assert_eq!(r.count(read("ad", d2, "skips")).await, 1);
+    assert_eq!(
+        r.count("SELECT COUNT(*) FROM listening_skips".to_string())
+            .await,
+        3
+    );
 }
