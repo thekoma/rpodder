@@ -610,7 +610,7 @@ impl repo::AnalysisRepo for PgRepo {
         postings: &[(i64, i32)],
         claimed_attempts: i32,
         now: DateTime<Utc>,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Option<StoredFingerprint>> {
         let mut tx = self.pool.begin().await.map_err(pg_err)?;
         // Lock the job row: a concurrent purge or reclaim waits for this
         // transaction instead of interleaving with it.
@@ -628,6 +628,18 @@ impl repo::AnalysisRepo for PgRepo {
             tx.rollback().await.map_err(pg_err)?;
             return Ok(None);
         }
+        // The replaced fingerprint takes its matches with it.
+        let old_partners: Vec<(i64,)> = sqlx::query_as(
+            "SELECT m.fp_b FROM fingerprint_matches m
+             JOIN episode_fingerprints f ON f.id = m.fp_a WHERE f.episode_id = $1
+             UNION
+             SELECT m.fp_a FROM fingerprint_matches m
+             JOIN episode_fingerprints f ON f.id = m.fp_b WHERE f.episode_id = $1",
+        )
+        .bind(fp.episode_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(pg_err)?;
         sqlx::query("DELETE FROM episode_fingerprints WHERE episode_id = $1")
             .bind(fp.episode_id)
             .execute(&mut *tx)
@@ -669,7 +681,10 @@ impl repo::AnalysisRepo for PgRepo {
             .map_err(pg_err)?;
         }
         tx.commit().await.map_err(pg_err)?;
-        Ok(Some(fp_id))
+        Ok(Some(StoredFingerprint {
+            id: fp_id,
+            old_partners: old_partners.into_iter().map(|(id,)| id).collect(),
+        }))
     }
 
     async fn fingerprints_for_podcast(&self, podcast_id: Uuid) -> Result<Vec<FingerprintMeta>> {
@@ -1073,10 +1088,12 @@ impl repo::SegmentRepo for PgRepo {
             .await
             .map_err(pg_err)?;
         for s in segments {
-            // A reused id keeps its row, `created_at` and reports.
+            // A reused id keeps its row and reports; `created_at` is the
+            // caller's (moved to now on a relabel, for `since` syncs).
             let updated = sqlx::query(
                 "UPDATE episode_segments
-                 SET start_ms = $1, end_ms = $2, kind = $3, confidence = $4, algo_version = $5
+                 SET start_ms = $1, end_ms = $2, kind = $3, confidence = $4, algo_version = $5,
+                     created_at = $8
                  WHERE id = $6 AND episode_id = $7",
             )
             .bind(s.start_ms)
@@ -1086,6 +1103,7 @@ impl repo::SegmentRepo for PgRepo {
             .bind(s.algo_version)
             .bind(s.id)
             .bind(episode_id)
+            .bind(s.created_at)
             .execute(&mut *tx)
             .await
             .map_err(pg_err)?

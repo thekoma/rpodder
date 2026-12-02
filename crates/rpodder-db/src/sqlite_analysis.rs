@@ -700,7 +700,7 @@ impl repo::AnalysisRepo for SqliteRepo {
         postings: &[(i64, i32)],
         claimed_attempts: i32,
         now: DateTime<Utc>,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Option<StoredFingerprint>> {
         let episode_s = uuid_str(&fp.episode_id);
         let mut tx = self.pool.begin().await.map_err(sq_err)?;
         let current: Option<(i32,)> = sqlx::query_as(
@@ -716,6 +716,19 @@ impl repo::AnalysisRepo for SqliteRepo {
             tx.rollback().await.map_err(sq_err)?;
             return Ok(None);
         }
+        // The replaced fingerprint takes its matches with it.
+        let old_partners: Vec<(i64,)> = sqlx::query_as(
+            "SELECT m.fp_b FROM fingerprint_matches m
+             JOIN episode_fingerprints f ON f.id = m.fp_a WHERE f.episode_id = ?
+             UNION
+             SELECT m.fp_a FROM fingerprint_matches m
+             JOIN episode_fingerprints f ON f.id = m.fp_b WHERE f.episode_id = ?",
+        )
+        .bind(&episode_s)
+        .bind(&episode_s)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(sq_err)?;
         sqlx::query("DELETE FROM episode_fingerprints WHERE episode_id = ?")
             .bind(&episode_s)
             .execute(&mut *tx)
@@ -755,7 +768,10 @@ impl repo::AnalysisRepo for SqliteRepo {
             .map_err(sq_err)?;
         }
         tx.commit().await.map_err(sq_err)?;
-        Ok(Some(fp_id))
+        Ok(Some(StoredFingerprint {
+            id: fp_id,
+            old_partners: old_partners.into_iter().map(|(id,)| id).collect(),
+        }))
     }
 
     async fn fingerprints_for_podcast(&self, podcast_id: Uuid) -> Result<Vec<FingerprintMeta>> {
@@ -1158,10 +1174,12 @@ impl repo::SegmentRepo for SqliteRepo {
         .await
         .map_err(sq_err)?;
         for s in segments {
-            // A reused id keeps its row, `created_at` and reports.
+            // A reused id keeps its row and reports; `created_at` is the
+            // caller's (moved to now on a relabel, for `since` syncs).
             let updated = sqlx::query(
                 "UPDATE episode_segments
-                 SET start_ms = ?, end_ms = ?, kind = ?, confidence = ?, algo_version = ?
+                 SET start_ms = ?, end_ms = ?, kind = ?, confidence = ?, algo_version = ?,
+                     created_at = ?
                  WHERE id = ? AND episode_id = ?",
             )
             .bind(s.start_ms)
@@ -1169,6 +1187,7 @@ impl repo::SegmentRepo for SqliteRepo {
             .bind(s.kind.as_str())
             .bind(s.confidence)
             .bind(s.algo_version)
+            .bind(ts(s.created_at))
             .bind(uuid_str(&s.id))
             .bind(&episode_s)
             .execute(&mut *tx)

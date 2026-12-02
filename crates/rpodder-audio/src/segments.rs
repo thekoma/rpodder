@@ -334,27 +334,33 @@ fn classify_region(
 
 /// Distinct peer episodes that must carry a region in their middle for [`recurs_out_of_place`].
 const OUT_OF_PLACE_PEERS_MIN: usize = 2;
-/// ... and at least this share of the peers that carry the region at all (rounded up): two recap
-/// episodes replaying a daily show's theme mid-episode do not outvote twenty regular ones.
-const OUT_OF_PLACE_PEERS_SHARE: f64 = 0.25;
+/// Mid-episode copies of a region, counted over all peers, must be at least this share of the
+/// peers that carry it at all (rounded up): two recap episodes replaying a daily show's theme once
+/// do not outvote twenty regular ones, while a campaign spot plays in several ad breaks.
+const OUT_OF_PLACE_COPIES_SHARE: f64 = 0.25;
 
 /// The intro and outro zones of an episode of `duration_ms`: `min(zone_share · duration, zone_max_ms)`.
 fn zone_ms(duration_ms: i64, p: &AlgoParams) -> i64 {
     ((p.zone_share * duration_ms as f64).round() as i64).min(p.zone_max_ms)
 }
 
-/// True when enough distinct peer episodes carry the region `[s, e)` in their middle, after the
-/// peer's intro zone and before its outro zone ([`peer_zone_ms`]): at least
-/// [`OUT_OF_PLACE_PEERS_MIN`], and at least [`OUT_OF_PLACE_PEERS_SHARE`] of the peers that carry
-/// it at all. A show's intro or outro sits in a zone in every peer, even when one theme serves as
-/// both; a campaign spot also lands mid-episode in some peers, though it is the pre-roll in most
-/// of them (so no majority over the zoned peers is asked).
+/// True when the region `[s, e)` is heard in the middle of enough peer episodes, after the peer's
+/// intro zone and before its outro zone ([`peer_zone_ms`]): in at least
+/// [`OUT_OF_PLACE_PEERS_MIN`] distinct peers, with mid-episode copies at least
+/// [`OUT_OF_PLACE_COPIES_SHARE`] of the peers that carry it at all. A show's intro or outro sits in
+/// a zone in every peer, even when one theme serves as both; a campaign spot also lands
+/// mid-episode, though it opens or closes most peers (so no majority over the zoned peers is
+/// asked). Copies, not peers, are weighed against the carriers: a campaign that runs for weeks is
+/// in the zones of nearly every peer (BSMT: 18 of 19 with `keep` 20) and in the ad breaks of only
+/// the long episodes, several times each.
 ///
 /// Only same-podcast runs that cover at least `ad_min_ms` and at least half of the region count
-/// (see [`covers_region`]), and the position is the region's start mapped into the peer.
+/// (see [`covers_region`]), and the position is the region's start mapped into the peer. Runs of
+/// one peer that map within half the region of each other are one copy.
 fn recurs_out_of_place(evidence: &[Evidence], (s, e): (usize, usize), p: &AlgoParams) -> bool {
     let mut carrying: BTreeSet<Uuid> = BTreeSet::new();
-    let mut middle: BTreeSet<Uuid> = BTreeSet::new();
+    // Mapped starts of the mid-episode runs, per peer.
+    let mut middle: BTreeMap<Uuid, Vec<usize>> = BTreeMap::new();
     for ev in evidence
         .iter()
         .filter(|ev| !ev.cross && covers_region(ev, (s, e), p))
@@ -364,11 +370,21 @@ fn recurs_out_of_place(evidence: &[Evidence], (s, e): (usize, usize), p: &AlgoPa
         let peer_ms = samples_to_ms(at as u64 * u64::from(HOP));
         let zone = peer_zone_ms(ev.other_duration_ms, p);
         if zone <= peer_ms && peer_ms < ev.other_duration_ms - zone {
-            middle.insert(ev.other_episode);
+            middle.entry(ev.other_episode).or_default().push(at);
         }
     }
-    let share_min = (OUT_OF_PLACE_PEERS_SHARE * carrying.len() as f64).ceil() as usize;
-    middle.len() >= OUT_OF_PLACE_PEERS_MIN.max(share_min)
+    if middle.len() < OUT_OF_PLACE_PEERS_MIN {
+        return false;
+    }
+    let half = (e - s) / 2;
+    let copies: usize = middle
+        .values_mut()
+        .map(|ats| {
+            ats.sort_unstable();
+            1 + ats.windows(2).filter(|w| w[1] - w[0] > half).count()
+        })
+        .sum();
+    copies >= (OUT_OF_PLACE_COPIES_SHARE * carrying.len() as f64).ceil() as usize
 }
 
 /// The run overlaps the region by at least `ad_min_ms` and at least half of the region: a short
@@ -1005,6 +1021,49 @@ mod tests {
         let out = derive(LONG_ITEMS, &ev);
         let edges = plain_edges(s, e, LONG_ITEMS);
         assert_eq!(out, vec![seg(edges.0, edges.1, Kind::Intro, 0.99)]);
+    }
+
+    #[test]
+    fn campaign_in_most_zones_and_several_breaks_is_an_ad() {
+        // The BSMT shape with `keep` 20: a campaign opens or closes 18 peers and plays in the ad
+        // breaks of the 3 long ones, 8 times in all. 3 peers of 18 is under a quarter; 8 copies
+        // is not.
+        let (s, e) = (2300, 2500);
+        let zoned: Vec<Evidence> = (1..=18).map(|n| peer_run(s, e, n, 0, HOUR_MS)).collect();
+        let breaks: [(u128, &[i64]); 3] = [
+            (1, &[823_000, 2_059_000]),
+            (2, &[919_000, 1_917_000, 3_218_000]),
+            (3, &[759_000, 1_603_000, 3_742_000]),
+        ];
+        let mid = |first_only: bool| {
+            breaks.iter().flat_map(move |(peer, ats)| {
+                let ats = if first_only { &ats[..1] } else { &ats[..] };
+                ats.iter()
+                    .map(move |&at| peer_run(s, e, *peer, at, HOUR_MS))
+            })
+        };
+        let edges = plain_edges(s, e, LONG_ITEMS);
+        let ev: Vec<Evidence> = zoned.iter().cloned().chain(mid(false)).collect();
+        assert_eq!(
+            derive(LONG_ITEMS, &ev),
+            vec![seg(edges.0, edges.1, Kind::Ad, 0.99)]
+        );
+        // One copy in each long peer: 3 of 18, so the position decides.
+        let ev: Vec<Evidence> = zoned.iter().cloned().chain(mid(true)).collect();
+        assert_eq!(
+            derive(LONG_ITEMS, &ev),
+            vec![seg(edges.0, edges.1, Kind::Intro, 0.99)]
+        );
+        // A fragment of one copy that starts 70 items into the region (a split match) maps within
+        // half the region of it, so it counts once: still 3.
+        let mut ev = ev;
+        let offset_ms = 8_668; // 70 items
+        ev.push(peer_run(s + 70, e, 1, 823_000 + offset_ms, HOUR_MS));
+        ev.push(peer_run(s + 70, e, 2, 919_000 + offset_ms, HOUR_MS));
+        assert_eq!(
+            derive(LONG_ITEMS, &ev),
+            vec![seg(edges.0, edges.1, Kind::Intro, 0.99)]
+        );
     }
 
     #[test]

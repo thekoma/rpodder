@@ -470,7 +470,8 @@ async fn fingerprint_at<R: Repo>(
         .store_fingerprint(&new_fp(ep, private, version), postings, j.attempts, at)
         .await
         .unwrap()
-        .expect("job is current");
+        .expect("job is current")
+        .id;
     assert!(
         r.finish_job(ep.id, j.attempts, &outcome(JobStatus::Done, None), at)
             .await
@@ -1299,11 +1300,13 @@ async fn store_fingerprint_rules<R: Repo>(r: &R) {
     let postings: Vec<(i64, i32)> = (0..1_200)
         .map(|i| (i64::from(u32::MAX) - i, i as i32))
         .collect();
-    let a1 = r
+    let stored_a = r
         .store_fingerprint(&new_fp(&a, false, 1), &postings, ja.attempts, t0())
         .await
         .unwrap()
         .unwrap();
+    assert!(stored_a.old_partners.is_empty(), "nothing replaced");
+    let a1 = stored_a.id;
     assert_eq!(
         r.count(format!(
             "SELECT COUNT(*) FROM fingerprint_postings WHERE fp_id = {a1}"
@@ -1353,20 +1356,24 @@ async fn store_fingerprint_rules<R: Repo>(r: &R) {
         .store_fingerprint(&new_fp(&b, true, 1), &[(7, 1)], jb.attempts, t0())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .id;
     assert!(b1 > a1);
     assert!(r.load_fingerprint(b1).await.unwrap().unwrap().meta.private);
     r.replace_matches(b1, &[fp_match(b1, a1, (0, 10), (5, 15))])
         .await
         .unwrap();
 
-    // Replacing b's fingerprint cascades its postings and matches, and the
-    // new row never reuses the old (highest) id.
-    let b2 = r
+    // Replacing b's fingerprint cascades its postings and matches, reports
+    // the fingerprints those matches linked it to (to recompute them), and
+    // the new row never reuses the old (highest) id.
+    let stored_b = r
         .store_fingerprint(&new_fp(&b, false, 1), &[(8, 2)], jb.attempts, t0())
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(stored_b.old_partners, vec![a1]);
+    let b2 = stored_b.id;
     assert!(b2 > b1, "ids are never reused ({b2} after {b1})");
     assert!(r.load_fingerprint(b1).await.unwrap().is_none());
     assert_eq!(
@@ -2142,24 +2149,33 @@ async fn reports_follow_segment_identity<R: Repo>(r: &R) {
     let alice = user(r, false).await;
     r.add_report(ad.id, alice, t0()).await.unwrap();
 
-    // A recompute keeps the id: the row is updated, `created_at` kept, and
-    // the report stays.
+    // A recompute keeps the id: the row is updated and the report stays.
     let kept = EpisodeSegment {
         start_ms: 40_500,
         end_ms: 60_800,
         confidence: 0.9375,
         algo_version: 2,
-        created_at: t0() + mins(30),
         ..ad.clone()
     };
     r.replace_for_episode(e.id, std::slice::from_ref(&kept))
         .await
         .unwrap();
-    let expected = EpisodeSegment {
-        created_at: ad.created_at,
+    assert_eq!(segments(r, e.id).await, vec![seg_tuple(&kept)]);
+    assert_eq!(
+        r.report_states(e.id, alice).await.unwrap(),
+        vec![(ad.id, true, false)]
+    );
+    // A relabel keeps the id and the report, and stores the caller's
+    // `created_at` (the worker moves it to now, for `since` syncs).
+    let relabelled = EpisodeSegment {
+        kind: SegmentKind::Intro,
+        created_at: t0() + mins(30),
         ..kept.clone()
     };
-    assert_eq!(segments(r, e.id).await, vec![seg_tuple(&expected)]);
+    r.replace_for_episode(e.id, std::slice::from_ref(&relabelled))
+        .await
+        .unwrap();
+    assert_eq!(segments(r, e.id).await, vec![seg_tuple(&relabelled)]);
     assert_eq!(
         r.report_states(e.id, alice).await.unwrap(),
         vec![(ad.id, true, false)]

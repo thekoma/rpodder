@@ -421,6 +421,51 @@ async fn worker_prune_recomputes_partners() {
     );
 }
 
+/// With `keep = 2`, ep4 is compared with ep3 and ep2, but ep2's two nearest
+/// are ep1 and ep3. Re-analysing ep2 drops the matches of its old
+/// fingerprint, ep4's among them: ep4 is recomputed with ep3 alone, and its
+/// intro, now heard in one peer, goes (the case of the other feed of the
+/// same programme, left with segments from deleted matches).
+#[tokio::test]
+async fn reanalysis_recomputes_partners_of_the_old_fingerprint() {
+    let app = TestApp::new().await;
+    let alice = app.create_user("alice").await;
+    let eps = podcast_a();
+    let a = show("a", &eps);
+    let base = serve_site(std::slice::from_ref(&a), HashMap::new()).await;
+    let (podcast, ids) = publish(&app, &alice, &base, &a, "").await;
+    let w = worker(&app.db, settings(2, 0), Arc::new(CopyQueue::default()));
+    let order = [
+        PRIORITY_PLAYING,
+        PRIORITY_NEW,
+        PRIORITY_BACKFILL,
+        PRIORITY_LOW,
+    ];
+    for (id, priority) in ids.iter().zip(order) {
+        enqueue(&app, &podcast, *id, priority).await;
+    }
+    assert_eq!(drain(&w).await, 4);
+    assert_has(
+        &segments(&app, ids[3]).await,
+        SegmentKind::Intro,
+        eps[3].intro,
+        "ep4 before",
+    );
+
+    sqlx::query("UPDATE analysis_jobs SET status = 'queued', attempts = 0 WHERE episode_id = ?")
+        .bind(ids[1].to_string())
+        .execute(&sqlite_pool(&app))
+        .await
+        .unwrap();
+    assert_eq!(drain(&w).await, 1);
+    let ep4 = segments(&app, ids[3]).await;
+    assert!(
+        !ep4.iter().any(|s| s.kind == SegmentKind::Intro),
+        "ep4 still derived from ep2's old matches: [{}]",
+        describe(&ep4)
+    );
+}
+
 /// The SQLite pool of a test app (fixture setup the repo traits don't cover).
 fn sqlite_pool(app: &TestApp) -> sqlx::SqlitePool {
     match &*app.db {
@@ -1088,7 +1133,8 @@ async fn seed_fingerprints(
         let fp_id = AnalysisRepo::store_fingerprint(&repo, &fp, &[], job.attempts, now)
             .await
             .unwrap()
-            .expect("stored");
+            .expect("stored")
+            .id;
         AnalysisRepo::finish_job(&repo, e.id, job.attempts, &done, now)
             .await
             .unwrap();

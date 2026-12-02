@@ -25,7 +25,7 @@ An intro, outro or sponsor read is a stretch of audio that recurs. rpodder looks
 
 Evidence from another podcast decides the label: a stretch that recurs across podcasts is an **ad** even at the very start or end of an episode, where a stretch found only within one podcast would be an intro or outro. A network ident shared by two shows is therefore labelled ad. Both are skipped by default, so listeners see no difference in what is skipped.
 
-Within one podcast, a recurring stretch in the intro or outro zone is also labelled **ad** when at least 2 other episodes carry it in their middle. For this, a peer's intro or outro zone counts as at least 120 seconds (at most half of that peer), so short clips don't fake a middle, and the peer's match must cover most of the region (at least 15 seconds and at least half of it), so a short sting reused as a bumper doesn't count. The peers that carry it in their middle must also be at least a quarter of the peers that carry it at all, so recap episodes that replay the theme don't count. That is a campaign spot that happened to run at the start or end, not the show's own intro.
+Within one podcast, a recurring stretch in the intro or outro zone is also labelled **ad** when at least 2 other episodes carry it in their middle. For this, a peer's intro or outro zone counts as at least 120 seconds (at most half of that peer), so short clips don't fake a middle, and the peer's match must cover most of the region (at least 15 seconds and at least half of it), so a short sting reused as a bumper doesn't count. The times it is heard mid-episode, over all those peers, must also be at least a quarter of the peers that carry it at all: a campaign plays in several ad breaks of the long episodes, while recap episodes replay the theme once, so they don't count. A show that plays its whole theme several times in the middle of its long episodes is labelled ad too; both labels are skipped by default. That is a campaign spot that happened to run at the start or end, not the show's own intro.
 
 **Limit on skipping.** The segments of an episode that can be skipped add up to at most 30% of its duration, but never less than 90 seconds, and that floor is never more than 60% of the episode. When they add up to more, the least certain ones are dropped first.
 
@@ -143,7 +143,7 @@ Detection makes mistakes, so listeners can report a segment as wrongly marked: f
 
 - A segment you reported is no longer skipped or mirrored into chapters for you. You can withdraw the report at any time.
 - A segment reported by 2 users, or by any admin, is **suppressed**: it is skipped for nobody and left out of everyone's chapters. As an admin, one report is enough to switch off a wrong segment for the whole server.
-- Reports stay with a segment when a re-analysis finds it again (same kind, both edges within a second). A segment that moves further counts as a new one and starts without reports. Purging a podcast deletes its segments and their reports.
+- Reports stay with a segment when a re-analysis or a recompute finds it again with both edges within a second, even under another label (an intro now read as an ad keeps its reports). A segment that moves further counts as a new one and starts without reports. Purging a podcast deletes its segments and their reports.
 - Deleting an account deletes its reports. Users only ever see whether a segment is suppressed, never who reported it; the admin card shows how many reports a segment has, not by whom.
 - The metric `rpodder_segment_reports` counts all reports (one per user and segment).
 
@@ -156,7 +156,7 @@ rpodder analysis purge [--podcast URL]           # delete segments, fingerprints
 rpodder analysis recompute [--podcast URL]       # re-derive segments from stored matches (no download)
 ```
 
-`reanalyse` and `purge` talk to the database directly, so they work whether or not the server is running. A running server picks the queued work up within about a minute. Purging does not recompute the segments other podcasts derived from the purged evidence; those are refreshed as those podcasts are analysed again.
+`reanalyse` and `purge` talk to the database directly, so they work whether or not the server is running. A running server picks the queued work up within about a minute. A re-analysed episode drops the matches of its previous fingerprint, so the episodes those matches linked it to (the other feed of the same programme, say) are recomputed with it. Purging does not recompute the segments other podcasts derived from the purged evidence; those are refreshed as those podcasts are analysed again.
 
 `recompute` re-derives the segments of one podcast, or of every podcast with stored fingerprints (subscribed or not), from the fingerprints and matches already stored, with the current rules. Nothing is downloaded, so it is the way to apply changed detection rules to existing segments without re-analysing. Each podcast is recomputed as one batch, so its episodes learn from each other (for example the pre-roll slot). It applies changed derivation rules only; changes to how episodes are matched (for example a spot that one episode carries twice) reach existing episodes after `rpodder analysis reanalyse`. Segment reports follow a segment whose edges stay the same, even when its label changes. It prints `{"podcasts": n, "fingerprints": m}`.
 

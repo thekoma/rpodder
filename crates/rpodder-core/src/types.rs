@@ -559,6 +559,16 @@ pub struct NewFingerprint {
     pub energy: Vec<u8>,
 }
 
+/// What `AnalysisRepo::store_fingerprint` stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFingerprint {
+    pub id: i64,
+    /// Fingerprints that were matched with the episode's previous
+    /// fingerprint. Those matches went with it, so the segments of these
+    /// fingerprints must be recomputed.
+    pub old_partners: Vec<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FingerprintMeta {
     pub id: i64,

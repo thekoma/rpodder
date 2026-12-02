@@ -25,7 +25,7 @@ use rpodder_core::repo::{AnalysisRepo, CopyRepo, EpisodeRepo, PodcastRepo, Segme
 use rpodder_core::types::{
     AnalysisJob, EpisodeSegment, FingerprintMatch, FingerprintMeta, JobOrigin, JobOutcome,
     JobStatus, MatchView, NewFingerprint, PRIORITY_LOW, PRIORITY_PLAYING, PRIORITY_SOON,
-    SegmentKind, is_analysable,
+    SegmentKind, StoredFingerprint, is_analysable,
 };
 use rpodder_db::Db;
 use rpodder_feed::MediaFetcher;
@@ -47,8 +47,8 @@ const IDLE_POLL: Duration = Duration::from_secs(60);
 const MAX_ATTEMPTS: i32 = 3;
 const RETRY_BASE_MINUTES: i64 = 10;
 const CONFLICT_RETRY_MINUTES: i64 = 1;
-/// A recomputed segment keeps the id of one with the same kind and both
-/// edges this close.
+/// A recomputed segment keeps the id of an existing one with both edges this
+/// close, one of the same kind first (see [`stable_segments`]).
 const SAME_EDGE_MS: i64 = 1000;
 
 fn lease() -> chrono::Duration {
@@ -466,7 +466,7 @@ impl Worker {
         let pairs = self.run_matching(own.clone(), candidates).await?;
 
         // Every analysed episode is stored, old ones included.
-        let Some((fp_id, private)) = self
+        let Some((stored, private)) = self
             .store_and_link(job, target, &own, &postings, &pairs, meta, clock)
             .await?
         else {
@@ -475,14 +475,14 @@ impl Worker {
         // The new fingerprint may change what a failed copy request would see.
         self.copies.forget(target.episode_id);
         let affected = self
-            .affected_after_prune(target, fp_id, private, &peers, &pairs, clock)
+            .affected_after_prune(target, &stored, private, &peers, &pairs, clock)
             .await?;
         self.recompute(&affected, clock).await?;
         Ok(Some(own.duration_ms))
     }
 
-    /// Store the new fingerprint with its postings and matches. Returns its
-    /// id and privacy, or `None` when the job is no longer current.
+    /// Store the new fingerprint with its postings and matches. Returns what
+    /// was stored and its privacy, or `None` when the job is no longer current.
     #[allow(clippy::too_many_arguments)]
     async fn store_and_link(
         &self,
@@ -493,7 +493,7 @@ impl Worker {
         pairs: &[PairRuns],
         meta: DownloadMeta,
         clock: &Clock,
-    ) -> Result<Option<(i64, bool)>, AppError> {
+    ) -> Result<Option<(StoredFingerprint, bool)>, AppError> {
         let db = &*self.db;
         let private = podcast_is_private(db, target.podcast_id).await?;
         let fingerprint = NewFingerprint {
@@ -515,26 +515,28 @@ impl Worker {
         let stored = with_repo!(db, |repo| {
             AnalysisRepo::store_fingerprint(&repo, &fingerprint, &rows, job.attempts, now).await
         })?;
-        let Some(fp_id) = stored else {
+        let Some(stored) = stored else {
             return Ok(None);
         };
-        let matches = match_rows(fp_id, pairs);
+        let matches = match_rows(stored.id, pairs);
         with_repo!(db, |repo| {
-            AnalysisRepo::replace_matches(&repo, fp_id, &matches).await
+            AnalysisRepo::replace_matches(&repo, stored.id, &matches).await
         })?;
-        Ok(Some((fp_id, private)))
+        Ok(Some((stored, private)))
     }
 
     /// Prune the podcast (the newest `keep` stay, then the most recently
     /// used up to [`MAX_FINGERPRINTS_PER_PODCAST`]; unused for
     /// [`FINGERPRINT_UNUSED_DAYS`] goes) and return the fingerprints whose
     /// segments must be recomputed: the new one, its same-podcast `peers`, the
-    /// cross-matched ones (unless the new one is private) and the partners of
-    /// the pruned ones, minus the pruned ones.
+    /// cross-matched ones (unless the new one is private), the partners of the
+    /// fingerprint it replaced (their matches went with it: the other feed of
+    /// the same programme, say) and the partners of the pruned ones, minus the
+    /// pruned ones.
     async fn affected_after_prune(
         &self,
         target: &Target,
-        fp_id: i64,
+        stored: &StoredFingerprint,
         private: bool,
         peers: &[i64],
         pairs: &[PairRuns],
@@ -552,7 +554,8 @@ impl Worker {
             .await
         })?;
         let mut affected: BTreeSet<i64> = peers.iter().copied().collect();
-        affected.insert(fp_id);
+        affected.insert(stored.id);
+        affected.extend(stored.old_partners.iter().copied());
         if !private {
             // A private fingerprint never changes what other podcasts show.
             affected.extend(
@@ -1072,9 +1075,10 @@ fn segment_kind(kind: Kind) -> SegmentKind {
 /// with the same kind and both edges within [`SAME_EDGE_MS`] (X10). One left
 /// unmatched then keeps the id of an existing one with both edges that close
 /// and another kind: a rule change that relabels a segment (an intro read as
-/// an ad, say) keeps its identity, so its reports and suppression stay.
-/// Same-kind matches are made first, so a relabel never takes a segment that
-/// another derived one would match by kind.
+/// an ad, say) keeps its identity, so its reports and suppression stay, and
+/// takes `now` as `created_at`, so an incremental chapter sync (`since`) sends
+/// it again with its new label. Same-kind matches are made first, so a
+/// relabel never takes a segment that another derived one would match by kind.
 fn stable_segments(
     episode_id: Uuid,
     derived: &[DerivedSegment],
@@ -1086,7 +1090,8 @@ fn stable_segments(
             && (e.end_ms - d.end_ms).abs() <= SAME_EDGE_MS
     };
     let mut used = HashSet::new();
-    let mut kept: Vec<Option<&EpisodeSegment>> = derived
+    // The existing segment each derived one keeps, and whether it has the same kind.
+    let mut kept: Vec<Option<(&EpisodeSegment, bool)>> = derived
         .iter()
         .map(|d| {
             let kind = segment_kind(d.kind);
@@ -1096,31 +1101,35 @@ fn stable_segments(
             if let Some(e) = same {
                 used.insert(e.id);
             }
-            same
+            same.map(|e| (e, true))
         })
         .collect();
     for (d, slot) in derived.iter().zip(kept.iter_mut()) {
         if slot.is_none() {
-            *slot = existing
+            let relabelled = existing
                 .iter()
                 .find(|e| !used.contains(&e.id) && close(e, d));
-            if let Some(e) = slot {
+            if let Some(e) = relabelled {
                 used.insert(e.id);
             }
+            *slot = relabelled.map(|e| (e, false));
         }
     }
     derived
         .iter()
         .zip(kept)
-        .map(|(d, same)| EpisodeSegment {
-            id: same.map_or_else(Uuid::now_v7, |e| e.id),
+        .map(|(d, kept)| EpisodeSegment {
+            id: kept.map_or_else(Uuid::now_v7, |(e, _)| e.id),
             episode_id,
             start_ms: d.start_ms,
             end_ms: d.end_ms,
             kind: segment_kind(d.kind),
             confidence: d.confidence,
             algo_version: ALGO_VERSION,
-            created_at: same.map_or(now, |e| e.created_at),
+            created_at: match kept {
+                Some((e, true)) => e.created_at,
+                _ => now,
+            },
         })
         .collect()
 }
@@ -1238,10 +1247,10 @@ mod tests {
         assert_eq!(new[0].id, old[0].id);
         assert_eq!(new[0].created_at, old[0].created_at);
         // Same edges, other kind (relabelled by a rule change): the same
-        // segment, with its new kind.
+        // segment, with its new kind and `now`, so a `since` sync sees it.
         assert_eq!(new[1].id, old[1].id);
         assert_eq!(new[1].kind, SegmentKind::Outro);
-        assert_eq!(new[1].created_at, old[1].created_at);
+        assert_eq!(new[1].created_at, now);
         // An edge moved by more than a second: a new segment.
         assert_ne!(new[2].id, old[1].id);
         assert_eq!(new[2].created_at, now);

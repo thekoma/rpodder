@@ -224,7 +224,7 @@ DELETE /api/2/me/segments/report
 
 Body: `{"segment_id": "<id from /me/segments>"}`. Requires authentication. `POST` reports the segment as wrongly marked and `DELETE` withdraws your report; both are idempotent. `DELETE` only removes your own report, so it answers `200` even for a segment you can no longer see.
 
-A segment you reported comes back with `reported_by_me: true` and is left out of your chapters mirror. A segment reported by 2 users, or by an admin, is `suppressed` for everyone. Reports stay with the segment when a re-analysis finds it again (same kind, both edges within a second) and disappear with it otherwise. They are deleted with your account, and other users never learn who reported.
+A segment you reported comes back with `reported_by_me: true` and is left out of your chapters mirror. A segment reported by 2 users, or by an admin, is `suppressed` for everyone. Reports stay with the segment when a re-analysis finds it again with both edges within a second, even under another label, and disappear with it otherwise. They are deleted with your account, and other users never learn who reported.
 
 | Case | Response |
 |------|----------|
@@ -298,7 +298,7 @@ Queues an episode, and optionally the next ones, for analysis. Requires authenti
 - `start` is the segment start in whole seconds rounded down and `end` the end rounded up;
 - `label` is `Intro`, `Outro` or `Ad`, and `advertisement` is `true` for ads;
 - the user's own chapters come first, then the mirrored ones ordered by start;
-- the `since` parameter keeps working: only segments created after it are included. A `since` read only adds chapters: a segment that is later reported, suppressed or dropped by a re-analysis disappears on the next read without `since`;
+- the `since` parameter keeps working: only segments created or relabelled after it are included (a relabelled segment comes back with its new label). A `since` read only adds chapters: a segment that is later reported, suppressed or dropped by a re-analysis disappears on the next read without `since`;
 - segments you reported and suppressed segments are left out.
 
 If a client writes back what it read, the `POST` does not create chapters: an `add` identical to a segment of the episode is ignored, even one that is no longer mirrored because it was reported. Paths, parameters, response shapes and status codes are unchanged.

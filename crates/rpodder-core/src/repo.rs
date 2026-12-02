@@ -576,14 +576,15 @@ pub trait AnalysisRepo: Send + Sync {
     ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// One transaction: `Ok(None)` unless the job is still running with
     /// `claimed_attempts`; else replace the episode's fingerprint (cascading
-    /// its postings and matches), insert this one and its postings.
+    /// its postings and matches), insert this one and its postings. Returns
+    /// the new id and the partners of the replaced fingerprint.
     fn store_fingerprint(
         &self,
         fp: &NewFingerprint,
         postings: &[(i64, i32)],
         claimed_attempts: i32,
         now: DateTime<Utc>,
-    ) -> impl std::future::Future<Output = Result<Option<i64>>> + Send;
+    ) -> impl std::future::Future<Output = Result<Option<StoredFingerprint>>> + Send;
     fn fingerprints_for_podcast(
         &self,
         podcast_id: Uuid,
@@ -646,8 +647,9 @@ pub trait AnalysisRepo: Send + Sync {
 
 pub trait SegmentRepo: Send + Sync {
     /// One transaction: delete the episode's segments whose id is not in
-    /// `segments`, update the ones whose id is reused (`created_at` kept), and
-    /// insert the rest. A kept id keeps its reports (X10).
+    /// `segments`, update the ones whose id is reused (every field, `created_at`
+    /// included, from `segments`), and insert the rest. A kept id keeps its
+    /// reports (X10).
     fn replace_for_episode(
         &self,
         episode_id: Uuid,
