@@ -25,10 +25,18 @@ let _isAdmin = $state<boolean>(
   browser ? localStorage.getItem('rpodder_admin') === 'true' : false
 );
 
+// The instance's episode cache (`episode_cache` of /api/2/me). Kept like the admin flag, so the
+// player's restore after a reload, which runs before /api/2/me answers, already knows it.
+const EPISODE_CACHE_KEY = 'rpodder_episode_cache';
+let _episodeCache = $state<boolean>(
+  browser ? localStorage.getItem(EPISODE_CACHE_KEY) === 'true' : false
+);
+
 export const auth = {
   get username() { return _username; },
   get loggedIn() { return !!_username; },
   get isAdmin() { return _isAdmin; },
+  get episodeCache() { return _episodeCache; },
 
   login(username: string, isAdmin: boolean = false) {
     // Logging in as someone else without logging out first ends the old session.
@@ -46,15 +54,28 @@ export const auth = {
     if (browser) localStorage.setItem('rpodder_admin', String(isAdmin));
   },
 
+  /** From /api/2/me; false when the server does not send `episode_cache`. */
+  setEpisodeCache(on: boolean) {
+    _episodeCache = on;
+    if (!browser) return;
+    try {
+      localStorage.setItem(EPISODE_CACHE_KEY, String(on));
+    } catch {
+      // storage unavailable: the flag still holds for this page
+    }
+  },
+
   logout() {
     const mine = _username;
     fireSessionEnd();
     _username = null;
     _isAdmin = false;
+    _episodeCache = false;
     // Only clear storage that is still ours: another tab may have logged in as someone else.
     if (browser && sameUser(localStorage.getItem('rpodder_user'), mine)) {
       localStorage.removeItem('rpodder_user');
       localStorage.removeItem('rpodder_admin');
+      localStorage.removeItem(EPISODE_CACHE_KEY);
     }
   }
 };

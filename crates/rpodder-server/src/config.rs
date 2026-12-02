@@ -121,6 +121,40 @@ pub struct AppConfig {
     /// (UTC day, counted in memory); 0 or -1 = no cap (default: -1).
     #[serde(default = "default_analysis_user_daily_mb")]
     pub analysis_user_daily_mb: i64,
+
+    // --- Episode cache (docs/specs/episode-cache.md) ---
+    /// `off`, `disk` or `s3` (default: off).
+    #[serde(default = "default_cache_backend")]
+    pub cache_backend: String,
+    /// Disk files under `episodes/`; downloads in progress under `tmp/`.
+    #[serde(default = "default_cache_dir")]
+    pub cache_dir: String,
+    /// Path-style S3 endpoint, e.g. `https://s3.example.com`.
+    #[serde(default)]
+    pub cache_s3_endpoint: String,
+    #[serde(default)]
+    pub cache_s3_bucket: String,
+    /// SigV4 region (default: us-east-1).
+    #[serde(default = "default_cache_s3_region")]
+    pub cache_s3_region: String,
+    /// Never logged, never returned by any API.
+    #[serde(default)]
+    pub cache_s3_access_key: String,
+    /// Never logged, never returned by any API.
+    #[serde(default)]
+    pub cache_s3_secret_key: String,
+    /// Delete an entry unused for this many days, 1..=365 (default: 30).
+    /// Overridable from the admin page.
+    #[serde(default = "default_cache_retention_days")]
+    pub cache_retention_days: u64,
+    /// Total size cap in GiB, 1..=100000 (default: 20). Overridable from
+    /// the admin page.
+    #[serde(default = "default_cache_max_gb")]
+    pub cache_max_gb: u64,
+    /// Disk backend: keep at least this many GiB free; 0 = off (default: 2).
+    /// Overridable from the admin page.
+    #[serde(default = "default_cache_low_space_gb")]
+    pub cache_low_space_gb: u64,
 }
 
 fn default_database_url() -> String {
@@ -176,6 +210,24 @@ fn default_analysis_start_delay_max_minutes() -> u64 {
 }
 fn default_analysis_user_daily_mb() -> i64 {
     -1
+}
+fn default_cache_backend() -> String {
+    "off".into()
+}
+fn default_cache_dir() -> String {
+    "./data/cache".into()
+}
+fn default_cache_s3_region() -> String {
+    "us-east-1".into()
+}
+fn default_cache_retention_days() -> u64 {
+    30
+}
+fn default_cache_max_gb() -> u64 {
+    20
+}
+fn default_cache_low_space_gb() -> u64 {
+    2
 }
 
 impl AppConfig {

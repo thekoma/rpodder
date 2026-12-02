@@ -94,6 +94,12 @@ If an episode can't play (the file is missing, or it is only available over plai
 
 Only one browser tab plays at a time: starting playback in another tab pauses the first.
 
+#### When the episode cache is on
+
+If your administrator turned on the [episode cache](../admin-guide/episode-cache.md), the player plays a copy of the episode that rpodder holds, instead of the publisher's file. Most of the time you won't notice: new episodes are usually ready already. When an episode has to be fetched first, the play button turns into a ring ("Preparing the episode · 35%") and playback starts by itself when it is ready, usually in a few seconds and up to a minute for a very long episode. **Play from the publisher** under it starts the episode at once from the publisher, as before. If preparing fails, the player says "Couldn't prepare the episode" and offers **Try again** and **Play from the publisher**. The seek bar is disabled while preparing.
+
+The markers of a cached episode fit the file exactly, so "Markers hidden" is rare. They may appear a little after playback starts, seconds later, or minutes on a Raspberry Pi for a long episode. After a reload the player is restored paused at the cached copy, as described above. Episodes that can't be analysed play from the publisher as usual.
+
 ### Analysing episodes from the podcast page
 
 On a podcast you subscribe to, each episode that has an audio file has a **⋯** button. It opens a small menu:
@@ -217,6 +223,7 @@ Every device that synced with rpodder, with its id, type and number of subscript
 - **Web player**: position sync and sync group, see above.
 - **Your data**: download all your subscriptions as OPML, a plain list of URLs, or JSON.
 - **Password**: change your password. Changing it signs out every other browser and app that uses a session. Leave "Current password" empty only if you signed in with single sign-on and never set one.
+- **Server** (administrators only): limits for the whole instance, under a shield icon. **Audio analysis** holds the download limits described in [Audio analysis](../admin-guide/audio-analysis.md); **Episode cache** shows the space used and holds the limits described in [Episode cache](../admin-guide/episode-cache.md).
 
 ### Admin Panel
 

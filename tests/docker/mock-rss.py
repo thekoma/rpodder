@@ -72,6 +72,7 @@ state = {
         "static_304": 0,
         "dynamic_fetched": 0,
         "jingle_media": 0,
+        "dai_media": 0,
     },
 }
 
@@ -500,8 +501,13 @@ class MockHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        # Count the GETs that start at byte 0 (a download), not HEADs or seeks:
+        # 16_episode_cache.sh checks that the cache causes no new download.
+        r = re.match(r"bytes=(\d*)-", self.headers.get("Range", ""))
         with state_lock:
             switched = state["dai_switched"]
+            if not head and (not r or r.group(1) in ("", "0")):
+                state["stats"]["dai_media"] += 1
         self.serve_wav(dai_wav(n, switched), head=head)
 
     def handle_tone(self):
@@ -609,6 +615,7 @@ class MockHandler(BaseHTTPRequestHandler):
                 "static_304": 0,
                 "dynamic_fetched": 0,
                 "jingle_media": 0,
+                "dai_media": 0,
             }
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

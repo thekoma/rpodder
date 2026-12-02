@@ -1,9 +1,11 @@
 //! Tests that drive the real `api_router` (handlers + middleware as wired in
 //! `main.rs`) over in-memory SQLite.
 
+mod admin_settings;
 mod analysis;
 mod auth_hardening;
 mod directory_access;
+mod episode_cache;
 mod episode_sync;
 mod feed_refresh;
 mod holdings;
@@ -29,7 +31,9 @@ use rpodder_core::types::{Session, User};
 use rpodder_db::{Db, sqlite::SqliteRepo};
 
 use crate::analysis::copy_queue::CopyQueue;
+use crate::cache::EpisodeCache;
 use crate::config::AppConfig;
+use crate::settings::LiveSettings;
 use crate::state::AppState;
 
 #[derive(Clone)]
@@ -38,6 +42,9 @@ pub struct TestApp {
     pub router: Router,
     /// The copy queue the router's state holds (one per app).
     pub copies: Arc<CopyQueue>,
+    /// The state the router holds, for tests that call handlers or build
+    /// workers directly.
+    pub state: AppState,
 }
 
 pub struct TestUser {
@@ -51,6 +58,7 @@ impl TestApp {
     }
 
     /// `config` holds `AppConfig` fields; the rest keep their defaults.
+    /// The episode cache is built only when `config` turns it on.
     pub async fn with_config(config: Value) -> Self {
         // Test feeds are served on loopback.
         rpodder_feed::allow_private_addresses(true);
@@ -59,12 +67,41 @@ impl TestApp {
         let db = Arc::new(db);
         let config: AppConfig = serde_json::from_value(config).unwrap();
         let copies = Arc::new(CopyQueue::default());
-        let router = crate::api_router(AppState {
+        let settings = LiveSettings::load(&config, &db).await.unwrap();
+        let (cache, cache_status) =
+            EpisodeCache::from_config(&config, db.clone(), settings.clone()).await;
+        let state = AppState {
             db: db.clone(),
             config: Arc::new(config),
             copies: copies.clone(),
-        });
-        Self { db, router, copies }
+            settings,
+            cache,
+            cache_status,
+        };
+        let router = crate::api_router(state.clone());
+        Self {
+            db,
+            router,
+            copies,
+            state,
+        }
+    }
+
+    /// The disk backend under `dir`.
+    pub async fn with_cache(dir: &std::path::Path) -> Self {
+        Self::with_cache_config(dir, serde_json::json!({})).await
+    }
+
+    /// The disk backend under `dir`, with more `AppConfig` fields.
+    pub async fn with_cache_config(dir: &std::path::Path, mut config: Value) -> Self {
+        config["cache_backend"] = "disk".into();
+        config["cache_dir"] = dir.display().to_string().into();
+        Self::with_config(config).await
+    }
+
+    /// The episode cache (the test built the app with one).
+    pub fn cache(&self) -> &Arc<EpisodeCache> {
+        self.state.cache.as_ref().expect("built with a cache")
     }
 
     pub fn repo(&self) -> SqliteRepo {

@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use rpodder_core::error::AppError;
 use rpodder_core::repo::{
-    AnalysisRepo, CopyRepo, DeviceRepo, EpisodeRepo, ListeningRepo, PodcastRepo, SegmentRepo,
-    SubscriptionRepo, UserRepo,
+    AnalysisRepo, CopyRepo, DeviceRepo, EpisodeCacheRepo, EpisodeRepo, InstanceSettingsRepo,
+    ListeningRepo, PodcastRepo, SegmentRepo, SubscriptionRepo, UserRepo,
 };
 use rpodder_core::types::*;
 use rpodder_db::Db;
@@ -163,6 +163,8 @@ trait Repo:
     + DeviceRepo
     + SubscriptionRepo
     + ListeningRepo
+    + InstanceSettingsRepo
+    + EpisodeCacheRepo
     + Raw
 {
 }
@@ -177,6 +179,8 @@ impl<T> Repo for T where
         + DeviceRepo
         + SubscriptionRepo
         + ListeningRepo
+        + InstanceSettingsRepo
+        + EpisodeCacheRepo
         + Raw
 {
 }
@@ -300,6 +304,11 @@ both!(
     migrations_down_then_up_on_existing_rows,
     matches_for_returns_other_start,
     listening_add_skips_upserts,
+    instance_settings_apply_and_list,
+    cache_entry_claim,
+    cache_entry_guards,
+    cache_entry_adopt,
+    cache_eviction_queries_and_usage,
 );
 
 // ---------------------------------------------------------------------------
@@ -3453,5 +3462,727 @@ async fn listening_add_skips_upserts<R: Repo>(r: &R) {
         r.count("SELECT COUNT(*) FROM listening_skips".to_string())
             .await,
         3
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Instance settings and the shared episode cache (docs/specs/episode-cache.md)
+// ---------------------------------------------------------------------------
+
+fn kv(key: &str, value: &str) -> (String, String) {
+    (key.to_string(), value.to_string())
+}
+
+async fn instance_settings_apply_and_list<R: Repo>(r: &R) {
+    let admin = user(r, true).await;
+    assert!(r.all_settings().await.unwrap().is_empty());
+
+    r.apply_settings(
+        &[kv("cache.max_gb", "40"), kv("analysis.daily_mb", "100")],
+        &[],
+        Some(admin),
+        t0(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r.all_settings().await.unwrap(),
+        vec![kv("analysis.daily_mb", "100"), kv("cache.max_gb", "40")],
+        "ordered by key"
+    );
+
+    // Sets and removes in one call; the cache's own write has no author.
+    let warning = r#"{"at":"2026-12-01T10:00:00Z","deleted":2}"#;
+    r.apply_settings(
+        &[
+            kv("analysis.daily_mb", "-1"),
+            kv("state.cache_warning", warning),
+        ],
+        &["cache.max_gb".to_string()],
+        None,
+        t0() + mins(1),
+    )
+    .await
+    .unwrap();
+    let kept = vec![
+        kv("analysis.daily_mb", "-1"),
+        kv("state.cache_warning", warning),
+    ];
+    assert_eq!(r.all_settings().await.unwrap(), kept);
+    assert_eq!(
+        r.count("SELECT COUNT(*) FROM instance_settings WHERE updated_by IS NULL".to_string())
+            .await,
+        2
+    );
+
+    // A failing call (no such user in `by`) writes nothing: its delete is
+    // rolled back with the failed insert.
+    let failed = r
+        .apply_settings(
+            &[kv("cache.retention_days", "7")],
+            &["analysis.daily_mb".to_string()],
+            Some(Uuid::now_v7()),
+            t0() + mins(2),
+        )
+        .await;
+    assert!(failed.is_err());
+    assert_eq!(r.all_settings().await.unwrap(), kept);
+
+    // An empty call writes nothing.
+    r.apply_settings(&[], &[], Some(admin), t0() + mins(3))
+        .await
+        .unwrap();
+    assert_eq!(r.all_settings().await.unwrap(), kept);
+
+    // A deleted author leaves the row, without an author.
+    let other = user(r, true).await;
+    r.apply_settings(
+        &[kv("cache.retention_days", "7")],
+        &[],
+        Some(other),
+        t0() + mins(4),
+    )
+    .await
+    .unwrap();
+    let by_other = format!(
+        "SELECT COUNT(*) FROM instance_settings
+         WHERE key = 'cache.retention_days' AND updated_by = '{other}'"
+    );
+    assert_eq!(r.count(by_other).await, 1);
+    UserRepo::delete(r, other).await.unwrap();
+    assert_eq!(
+        r.count(
+            "SELECT COUNT(*) FROM instance_settings
+             WHERE key = 'cache.retention_days' AND updated_by IS NULL"
+                .to_string()
+        )
+        .await,
+        1
+    );
+}
+
+fn fresh_key() -> String {
+    format!("episodes/{}.mp3", Uuid::now_v7())
+}
+
+fn ready_file(bytes: i64) -> ReadyFile {
+    ReadyFile {
+        bytes,
+        mime: Some("audio/mpeg".to_string()),
+        etag: Some("\"v1\"".to_string()),
+        content_length: Some(bytes),
+    }
+}
+
+async fn cache_entry<R: Repo>(r: &R, id: Uuid) -> CacheEntry {
+    r.entry_by_id(id)
+        .await
+        .unwrap()
+        .expect("cache entry exists")
+}
+
+/// A claim with a fresh id and key that must not hit the limit.
+async fn claim_as<R: Repo>(
+    r: &R,
+    user: Uuid,
+    episode: Uuid,
+    reset_ready: bool,
+    max_preparing: i64,
+    at: DateTime<Utc>,
+) -> (CacheEntry, bool) {
+    match r
+        .claim_entry(
+            user,
+            episode,
+            Uuid::now_v7(),
+            &fresh_key(),
+            reset_ready,
+            max_preparing,
+            at,
+        )
+        .await
+        .unwrap()
+    {
+        ClaimOutcome::Claimed { entry, started } => (entry, started),
+        ClaimOutcome::LimitReached => panic!("unexpected LimitReached"),
+    }
+}
+
+/// How many of the claims started, and the entry ids they returned.
+fn started_and_ids(claims: &[(CacheEntry, bool)]) -> (usize, HashSet<Uuid>) {
+    (
+        claims.iter().filter(|(_, started)| *started).count(),
+        claims.iter().map(|(e, _)| e.id).collect(),
+    )
+}
+
+async fn cache_entry_claim<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e1 = episode(r, p.id, year(2024)).await;
+    let (alice, bob) = (user(r, false).await, user(r, false).await);
+
+    // No row: the insert starts a download with the given id and key.
+    let (id, k1) = (Uuid::now_v7(), fresh_key());
+    let ClaimOutcome::Claimed { entry, started } = r
+        .claim_entry(alice, e1.id, id, &k1, false, 2, t0())
+        .await
+        .unwrap()
+    else {
+        panic!("limit reached")
+    };
+    assert!(started);
+    let first = CacheEntry {
+        id,
+        episode_id: Some(e1.id),
+        requested_by: Some(alice),
+        state: CacheState::Preparing,
+        match_kind: CacheMatch::Pending,
+        alignment: None,
+        storage_key: k1.clone(),
+        mime: None,
+        bytes: 0,
+        duration_ms: None,
+        etag: None,
+        content_length: None,
+        error: None,
+        created_at: t0(),
+        last_used_at: t0(),
+    };
+    assert_eq!(entry, first);
+    assert_eq!(
+        r.entry_for_episode(e1.id).await.unwrap(),
+        Some(first.clone())
+    );
+    assert_eq!(r.preparing_entries().await.unwrap(), vec![first.clone()]);
+
+    // Another user joins the download: not started, no limit check (max 0).
+    let (joined, started) = claim_as(r, bob, e1.id, false, 0, t0() + mins(1)).await;
+    assert!(!started);
+    assert_eq!(joined, first);
+
+    // A failed row restarts for whoever claims it, under the new key.
+    r.entry_failed(id, &k1, "download").await.unwrap();
+    let failed = cache_entry(r, id).await;
+    assert_eq!(
+        (failed.state, failed.error.as_deref()),
+        (CacheState::Failed, Some("download"))
+    );
+    let k2 = fresh_key();
+    let ClaimOutcome::Claimed { entry, started } = r
+        .claim_entry(bob, e1.id, Uuid::now_v7(), &k2, false, 2, t0() + mins(2))
+        .await
+        .unwrap()
+    else {
+        panic!("limit reached")
+    };
+    assert!(started);
+    assert_eq!(
+        (
+            entry.id,
+            entry.state,
+            entry.requested_by,
+            entry.storage_key.as_str(),
+            entry.error.as_deref(),
+            entry.last_used_at,
+        ),
+        (
+            id,
+            CacheState::Preparing,
+            Some(bob),
+            k2.as_str(),
+            None,
+            t0() + mins(2)
+        )
+    );
+
+    // A ready row is shared as it is, with no limit check.
+    assert!(r.entry_ready(id, &k2, &ready_file(1_000)).await.unwrap());
+    assert!(
+        r.entry_matched(id, &k2, CacheMatch::Identical, Some(150_000), None)
+            .await
+            .unwrap()
+    );
+    let (shared, started) = claim_as(r, alice, e1.id, false, 0, t0() + mins(3)).await;
+    assert!(!started);
+    assert_eq!(shared, cache_entry(r, id).await);
+    assert_eq!(
+        (shared.state, shared.match_kind, shared.storage_key.as_str()),
+        (CacheState::Ready, CacheMatch::Identical, k2.as_str())
+    );
+
+    // With reset_ready (its object is gone): a new download under a new key.
+    let k3 = fresh_key();
+    let ClaimOutcome::Claimed { entry, started } = r
+        .claim_entry(alice, e1.id, Uuid::now_v7(), &k3, true, 2, t0() + mins(4))
+        .await
+        .unwrap()
+    else {
+        panic!("limit reached")
+    };
+    assert!(started);
+    assert_eq!(
+        (
+            entry.id,
+            entry.state,
+            entry.match_kind,
+            entry.requested_by,
+            entry.storage_key.as_str(),
+            entry.bytes,
+            entry.duration_ms,
+            entry.alignment.clone(),
+            entry.created_at,
+            entry.last_used_at,
+        ),
+        (
+            id,
+            CacheState::Preparing,
+            CacheMatch::Pending,
+            Some(alice),
+            k3.as_str(),
+            0,
+            None,
+            None,
+            t0(),
+            t0() + mins(4)
+        )
+    );
+
+    // Concurrent claims of one episode: exactly one starts, all share one entry.
+    let e2 = episode(r, p.id, year(2024)).await;
+    let mut us = Vec::new();
+    for _ in 0..4 {
+        us.push(user(r, false).await);
+    }
+    let (a, b, c, d) = tokio::join!(
+        claim_as(r, us[0], e2.id, false, 2, t0()),
+        claim_as(r, us[1], e2.id, false, 2, t0()),
+        claim_as(r, us[2], e2.id, false, 2, t0()),
+        claim_as(r, us[3], e2.id, false, 2, t0()),
+    );
+    let (started, ids) = started_and_ids(&[a.clone(), b, c, d]);
+    assert_eq!(started, 1);
+    assert_eq!(ids.len(), 1);
+
+    // Concurrent restarts of its failed row: exactly one starts.
+    r.entry_failed(a.0.id, &a.0.storage_key, "download")
+        .await
+        .unwrap();
+    let (a, b, c, d) = tokio::join!(
+        claim_as(r, us[0], e2.id, false, 2, t0() + mins(1)),
+        claim_as(r, us[1], e2.id, false, 2, t0() + mins(1)),
+        claim_as(r, us[2], e2.id, false, 2, t0() + mins(1)),
+        claim_as(r, us[3], e2.id, false, 2, t0() + mins(1)),
+    );
+    let claims = [a, b, c, d];
+    let (started, ids) = started_and_ids(&claims);
+    assert_eq!(started, 1);
+    assert_eq!(ids.len(), 1);
+    let starter = claims.iter().find(|(_, s)| *s).unwrap().0.clone();
+    let now = cache_entry(r, starter.id).await;
+    assert_eq!(now, starter);
+    assert_eq!(now.state, CacheState::Preparing);
+
+    // The per-user limit: a third episode while carol has 2 preparing.
+    let (carol, dave) = (user(r, false).await, user(r, false).await);
+    let e3 = episode(r, p.id, year(2024)).await;
+    let e4 = episode(r, p.id, year(2024)).await;
+    let e5 = episode(r, p.id, year(2024)).await;
+    let (c3, started) = claim_as(r, carol, e3.id, false, 2, t0()).await;
+    assert!(started);
+    assert!(claim_as(r, carol, e4.id, false, 2, t0()).await.1);
+    assert_eq!(
+        r.claim_entry(carol, e5.id, Uuid::now_v7(), &fresh_key(), false, 2, t0())
+            .await
+            .unwrap(),
+        ClaimOutcome::LimitReached
+    );
+    assert_eq!(r.entry_for_episode(e5.id).await.unwrap(), None);
+    // Another user's claim of that episode succeeds, and carol may join it:
+    // joining takes no slot.
+    let (c5, started) = claim_as(r, dave, e5.id, false, 2, t0()).await;
+    assert!(started);
+    let (joined, started) = claim_as(r, carol, e5.id, false, 2, t0()).await;
+    assert!(!started);
+    assert_eq!(joined.id, c5.id);
+    // Restarting a failed row needs a slot too.
+    r.entry_failed(c5.id, &c5.storage_key, "download")
+        .await
+        .unwrap();
+    assert_eq!(
+        r.claim_entry(carol, e5.id, Uuid::now_v7(), &fresh_key(), false, 2, t0())
+            .await
+            .unwrap(),
+        ClaimOutcome::LimitReached
+    );
+    assert_eq!(cache_entry(r, c5.id).await.state, CacheState::Failed);
+    // A finished download frees the slot.
+    assert!(
+        r.entry_ready(c3.id, &c3.storage_key, &ready_file(10))
+            .await
+            .unwrap()
+    );
+    let (restarted, started) = claim_as(r, carol, e5.id, false, 2, t0()).await;
+    assert!(started);
+    assert_eq!((restarted.id, restarted.requested_by), (c5.id, Some(carol)));
+}
+
+async fn cache_entry_guards<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, year(2024)).await;
+    let u = user(r, false).await;
+    let (preparing, _) = claim_as(r, u, e.id, false, 2, t0()).await;
+    let (id, key) = (preparing.id, preparing.storage_key.clone());
+    let stale = fresh_key();
+
+    // A stale key changes nothing, and a preparing row takes no match.
+    assert!(!r.entry_ready(id, &stale, &ready_file(5)).await.unwrap());
+    r.entry_failed(id, &stale, "download").await.unwrap();
+    r.delete_entry(id, &stale).await.unwrap();
+    assert!(
+        !r.entry_matched(id, &key, CacheMatch::Identical, Some(1), None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(cache_entry(r, id).await, preparing);
+
+    // The download's own key marks it ready, once.
+    let file = ReadyFile {
+        bytes: 36_355_497,
+        mime: Some("audio/mpeg".to_string()),
+        etag: Some("\"abc\"".to_string()),
+        content_length: Some(36_355_497),
+    };
+    assert!(r.entry_ready(id, &key, &file).await.unwrap());
+    let ready = cache_entry(r, id).await;
+    assert_eq!(
+        (
+            ready.state,
+            ready.match_kind,
+            ready.bytes,
+            ready.mime.as_deref(),
+            ready.etag.as_deref(),
+            ready.content_length
+        ),
+        (
+            CacheState::Ready,
+            CacheMatch::Pending,
+            36_355_497,
+            Some("audio/mpeg"),
+            Some("\"abc\""),
+            Some(36_355_497)
+        )
+    );
+    assert!(r.preparing_entries().await.unwrap().is_empty());
+    assert_eq!(r.pending_matches().await.unwrap(), vec![ready.clone()]);
+    assert!(!r.entry_ready(id, &key, &file).await.unwrap());
+    // A ready row never turns failed.
+    r.entry_failed(id, &key, "download").await.unwrap();
+    assert_eq!(cache_entry(r, id).await, ready);
+
+    // Matches: a stale key is dropped; unmatched is not terminal.
+    assert!(
+        !r.entry_matched(id, &stale, CacheMatch::Identical, Some(150_000), None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(cache_entry(r, id).await, ready);
+    assert!(
+        r.entry_matched(id, &key, CacheMatch::Unmatched, Some(150_000), None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(cache_entry(r, id).await.match_kind, CacheMatch::Unmatched);
+    assert!(r.pending_matches().await.unwrap().is_empty());
+    assert!(
+        r.entry_matched(id, &key, CacheMatch::Identical, Some(150_000), None)
+            .await
+            .unwrap()
+    );
+    let identical = cache_entry(r, id).await;
+    assert_eq!(
+        (
+            identical.match_kind,
+            identical.duration_ms,
+            identical.alignment
+        ),
+        (CacheMatch::Identical, Some(150_000), None)
+    );
+
+    // The alignment JSON round-trips.
+    let alignment = CacheAlignment {
+        pieces: vec![
+            CopyPiece {
+                start_ms: 0,
+                end_ms: 60_000,
+                offset_ms: 0,
+            },
+            CopyPiece {
+                start_ms: 60_000,
+                end_ms: 150_000,
+                offset_ms: 25_000,
+            },
+        ],
+        copy_slots: vec![CopySlot {
+            id: Uuid::now_v7(),
+            start_ms: 60_000,
+            end_ms: 85_000,
+        }],
+    };
+    assert!(
+        r.entry_matched(
+            id,
+            &key,
+            CacheMatch::Aligned,
+            Some(175_000),
+            Some(&alignment)
+        )
+        .await
+        .unwrap()
+    );
+    let aligned = cache_entry(r, id).await;
+    assert_eq!(
+        (aligned.match_kind, aligned.duration_ms, aligned.alignment),
+        (CacheMatch::Aligned, Some(175_000), Some(alignment))
+    );
+
+    // An alignment that does not parse reads as unmatched, not as an error.
+    r.exec(format!(
+        "UPDATE cache_entries SET alignment = 'not json' WHERE id = '{id}'"
+    ))
+    .await;
+    let broken = cache_entry(r, id).await;
+    assert_eq!(
+        (broken.match_kind, broken.alignment),
+        (CacheMatch::Unmatched, None)
+    );
+
+    // Touch; then only the right key deletes.
+    r.touch_entry(id, t0() + mins(30)).await.unwrap();
+    assert_eq!(cache_entry(r, id).await.last_used_at, t0() + mins(30));
+    r.delete_entry(id, &key).await.unwrap();
+    assert_eq!(r.entry_by_id(id).await.unwrap(), None);
+    assert_eq!(r.entry_for_episode(e.id).await.unwrap(), None);
+}
+
+async fn cache_entry_adopt<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let e1 = episode(r, p.id, year(2024)).await;
+    let e2 = episode(r, p.id, year(2024)).await;
+    let e3 = episode(r, p.id, year(2024)).await;
+    let u = user(r, false).await;
+    let file = ready_file(2_400_000);
+    let adopted =
+        |id: Uuid, episode: Uuid, key: &str, duration_ms: i64, at: DateTime<Utc>| CacheEntry {
+            id,
+            episode_id: Some(episode),
+            requested_by: None,
+            state: CacheState::Ready,
+            match_kind: CacheMatch::Identical,
+            alignment: None,
+            storage_key: key.to_string(),
+            mime: file.mime.clone(),
+            bytes: file.bytes,
+            duration_ms: Some(duration_ms),
+            etag: file.etag.clone(),
+            content_length: file.content_length,
+            error: None,
+            created_at: t0(),
+            last_used_at: at,
+        };
+
+    // No row: adopted, ready and identical, with no requester.
+    let (id1, k1) = (Uuid::now_v7(), fresh_key());
+    assert!(
+        r.adopt_entry(id1, e1.id, &k1, &file, 150_000, t0())
+            .await
+            .unwrap()
+    );
+    let first = adopted(id1, e1.id, &k1, 150_000, t0());
+    assert_eq!(cache_entry(r, id1).await, first);
+
+    // A ready row is left alone.
+    assert!(
+        !r.adopt_entry(
+            Uuid::now_v7(),
+            e1.id,
+            &fresh_key(),
+            &ready_file(9),
+            1,
+            t0() + mins(1)
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(cache_entry(r, id1).await, first);
+
+    // A failed row is replaced, keeping its id.
+    let (failed, _) = claim_as(r, u, e2.id, false, 2, t0()).await;
+    r.entry_failed(failed.id, &failed.storage_key, "download")
+        .await
+        .unwrap();
+    let k2 = fresh_key();
+    assert!(
+        r.adopt_entry(Uuid::now_v7(), e2.id, &k2, &file, 120_000, t0() + mins(2))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        cache_entry(r, failed.id).await,
+        adopted(failed.id, e2.id, &k2, 120_000, t0() + mins(2))
+    );
+
+    // A preparing row (a player's download) is left alone.
+    let (preparing, _) = claim_as(r, u, e3.id, false, 2, t0()).await;
+    assert!(
+        !r.adopt_entry(
+            Uuid::now_v7(),
+            e3.id,
+            &fresh_key(),
+            &file,
+            150_000,
+            t0() + mins(3)
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(cache_entry(r, preparing.id).await, preparing);
+    assert_eq!(
+        r.count("SELECT COUNT(*) FROM cache_entries".to_string())
+            .await,
+        3
+    );
+}
+
+async fn cache_eviction_queries_and_usage<R: Repo>(r: &R) {
+    assert_eq!(r.cache_usage().await.unwrap(), CacheUsage::default());
+    let p = podcast(r, 1).await;
+    let alice = user(r, false).await;
+    let mut eps = Vec::new();
+    for _ in 0..5 {
+        eps.push(episode(r, p.id, year(2024)).await);
+    }
+    let ids = |v: Vec<CacheEntry>| v.into_iter().map(|e| e.id).collect::<Vec<_>>();
+
+    // Three ready entries of 100, 200 and 300 bytes, used at t0, +10 and +20 min.
+    let mut ready = Vec::new();
+    for (i, e) in eps[..3].iter().enumerate() {
+        let id = Uuid::now_v7();
+        let n = i as i64 + 1;
+        assert!(
+            r.adopt_entry(
+                id,
+                e.id,
+                &fresh_key(),
+                &ready_file(100 * n),
+                150_000,
+                t0() + mins(10 * (n - 1))
+            )
+            .await
+            .unwrap()
+        );
+        ready.push(id);
+    }
+    let (a, b, c) = (ready[0], ready[1], ready[2]);
+    // A preparing and a failed row, both older than any ready one.
+    let (prep, _) = claim_as(r, alice, eps[3].id, false, 2, t0() - mins(60)).await;
+    let (failed, _) = claim_as(r, alice, eps[4].id, false, 2, t0() - mins(60)).await;
+    r.entry_failed(failed.id, &failed.storage_key, "download")
+        .await
+        .unwrap();
+
+    // Ready rows only, least recently used first, at most `limit`.
+    assert_eq!(
+        ids(r.evictable_entries(t0() + mins(30), 100).await.unwrap()),
+        vec![a, b, c]
+    );
+    assert_eq!(
+        ids(r.evictable_entries(t0() + mins(30), 2).await.unwrap()),
+        vec![a, b]
+    );
+    assert_eq!(
+        ids(r.evictable_entries(t0() + mins(15), 100).await.unwrap()),
+        vec![a, b]
+    );
+    r.touch_entry(a, t0() + mins(40)).await.unwrap();
+    assert_eq!(
+        ids(r.evictable_entries(t0() + mins(60), 100).await.unwrap()),
+        vec![b, c, a]
+    );
+
+    assert_eq!(
+        r.cache_usage().await.unwrap(),
+        CacheUsage {
+            entries: 3,
+            bytes: 600,
+            preparing: 1,
+            oldest_used: Some(t0() + mins(10)),
+        }
+    );
+
+    // Expiry takes ready rows only…
+    assert_eq!(
+        ids(r.entries_to_expire(t0() + mins(15)).await.unwrap()),
+        vec![b]
+    );
+    // …plus every row whose episode was deleted, whatever its state. Two rows
+    // with a NULL episode coexist under the unique index.
+    r.exec(format!("DELETE FROM episodes WHERE id = '{}'", eps[2].id))
+        .await;
+    r.exec(format!("DELETE FROM episodes WHERE id = '{}'", eps[3].id))
+        .await;
+    assert_eq!(cache_entry(r, c).await.episode_id, None);
+    assert_eq!(cache_entry(r, prep.id).await.episode_id, None);
+    assert_eq!(
+        ids(r.entries_to_expire(t0() + mins(15)).await.unwrap()),
+        vec![prep.id, b, c]
+    );
+    // A podcast delete reaches its episodes' entries too.
+    let gone = podcast(r, 0).await;
+    let ge = episode(r, gone.id, year(2024)).await;
+    let g = Uuid::now_v7();
+    assert!(
+        r.adopt_entry(g, ge.id, &fresh_key(), &ready_file(1), 1, t0() + mins(50))
+            .await
+            .unwrap()
+    );
+    PodcastRepo::delete(r, gone.id).await.unwrap();
+    assert_eq!(cache_entry(r, g).await.episode_id, None);
+    assert_eq!(
+        ids(r.entries_to_expire(t0() + mins(15)).await.unwrap()),
+        vec![prep.id, b, c, g]
+    );
+
+    // A user delete keeps the rows, without a requester.
+    UserRepo::delete(r, alice).await.unwrap();
+    assert_eq!(cache_entry(r, prep.id).await.requested_by, None);
+    assert_eq!(cache_entry(r, failed.id).await.requested_by, None);
+
+    // A failed row restarted by a later claim, then failed again: created
+    // at -60 min, last used at +30 min.
+    let bob = user(r, false).await;
+    let late = episode(r, p.id, year(2024)).await;
+    let (old, _) = claim_as(r, bob, late.id, false, 2, t0() - mins(60)).await;
+    r.entry_failed(old.id, &old.storage_key, "download")
+        .await
+        .unwrap();
+    let (restarted, started) = claim_as(r, bob, late.id, false, 2, t0() + mins(30)).await;
+    assert!(started);
+    assert_eq!(restarted.id, old.id);
+    r.entry_failed(restarted.id, &restarted.storage_key, "busy")
+        .await
+        .unwrap();
+
+    // Failed rows last used strictly before the cutoff, whatever their creation.
+    assert_eq!(r.delete_failed_entries(t0() - mins(60)).await.unwrap(), 0);
+    assert_eq!(r.delete_failed_entries(t0()).await.unwrap(), 1);
+    assert_eq!(r.entry_by_id(failed.id).await.unwrap(), None);
+    assert_eq!(cache_entry(r, old.id).await.state, CacheState::Failed);
+    assert_eq!(r.delete_failed_entries(t0()).await.unwrap(), 0);
+    assert_eq!(r.delete_failed_entries(t0() + mins(31)).await.unwrap(), 1);
+    assert_eq!(r.entry_by_id(old.id).await.unwrap(), None);
+    assert_eq!(
+        r.count("SELECT COUNT(*) FROM cache_entries".to_string())
+            .await,
+        5
     );
 }

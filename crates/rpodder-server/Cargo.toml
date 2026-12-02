@@ -31,7 +31,7 @@ rand = { workspace = true }
 clap = { workspace = true }
 sqlx = { workspace = true }
 lettre = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["stream"] }
 urlencoding = { workspace = true }
 rust-embed = { workspace = true, optional = true }
 mime_guess = { version = "2", optional = true }
@@ -39,13 +39,15 @@ base64 = "0.23"
 sha1 = "0.11"
 bytes = "1"
 rpodder-audio = { workspace = true, optional = true }
-libc = { version = "0.2", optional = true }
+libc = "0.2"
+hmac = "0.13"
+sha2 = "0.11"
 
 [features]
 default = ["web-ui", "audio-analysis"]
 web-ui = ["dep:rust-embed", "dep:mime_guess"]
 # Recurring jingle and ad detection (decoding, Chromaprint, matching).
-audio-analysis = ["dep:rpodder-audio", "dep:libc"]
+audio-analysis = ["dep:rpodder-audio"]
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

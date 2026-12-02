@@ -157,16 +157,23 @@ assert_json "admin analysis: done >= 6" "$stats" '.done >= 6' "true"
 assert_json "admin analysis: analysis enabled" "$stats" '.enabled' "true"
 assert_json "mock-rss: each episode fetched once" "$(( $(mock_jingle_gets) - JINGLE_BASE ))" '.' "6"
 
-# --- 10. Re-analyse a: four jobs requeued, four fetches ---
+# --- 10. Re-analyse a: four jobs requeued. With the episode cache on, the
+# re-analysis reads the files the first analysis kept (no new fetch); with it
+# off, it downloads the four episodes again. ---
+if [ "$(http_body "${RPODDER_URL}/api/admin/cache" -u "$AUTH_HEADER" | jq -r '.backend')" = "off" ]; then
+  REANALYSIS_GETS=10
+else
+  REANALYSIS_GETS=6
+fi
 body=$(http_post_body "${RPODDER_URL}/api/admin/analysis/reanalyse?podcast=${ENC_A}" -u "$AUTH_HEADER")
 assert_json "reanalyse a: requeued 4" "$body" '.requeued' "4"
 reanalysed() {
-  [ "$(( $(mock_jingle_gets) - JINGLE_BASE ))" = "10" ] \
+  [ "$(( $(mock_jingle_gets) - JINGLE_BASE ))" = "$REANALYSIS_GETS" ] \
     && settled "$FEED_A" "$A1" "done" && settled "$FEED_A" "$A2" "done" \
     && settled "$FEED_A" "$A3" "done" && settled "$FEED_A" "$A4" "done"
 }
-seg_wait "segments: a re-analysed (10 fetches, all done)" 240 reanalysed
-assert_json "mock-rss: 10 fetches after re-analysis" "$(( $(mock_jingle_gets) - JINGLE_BASE ))" '.' "10"
+seg_wait "segments: a re-analysed (${REANALYSIS_GETS} fetches, all done)" 240 reanalysed
+assert_json "mock-rss: ${REANALYSIS_GETS} fetches after re-analysis" "$(( $(mock_jingle_gets) - JINGLE_BASE ))" '.' "$REANALYSIS_GETS"
 assert_seg "a/ep4: ad still at 80-96 s after re-analysis" "$(segments_of "$FEED_A" "$A4")" ad 80 96
 
 # --- 11. Reports: the admin test user reports ep1's ad, which is suppressed ---

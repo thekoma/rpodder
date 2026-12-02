@@ -2,7 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  durationMatches, shouldPoll, mismatchKnown, shouldAskCopy, visibleSegments, segmentAt, markerBoxes, summary, statusLabel, statusLed,
+  durationMatches, segmentsApply, shouldPoll, mismatchKnown, shouldAskCopy, visibleSegments, segmentAt, markerBoxes, summary, statusLabel,
+  statusLed,
 } from './segments.ts';
 
 const seg = (kind, start_ms, end_ms) => ({ id: `${kind}${start_ms}`, start_ms, end_ms, kind, confidence: 0.9 });
@@ -194,4 +195,50 @@ test('statusLed: working, hidden, error, or none', () => {
   assert.equal(statusLed(withCopy('matched'), true), null);
   // Asked, but the answer carried no copy: nothing more will come.
   assert.equal(statusLed(resp('done'), false, false, true), 'hidden');
+});
+
+// A response for a cache entry (`cache_entry: true`) refers to the file the server holds: its `copy` says
+// whether the segments apply, whatever length the browser measures (VBR MP3 estimates differ).
+const cached = (copy, extra = {}) => resp('done', { cache_entry: true, copy, segments: [seg('ad', 1000, 5000)], ...extra });
+const matched = { status: 'matched', reason: null };
+const pendingCopy = { status: 'pending', reason: null };
+const notAligned = { status: 'unavailable', reason: 'not_aligned' };
+
+test('segmentsApply: without cache_entry it is durationMatches', () => {
+  assert.equal(segmentsApply(null, 100), null);
+  assert.equal(segmentsApply(resp('done'), 100), true);
+  assert.equal(segmentsApply(resp('done'), 130), false);
+  assert.equal(segmentsApply(resp('done'), 0), null);
+  assert.equal(segmentsApply(resp('done', { copy: matched }), 130), false);
+});
+
+test('segmentsApply: a cache entry bypasses the length check and follows its copy status', () => {
+  assert.equal(segmentsApply(cached(matched), 130), true);
+  assert.equal(segmentsApply(cached(matched), 0), true);
+  assert.equal(segmentsApply(cached(pendingCopy), 100), false);
+  assert.equal(segmentsApply(cached(notAligned), 100), false);
+  // No copy at all: back to the length check.
+  assert.equal(segmentsApply(cached(null), 100), true);
+  assert.equal(segmentsApply(cached(null), 130), false);
+});
+
+test('visibleSegments and mismatchKnown follow a cache entry', () => {
+  assert.equal(visibleSegments(cached(matched), 130).length, 1);
+  assert.deepEqual(visibleSegments(cached(pendingCopy), 100), []);
+  assert.equal(mismatchKnown(cached(matched), 130), false);
+  // A known mismatch with a copy answer never asks the server about the copy.
+  assert.equal(shouldAskCopy(cached(notAligned), 100, false), false);
+});
+
+test('statusLabel and statusLed for a cache entry', () => {
+  const label = (r) => statusLabel(r, segmentsApply(r, 130));
+  const led = (r) => statusLed(r, segmentsApply(r, 130));
+  assert.equal(label(cached(matched)).text, '1 ad marked');
+  assert.equal(led(cached(matched)), null);
+  assert.equal(label(cached(pendingCopy, { segments: [] })).text, 'Matching markers…');
+  assert.equal(led(cached(pendingCopy, { segments: [] })), 'working');
+  assert.equal(label(cached(notAligned, { segments: [] })).text, 'Markers hidden');
+  assert.equal(led(cached(notAligned, { segments: [] })), 'hidden');
+  // The episode itself is still being analysed.
+  assert.equal(label(cached(pendingCopy, { status: 'queued', segments: [] })).text, 'Analysing…');
 });

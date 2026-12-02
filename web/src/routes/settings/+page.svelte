@@ -6,6 +6,7 @@
   import { browser } from '$app/env';
   import { player } from '#lib/player.svelte.js';
   import ThemeSwitch from '#lib/components/ThemeSwitch.svelte';
+  import ServerSettings from '#lib/components/ServerSettings.svelte';
   import { notify } from '#lib/toast.svelte.js';
   import { loadSkipPrefs, setSkipPref, skipPrefs } from '#lib/skipPrefs.svelte.js';
   import { WEB_DEVICE_ID, getWebSettings, groupLabel, joinSyncGroup, setSyncPositions, type WebSettings } from '#lib/webDevice.js';
@@ -262,4 +263,6 @@
       </form>
     </section>
   </div>
+
+  {#if auth.isAdmin}<div class="pt-6"><ServerSettings /></div>{/if}
 </div>

@@ -214,12 +214,16 @@ async fn cleanup_fingerprints(db: &Db, s: &AnalysisSettings, now: DateTime<Utc>)
 const FULL_PASS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// The scheduler loop: a full pass at `start_at`, then the podcasts feed
-/// reads report, and another full pass every 30 minutes. Errors are logged
-/// and never stop the loop.
+/// reads report, and another full pass every 30 minutes. Each pass reads the
+/// settings in effect. Errors are logged and never stop the loop.
 #[cfg(feature = "audio-analysis")]
-pub async fn run(db: std::sync::Arc<Db>, s: AnalysisSettings, start_at: tokio::time::Instant) {
+pub async fn run(
+    db: std::sync::Arc<Db>,
+    live: std::sync::Arc<crate::settings::LiveSettings>,
+    start_at: tokio::time::Instant,
+) {
     tokio::time::sleep_until(start_at).await;
-    if let Err(e) = full_pass(&db, &s, Utc::now()).await {
+    if let Err(e) = full_pass(&db, &live.analysis(), Utc::now()).await {
         warn!(error = %e, "analysis full pass failed");
     }
     let mut last_full = tokio::time::Instant::now();
@@ -228,6 +232,7 @@ pub async fn run(db: std::sync::Arc<Db>, s: AnalysisSettings, start_at: tokio::t
             _ = super::SCHEDULER_WAKE.notified() => {}
             _ = tokio::time::sleep(FULL_PASS_INTERVAL) => {}
         }
+        let s = live.analysis();
         for podcast_id in super::take_pending() {
             if let Err(e) = ensure_jobs_for_podcast(&db, &s, podcast_id, Utc::now()).await {
                 warn!(%podcast_id, error = %e, "analysis scheduling failed");

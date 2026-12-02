@@ -1,22 +1,28 @@
 <script lang="ts">
-  import { RefreshCw, UserPlus, X, KeyRound, Mail, ShieldCheck, ShieldOff, UserX, UserCheck, Trash2 } from '@lucide/svelte';
+  import {
+    RefreshCw, UserPlus, X, KeyRound, Mail, ShieldCheck, ShieldOff, UserX, UserCheck, Trash2, CircleAlert, TriangleAlert,
+    SlidersHorizontal,
+  } from '@lucide/svelte';
   import { auth } from '#lib/auth.svelte.js';
   import {
     getAdminUsers, getAdminStats, createAdminUser, deactivateUser, activateUser,
     setUserRole, deleteUser, forceUpdateFeeds, getBuildInfo,
     getAnalysisAdmin, reanalyse, purgeAnalysis, type AnalysisAdmin,
-    adminResetPassword, adminSetPassword,
+    adminResetPassword, adminSetPassword, getAdminCache, type AdminCache,
     type AdminUser, type AdminStats, type BuildInfo
   } from '#lib/api.js';
   import { goto } from '$app/navigation';
   import { browser } from '$app/env';
   import { notify, notifyError } from '#lib/toast.svelte.js';
-  import { formatClock } from '#lib/format.js';
+  import { formatClock, formatDate } from '#lib/format.js';
+  import { cacheWarningText } from '#lib/cacheLogic.js';
 
   let users = $state<AdminUser[]>([]);
   let adminStats = $state<AdminStats | null>(null);
   let health = $state<BuildInfo | null>(null);
   let analysis = $state<AnalysisAdmin | null>(null);
+  // Only for its problem and cleanup warning; the cache's space and limits are in Settings → Server.
+  let cache = $state<AdminCache | null>(null);
   let analysisUrl = $state('');
   let analysisBusy = $state(false);
   let loading = $state(true);
@@ -38,11 +44,14 @@
   });
 
   function loadData() {
-    Promise.all([getAdminUsers(), getAdminStats(), getBuildInfo(), getAnalysisAdmin()]).then(([u, s, h, an]) => {
+    Promise.all([
+      getAdminUsers(), getAdminStats(), getBuildInfo(), getAnalysisAdmin(), getAdminCache(),
+    ]).then(([u, s, h, an, c]) => {
       users = u;
       adminStats = s;
       health = h;
       analysis = an;
+      cache = c;
     }).catch(() => {}).finally(() => { loading = false; });
   }
 
@@ -325,6 +334,33 @@
             </div>
           </div>
         {/if}
+
+        <a href="/settings#server" class="inline-flex items-center gap-1.5 text-sm font-semibold text-ink-2 underline underline-offset-2 hover:text-ink">
+          <SlidersHorizontal class="w-4 h-4" aria-hidden="true" /> Analysis and cache limits are in Settings
+        </a>
+      </section>
+    {/if}
+
+    {#if cache && (cache.problem || cache.warning?.still_low)}
+      <!-- Only what needs the admin's attention. The last cleanup is never cleared and deleting
+           for max size is routine, so it shows here only while the disk is still low;
+           the full notice, the space and the limits are in Settings → Server. -->
+      <section aria-labelledby="cache-heading" class="space-y-3">
+        <h2 id="cache-heading" class="text-base font-bold">Episode cache</h2>
+        {#if cache.problem}
+          <div class="notice border-danger/40">
+            <CircleAlert class="w-5 h-5 text-danger shrink-0" />
+            <p>{cache.problem}</p>
+          </div>
+        {:else if cache.warning?.still_low}
+          <div class="notice border-warning/40">
+            <TriangleAlert class="w-5 h-5 text-warning shrink-0" />
+            <p>{cacheWarningText(cache.warning, formatDate(cache.warning.at))}</p>
+          </div>
+        {/if}
+        <a href="/settings#server-cache" class="inline-flex items-center gap-1.5 text-sm font-semibold text-ink-2 underline underline-offset-2 hover:text-ink">
+          <SlidersHorizontal class="w-4 h-4" aria-hidden="true" /> Cache space and limits
+        </a>
       </section>
     {/if}
   {/if}

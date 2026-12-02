@@ -333,6 +333,12 @@
   .field:disabled {
     opacity: 0.6;
   }
+  .field[aria-invalid='true'] {
+    border-color: var(--danger);
+  }
+  .field[aria-invalid='true']:focus {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 22%, transparent);
+  }
   select.field {
     appearance: none;
     padding-right: 2rem;

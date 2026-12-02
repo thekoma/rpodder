@@ -316,6 +316,68 @@ Queues an episode, and optionally the next ones, for analysis. Requires authenti
 | `404` | Analysis is off, the podcast or episode is unknown, or the feed is private and the user isn't subscribed |
 | `429` | The user already has 20 requested jobs waiting. Nothing is queued |
 
+### Episode cache
+
+Used by the web player when the [episode cache](../admin-guide/episode-cache.md) is on (`episode_cache` in `GET /api/2/me`). All routes need authentication. An entry has no owner: whoever may play the episode may use it.
+
+```
+POST /api/2/me/cache
+{"podcast": "https://example.com/feed.xml", "episode": "https://example.com/ep12.mp3"}
+```
+
+Prepares the episode's cache entry, downloading it if needed. `podcast` and `episode` are looked up as for `/api/2/me/segments`.
+
+```
+GET /api/2/me/cache?podcast={feed_url}&episode={episode_url}
+```
+
+Looks up the entry without starting a download. Both parameters are required (`400` `{"error": "invalid query"}` otherwise). Besides the views below it can answer `{"state": "none"}`: there is no entry, or its file is gone.
+
+```
+GET /api/2/me/cache/{id}
+```
+
+Returns the entry's current view (`ready`, `preparing` or `failed`). A ready entry counts as used; a stalled `preparing` entry is queued again, and if the queue is full it becomes `failed` with `busy`. A malformed or unknown id, an entry the user may not use, and a server with the cache off all give `404`.
+
+**Views**:
+
+```json
+{"state": "ready", "id": "0193…", "url": "/api/2/me/cache/0193…/audio", "expires_at": null, "match": "aligned"}
+{"state": "preparing", "id": "0193…", "received": 12000000, "total": 36355497}
+{"state": "failed", "id": "0193…", "error": "download"}
+{"state": "off"}
+{"state": "none"}
+```
+
+| State | Meaning |
+|-------|---------|
+| `ready` | `url` plays the file: a path on this server (disk backend) or a presigned S3 link, in which case `expires_at` is when it stops working (6 hours) and `GET /api/2/me/cache/{id}` returns a fresh one. `match` is `identical` (the same as the analysed copy), `aligned` (differs, aligned to it), `unmatched` (couldn't be aligned) or `pending` (not compared yet) |
+| `preparing` | Being downloaded. `received` is 0 while it waits in the queue; `total` is `null` when the publisher doesn't say |
+| `failed` | `error` is `too_large`, `download`, `store` or `busy`. A later `POST` starts the download again |
+| `off` | The cache is off or misconfigured, or this episode isn't cached (not analysable, or not from a feed read) |
+| `none` | Only for the `GET` lookup: no entry yet |
+
+Views never contain the publisher's address or who started the download.
+
+**Statuses**:
+
+| Status | Meaning |
+|--------|---------|
+| `200` | A `ready`, `failed`, `off` or `none` view |
+| `202` | `POST`: the entry is `preparing`, whoever started it |
+| `400` | `POST`: `{"error": "invalid body"}`, the body isn't a JSON object with string `podcast` and `episode`. `GET` lookup: `{"error": "invalid query"}` |
+| `404` | `{"error": "not found"}`: unknown episode or id, or a private feed the user isn't subscribed to |
+| `429` | `POST`: `{"error": "too many downloads in progress"}`, the user already started 2 that are still running |
+| `503` | `POST`: `{"error": "busy"}`, the download queue is full |
+
+```
+GET /api/2/me/cache/{id}/audio
+```
+
+Disk backend only (`404` with S3, where the player uses the presigned `url`): the file itself, after the same access check. Range requests answer `206`; `Accept-Ranges: bytes` is always sent. `Content-Type` is the entry's type, `Content-Disposition` is `inline`, `Cache-Control` is `private, max-age=0`, and `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox` are set. Anonymous requests get `401`; a malformed id, no access, an entry that isn't ready and a missing file give `404`.
+
+**Segments for a cached file.** `GET /api/2/me/segments` accepts an optional `cache={id}`. When the entry is ready and belongs to the episode, the response describes the cached file: segments are moved onto it, `analysed_duration_ms` is the file's duration, `copy.status` is `matched`, `pending` (no segments yet, poll again) or `unavailable` (`not_aligned`), and the response has `"cache_entry": true`. In any other case (unknown or foreign id, entry not ready) the id is ignored and the response is the usual one without `cache_entry`.
+
 ### Chapters mirror
 
 `GET /api/2/chapters/{username}.json` appends the episode's intro, outro and ad segments to the user's own chapters, when the feed is not private-looking or the user is subscribed:

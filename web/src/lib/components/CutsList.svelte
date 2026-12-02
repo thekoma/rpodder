@@ -2,14 +2,14 @@
   import { Flag } from '@lucide/svelte';
   import { player } from '#lib/player.svelte.js';
   import { effectivePrefs } from '#lib/skipPrefs.svelte.js';
-  import { durationMatches, statusLabel, statusLed, visibleSegments } from '#lib/segments.js';
+  import { segmentsApply, statusLabel, statusLed, visibleSegments } from '#lib/segments.js';
   import { cutLength, cutStates, kindName } from '#lib/seekBar.js';
   import { formatClock } from '#lib/format.js';
   import { reportSegment, unreportSegment, type Segment } from '#lib/api.js';
   import { notify, notifyError } from '#lib/toast.svelte.js';
 
   let segs = $derived(visibleSegments(player.analysis, player.mediaDuration));
-  let durOk = $derived(durationMatches(player.mediaDuration, player.analysis?.analysed_duration_ms ?? null));
+  let durOk = $derived(segmentsApply(player.analysis, player.mediaDuration));
   let label = $derived(statusLabel(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
   let led = $derived(statusLed(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
   let done = $derived(player.analysis?.status === 'done');

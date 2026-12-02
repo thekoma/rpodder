@@ -736,14 +736,19 @@ pub async fn force_single_feed_update(
     Ok((code, Json(body)))
 }
 
-/// GET /api/2/me — current user info (authenticated)
-pub async fn me(Extension(auth_user): Extension<AuthUser>) -> impl IntoResponse {
+/// GET /api/2/me — current user info (authenticated), plus `episode_cache`:
+/// whether the web player goes through the instance's episode cache.
+pub async fn me(
+    State(state): State<AppState>,
+    Extension(auth_user): Extension<AuthUser>,
+) -> impl IntoResponse {
     let u = &auth_user.0;
     Json(serde_json::json!({
         "username": u.username,
         "email": u.email,
         "is_admin": u.is_admin,
         "is_active": u.is_active,
+        "episode_cache": state.cache.is_some(),
     }))
 }
 

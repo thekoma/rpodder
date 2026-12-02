@@ -83,6 +83,7 @@ nav:
     - External Search: admin-guide/external-search.md
     - Feed Management: admin-guide/feeds.md
     - Audio Analysis: admin-guide/audio-analysis.md
+    - Episode Cache: admin-guide/episode-cache.md
   - API Reference:
     - Overview: api/overview.md
     - Authentication: api/auth.md

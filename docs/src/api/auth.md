@@ -83,9 +83,12 @@ Returns info about the authenticated user.
   "username": "myuser",
   "email": "user@example.com",
   "is_admin": true,
-  "is_active": true
+  "is_active": true,
+  "episode_cache": false
 }
 ```
+
+`episode_cache` is `true` when the server's [episode cache](../admin-guide/episode-cache.md) is on. The web player uses it to decide whether to prepare episodes through `/api/2/me/cache`.
 
 ## Listening progress (rpodder extension)
 

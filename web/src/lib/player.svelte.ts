@@ -1,8 +1,14 @@
 // Persistent web audio player with gpodder position sync.
 import { browser } from '$app/env';
 import { SvelteSet } from 'svelte/reactivity';
-import { getPositions, getSegments, probeCopy, reportSkips, uploadEpisodeActions, type CopyProbe, type PlayItem, type Segment, type SegmentsResponse } from './api';
+import {
+  findCached, getCached, getPositions, getSegments, prepareCached, probeCopy, reportSkips, uploadEpisodeActions,
+  type CacheReadyView, type CacheView, type CopyProbe, type PlayItem, type Segment, type SegmentsResponse,
+} from './api';
 import { auth, isAuthError, onSessionEnd, sessionExpired } from './auth.svelte';
+import {
+  CACHE_GIVE_UP_MS, CACHE_HEARTBEAT_MS, SILENT_MP3, mediaDurationFor, mediaErrorAction, needsRefresh, nextPollMs,
+} from './cacheLogic';
 import { localGet, localSet, podcastPositions } from './positions';
 import {
   buildPlayAction,
@@ -22,7 +28,7 @@ import {
   shouldUpload,
   type KnownPosition,
 } from './playerLogic';
-import { POLL_MAX_MS, POLL_MS, durationMatches, shouldAskCopy, shouldPoll, visibleSegments } from './segments';
+import { POLL_MAX_MS, POLL_MS, segmentsApply, shouldAskCopy, shouldPoll, visibleSegments } from './segments';
 import { END_SLACK_S, chain as skipChain, decide, eligible as eligibleSeg } from './skipScheduler';
 import { effectivePrefs, loadSkipPrefs } from './skipPrefs.svelte';
 import { reportOnToastChange, secondsByKind, takeReport, type SkipReport } from './skipReport';
@@ -121,6 +127,25 @@ class Player {
   volumeAdjustable = $state(true);
   error = $state<PlayerError>(null);
   recent = $state<Record<string, KnownPosition>>({});
+  /** The server is downloading the episode into its cache; the play button becomes a progress ring. */
+  preparing = $state<{ received: number; total: number | null } | null>(null);
+  /** The cache couldn't prepare the episode: a `failed` view's error, `busy` or `timeout`. */
+  cacheError = $state<string | null>(null);
+
+  // Episode cache, only with auth.episodeCache. The entry whose file is the source, and its view.
+  #cacheId: string | null = null;
+  #cacheView: CacheReadyView | null = null;
+  // The play intent while no file is loaded yet (silent unlock, the cache's answer, the download).
+  #wantPlay = false;
+  // Stops a load's cache work (a new load, reset, the publisher escape). Not #gen: toggle() bumps
+  // that on every resume, which would stop the heartbeat.
+  #cacheGen = 0;
+  #cachePollTimer: ReturnType<typeof setTimeout> | null = null;
+  #heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  // The entry re-prepared after a media error in this load: a second error shows the error row.
+  #mediaRetried: string | null = null;
+  // A restore loaded the publisher's file: the first Play asks the cache instead.
+  #cacheOnPlay = false;
 
   // Plain (non-reactive) state.
   #audio: HTMLAudioElement | null = null;
@@ -230,14 +255,14 @@ class Player {
     });
     a.addEventListener('error', () => {
       if (!current()) return;
-      void this.#endSegment();
-      this.#ready = false;
-      this.#positioning = false;
-      this.#pendingStart = null;
-      this.#restoreVolume();
-      this.playing = false;
-      this.#stopTimers();
-      this.error = this.#upgraded ? 'secure-version-failed' : 'load';
+      // A cached file that fails (gone from the store, an expired URL) is asked for again, once;
+      // a restored one nobody played yet goes back to the publisher's file, so a reload never downloads.
+      const action = mediaErrorAction({
+        cacheId: this.#cacheId, retried: this.#mediaRetried, restoredIdle: this.#restoredIdle, wantPlay: this.#wantPlay,
+      });
+      if (action === 'recover') this.#recoverCached();
+      else if (action === 'publisher') this.#restoredToPublisher();
+      else this.#failLoad();
     });
 
     window.addEventListener('pagehide', () => {
@@ -257,15 +282,18 @@ class Player {
       this.#channel = new BroadcastChannel('rpodder-player');
       this.#channel.onmessage = (ev: MessageEvent) => {
         const msg = ev.data;
-        if (msg && msg.type === 'playing' && msg.tab !== TAB_ID && !a.paused) a.pause();
+        if (!msg || msg.type !== 'playing' || msg.tab === TAB_ID) return;
+        if (this.#awaitingFile()) this.#intend(false);
+        else if (!a.paused) a.pause();
       };
     }
 
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       const ms = navigator.mediaSession;
       const handlers: [MediaSessionAction, MediaSessionActionHandler][] = [
-        ['play', () => { if (a.paused) this.toggle(); }],
-        ['pause', () => { if (!a.paused) a.pause(); }],
+        // With no file loaded yet (the cache is answering or downloading) they only record the intent.
+        ['play', () => { if (this.#awaitingFile()) this.#intend(true); else if (a.paused) this.toggle(); }],
+        ['pause', () => { if (this.#awaitingFile()) this.#intend(false); else if (!a.paused) a.pause(); }],
         ['seekbackward', d => this.skip(-(d.seekOffset ?? 15))],
         ['seekforward', d => this.skip(d.seekOffset ?? 30)],
         ['seekto', d => { if (d.seekTime != null) this.seek(d.seekTime); }],
@@ -275,6 +303,19 @@ class Player {
       }
     }
     return a;
+  }
+
+  // Today's error row: the source can't be played here.
+  #failLoad() {
+    this.#stopHeartbeat();
+    void this.#endSegment();
+    this.#ready = false;
+    this.#positioning = false;
+    this.#pendingStart = null;
+    this.#restoreVolume();
+    this.playing = false;
+    this.#stopTimers();
+    this.error = this.#upgraded ? 'secure-version-failed' : 'load';
   }
 
   #mirrorDuration() {
@@ -342,8 +383,9 @@ class Player {
     if (!a) return;
     const now = a.currentTime;
     const r = this.analysis;
-    // DAI guard: the playing copy must have the analysed length, else nothing is skipped.
-    if (!r || durationMatches(this.mediaDuration, r.analysed_duration_ms) !== true) {
+    // DAI guard: the playing copy must have the analysed length (or be the cache entry the segments
+    // were matched to), else nothing is skipped.
+    if (!r || segmentsApply(r, this.mediaDuration) !== true) {
       this.#prevPos = now;
       this.#userSeekPending = false;
       this.skipOffer = null;
@@ -475,7 +517,7 @@ class Player {
   skipOffered(): void {
     const seg = this.skipOffer;
     const r = this.analysis;
-    if (!seg || !r || durationMatches(this.mediaDuration, r.analysed_duration_ms) !== true) return;
+    if (!seg || !r || segmentsApply(r, this.mediaDuration) !== true) return;
     const ch = skipChain(this.#visibleSegs(), seg, effectivePrefs());
     const end = ch[ch.length - 1].end_ms / 1000;
     const finishes = end >= this.duration - END_SLACK_S;
@@ -492,6 +534,8 @@ class Player {
 
   /** Once the copy was asked about, every request carries the duration and the probe of the played source. */
   async #fetchSegments(ep: PlayerEpisode): Promise<SegmentsResponse | null> {
+    // A cached file asks by entry id: the server answers for that file, so no duration or probe.
+    if (this.#cacheId !== null) return getSegments(ep.podcastUrl, ep.url, 0, null, this.#cacheId);
     if (!this.#copyAsked) return getSegments(ep.podcastUrl, ep.url);
     const src = this.#src;
     const probe = src ? await (this.#probe ??= probeCopy(src)) : null;
@@ -500,6 +544,8 @@ class Player {
 
   /** Fires once per load, whichever comes last: the analysis response, the first duration or a revised one. */
   #maybeAskCopy(): boolean {
+    // The publisher-copy report never runs for a cached file.
+    if (this.#cacheId !== null) return false;
     const ep = this.episode;
     if (!ep || !shouldAskCopy(this.analysis, this.mediaDuration, this.#copyAsked)) return false;
     this.#copyAsked = true;
@@ -765,9 +811,11 @@ class Player {
     return pickResume(this.recent[normalizeUrl(ep.url)], u ? localGet(u, ep.url) : null);
   }
 
+  // The element's length only while it holds the episode's file (never the silent unlock clip).
   #mediaDuration(ep: PlayerEpisode): number | null {
     const a = this.#audio;
-    return a && Number.isFinite(a.duration) && a.duration > 0 ? a.duration : (ep.duration ?? null);
+    const playsEpisode = a !== null && this.#src !== null && a.src === this.#src;
+    return mediaDurationFor(a ? a.duration : NaN, playsEpisode, ep.duration);
   }
 
   // Settings, then positions. Sets #sync as soon as the settings are known.
@@ -803,8 +851,8 @@ class Player {
     if (!browser) return;
     if (!isSafeMediaUrl(ep.url)) { this.error = 'load'; return; }
     this.#adoptUser(username);
-    // Same episode: toggle, unless its load failed (then retry).
-    if (this.episode && !this.error && normalizeUrl(ep.url) === normalizeUrl(this.episode.url)) {
+    // Same episode: toggle, unless its load failed or the cache couldn't prepare it (then retry).
+    if (this.episode && !this.error && !this.cacheError && normalizeUrl(ep.url) === normalizeUrl(this.episode.url)) {
       this.toggle();
       return;
     }
@@ -867,7 +915,7 @@ class Player {
 
   async #load(username: string, ep: PlayerEpisode, opts: { autoplay: boolean; at?: number }): Promise<void> {
     const gen = ++this.#gen;
-    const a = this.#ensureAudio();
+    this.#ensureAudio();
 
     // Switching episodes as the same user still counts the old toast's skip.
     this.#flushReport();
@@ -884,6 +932,8 @@ class Player {
     this.#restoredIdle = !opts.autoplay;
     this.restoredAt = null;
     this.loading = true;
+    this.#clearCache();
+    this.#wantPlay = opts.autoplay;
 
     this.episode = ep;
     try {
@@ -895,7 +945,9 @@ class Player {
     this.#clearAnalysis();
     const ag = this.#analysisGen;
     this.#analysisStarted = Date.now();
-    void this.#refreshAnalysis(ag, ep, true);
+    // With the cache on, the segments wait for the source (#startAnalysis): a cached file asks by entry id.
+    const viaCache = auth.episodeCache;
+    if (!viaCache) void this.#refreshAnalysis(ag, ep, true);
     this.error = null;
     this.playing = false;
     this.position = opts.autoplay ? 0 : Math.max(0, (opts.at ?? 0) - RESTORE_REWIND_S);
@@ -906,14 +958,19 @@ class Player {
 
     // Start playback synchronously, inside the user gesture (WebKit), muted until the
     // resume position is known and applied. A restore only loads, and waits for a press on Play.
-    const { src, upgraded } = chooseSource(location.protocol, ep.url);
-    this.#upgraded = upgraded;
     this.#positioning = true;
-    if (opts.autoplay) this.#mute();
-    a.src = src;
-    this.#src = a.src;
-    a.playbackRate = this.rate;
-    if (opts.autoplay) a.play().catch(() => { /* autoplay blocked or superseded: stay paused */ });
+    if (!viaCache) {
+      this.#usePublisher(ep, opts.autoplay);
+      this.#cacheOnPlay = !opts.autoplay;
+    } else if (opts.autoplay) {
+      // Unlock the element in the gesture without contacting the publisher, then ask the cache.
+      this.#unlock();
+      this.playing = true;
+      void this.#prepare(this.#cacheGen, ep, false);
+    } else {
+      this.#src = null;
+      void this.#restoreFromCache(this.#cacheGen, ep);
+    }
 
     // The reads may be slow (cold server): wait at most POSITIONING_TIMEOUT_MS muted, then resume
     // from the local position with uploads blocked, and let the reads finish in the background.
@@ -945,16 +1002,325 @@ class Player {
   }
 
   #startAt(start: number) {
-    this.loading = false;
     this.#pendingStart = start;
     this.position = start;
+    // Without a file yet (the cache is answering or downloading) the seek bar stays disabled.
+    this.loading = this.#src === null;
     this.#finishPositioning();
+  }
+
+  // --- Episode cache (auth.episodeCache) ---
+  // The source and the start position are independent: #startAt sets the position (today's
+  // positioning), the cache sets the source, and #finishPositioning applies both once metadata loads.
+
+  #cacheStale(cg: number): boolean {
+    return cg !== this.#cacheGen || !sameUser(auth.username, this.#username);
+  }
+
+  // An episode is loaded but has no playable file yet. Only the cache paths get here: today's path
+  // sets #src in the same task as the episode.
+  #awaitingFile(): boolean {
+    return this.episode !== null && this.#src === null;
+  }
+
+  // Stops the load's cache work and forgets its entry.
+  #clearCache() {
+    this.#cacheGen++;
+    this.#stopCachePoll();
+    this.#stopHeartbeat();
+    this.preparing = null;
+    this.cacheError = null;
+    this.#cacheId = null;
+    this.#cacheView = null;
+    this.#wantPlay = false;
+    this.#mediaRetried = null;
+    this.#cacheOnPlay = false;
+  }
+
+  #stopCachePoll() {
+    if (this.#cachePollTimer) { clearTimeout(this.#cachePollTimer); this.#cachePollTimer = null; }
+  }
+
+  #stopHeartbeat() {
+    if (this.#heartbeatTimer) { clearInterval(this.#heartbeatTimer); this.#heartbeatTimer = null; }
+  }
+
+  // The load's source; with `play`, it starts muted and positioning brings the volume back.
+  // `settle`: a cache path showed the intent as playing, so a refused play() shows paused again.
+  #assign(src: string, play: boolean, settle = false) {
+    const a = this.#audio;
+    if (!a) return;
+    if (play) this.#mute();
+    a.src = src;
+    this.#src = a.src;
+    a.playbackRate = this.rate;
+    if (!play) return;
+    const mine = this.#src;
+    a.play().catch(() => {
+      // autoplay blocked or superseded: stay paused
+      if (settle && this.#src === mine && a.paused) this.playing = false;
+    });
+  }
+
+  #usePublisher(ep: PlayerEpisode, play: boolean, settle = false) {
+    const { src, upgraded } = chooseSource(location.protocol, ep.url);
+    this.#upgraded = upgraded;
+    this.#assign(src, play, settle);
+  }
+
+  // Inside a user gesture: play a silent clip, which unlocks the element in WebKit without
+  // contacting the publisher. Its events are not the episode's (#src is null), and the element
+  // stays muted until positioning ends on the real file.
+  #unlock() {
+    const a = this.#audio;
+    if (!a) return;
+    this.#mute();
+    this.#src = null;
+    a.src = SILENT_MP3;
+    a.play().catch(() => { /* the real file's play() may still be allowed */ });
+  }
+
+  // Play or Pause while no file is loaded: only the intent changes; Play also unlocks the element.
+  #intend(play: boolean) {
+    if (!this.#awaitingFile() || this.cacheError !== null || this.error !== null) return;
+    if (play && !this.#wantPlay) this.#unlock();
+    this.#wantPlay = play;
+    this.playing = play;
+  }
+
+  #startAnalysis(ep: PlayerEpisode) {
+    if (this.#analysisTimer) { clearTimeout(this.#analysisTimer); this.#analysisTimer = null; }
+    this.#analysisStarted = Date.now();
+    void this.#refreshAnalysis(this.#analysisGen, ep, true);
+  }
+
+  // Asks for the episode's entry (POST). After a media error (`recovering`) only a ready or
+  // preparing answer helps; anything else is the error row.
+  async #prepare(cg: number, ep: PlayerEpisode, recovering: boolean): Promise<void> {
+    const view = await prepareCached(ep.podcastUrl, ep.url);
+    if (this.#cacheStale(cg)) return;
+    if (recovering && view?.state !== 'ready' && view?.state !== 'preparing') {
+      this.loading = false;
+      this.#failLoad();
+      return;
+    }
+    this.#applyView(cg, ep, view, Date.now());
+  }
+
+  // Plays the cache's file, waits for its download, says why it failed, or plays the publisher's file.
+  #applyView(cg: number, ep: PlayerEpisode, view: CacheView | { state: 'busy' } | null, since: number) {
+    if (view?.state === 'ready' && isSafeMediaUrl(view.url)) { this.#useCached(cg, ep, view); return; }
+    if (view?.state === 'preparing') {
+      this.preparing = { received: view.received, total: view.total };
+      this.#pollCached(cg, ep, view.id, since);
+      return;
+    }
+    if (view?.state === 'failed') { this.#cacheFailed(view.error); return; }
+    if (view?.state === 'busy') { this.#cacheFailed('busy'); return; }
+    this.#usePublisherForLoad(ep); // off, none, an unusable URL, or no answer
+  }
+
+  #pollCached(cg: number, ep: PlayerEpisode, id: string, since: number) {
+    this.#stopCachePoll();
+    const elapsed = Date.now() - since;
+    if (elapsed >= CACHE_GIVE_UP_MS) { this.#cacheFailed('timeout'); return; }
+    this.#cachePollTimer = setTimeout(() => {
+      this.#cachePollTimer = null;
+      void this.#pollOnce(cg, ep, id, since);
+    }, nextPollMs(elapsed));
+  }
+
+  async #pollOnce(cg: number, ep: PlayerEpisode, id: string, since: number): Promise<void> {
+    if (this.#cacheStale(cg)) return;
+    const view = await getCached(id);
+    if (this.#cacheStale(cg)) return;
+    // No answer (a network blip, or the entry is gone): keep waiting until the give-up time.
+    if (view === null) { this.#pollCached(cg, ep, id, since); return; }
+    this.#applyView(cg, ep, view, since);
+  }
+
+  #cacheFailed(code: string) {
+    this.#stopCachePoll();
+    this.#stopHeartbeat();
+    this.preparing = null;
+    this.cacheError = code;
+    this.playing = false;
+  }
+
+  #useCached(cg: number, ep: PlayerEpisode, view: CacheReadyView) {
+    this.#stopCachePoll();
+    this.preparing = null;
+    this.cacheError = null;
+    this.#cacheOnPlay = false;
+    this.#cacheId = view.id;
+    this.#cacheView = view;
+    this.#upgraded = false;
+    if (!this.#wantPlay) this.playing = false;
+    this.#assign(view.url, this.#wantPlay, true);
+    this.loading = this.#positioning && this.#pendingStart === null;
+    // The markers come by entry id: no publisher-copy report for this file.
+    this.#copyAsked = false;
+    this.copyUnanswered = false;
+    this.#probe = null;
+    this.#startAnalysis(ep);
+    this.#startHeartbeat(cg);
+  }
+
+  // Today's path for this load: the publisher's file, in place of the silent clip.
+  #usePublisherForLoad(ep: PlayerEpisode) {
+    this.#stopCachePoll();
+    this.#stopHeartbeat();
+    this.preparing = null;
+    this.cacheError = null;
+    this.#cacheId = null;
+    this.#cacheView = null;
+    if (!this.#wantPlay) this.playing = false;
+    this.#usePublisher(ep, this.#wantPlay, true);
+    this.loading = this.#positioning && this.#pendingStart === null;
+    this.#startAnalysis(ep);
+  }
+
+  // After a reload: the cached file when the entry is ready, else the publisher's; both paused.
+  async #restoreFromCache(cg: number, ep: PlayerEpisode): Promise<void> {
+    const view = await findCached(ep.podcastUrl, ep.url);
+    if (this.#cacheStale(cg)) return;
+    if (view?.state === 'ready' && isSafeMediaUrl(view.url)) { this.#useCached(cg, ep, view); return; }
+    // Play was pressed meanwhile and unlocked the element: ask the cache now.
+    if (this.#wantPlay) { void this.#prepare(cg, ep, false); return; }
+    this.#usePublisherForLoad(ep);
+    // shortcut: an episode the cache answers `off` for skips the POST on Play.
+    this.#cacheOnPlay = view?.state !== 'off';
+  }
+
+  // The first Play after a restore that loaded the publisher's file: unlock, ask the cache, and
+  // start where the playhead is (or at the newer remote position).
+  #playThroughCache() {
+    const a = this.#audio;
+    const ep = this.episode;
+    if (!a || !ep) return;
+    this.#cacheOnPlay = false;
+    const settled = this.#ready && !this.#positioning;
+    // Null while the load still looks the position up: its own #begin applies it.
+    const pausedAt = settled ? a.currentTime : this.#pendingStart;
+    this.#ready = false;
+    this.#positioning = true;
+    this.#pendingStart = null;
+    this.loading = true;
+    this.#unlock();
+    this.#wantPlay = true;
+    this.playing = true;
+    void this.#prepare(this.#cacheGen, ep, false);
+    // Still positioning: like toggle() today, keep the load's generation so its lookup sets #sync.
+    if (pausedAt === null) return;
+    if (!settled) { this.#startAt(pausedAt); return; }
+    const gen = ++this.#gen;
+    const needsRemote = this.#sync && (Date.now() - this.#lastRemoteRead > REMOTE_STALE_MS || !this.#remoteKnown);
+    if (needsRemote) void this.#resumeFromRemote(gen, pausedAt);
+    else this.#startAt(pausedAt);
+  }
+
+  #startHeartbeat(cg: number) {
+    if (this.#heartbeatTimer) clearInterval(this.#heartbeatTimer);
+    this.#heartbeatTimer = setInterval(() => { void this.#heartbeat(cg); }, CACHE_HEARTBEAT_MS);
+  }
+
+  // While the cached file plays: look the entry up (the server touches it), and switch to a fresh
+  // presigned URL when the current one would expire before the next beat.
+  async #heartbeat(cg: number): Promise<void> {
+    const a = this.#audio;
+    const ep = this.episode;
+    const id = this.#cacheId;
+    const current = this.#cacheView;
+    if (!a || !ep || !id || !current || a.paused || this.#cacheStale(cg)) return;
+    const view = await getCached(id);
+    if (this.#cacheStale(cg) || this.#cacheId !== id || view?.state !== 'ready' || view.id !== id) return;
+    if (!needsRefresh(current, Date.now() + CACHE_HEARTBEAT_MS) || !isSafeMediaUrl(view.url)) return;
+    if (this.#src === null || !this.#ready || this.#positioning) return;
+    this.#reloadCached(cg, ep, view, a.currentTime, !a.paused);
+  }
+
+  // The same entry's file again at `at`, from a fresh URL.
+  #reloadCached(cg: number, ep: PlayerEpisode, view: CacheReadyView, at: number, resume: boolean) {
+    if (this.#ready && !this.#positioning) {
+      this.#saveLocal();
+      void this.#endSegment();
+    }
+    this.#stopTimers();
+    this.#ready = false;
+    this.#positioning = true;
+    this.#pendingStart = null;
+    this.#wantPlay = resume;
+    this.#useCached(cg, ep, view);
+    this.#startAt(at);
+  }
+
+  // A media error on the cached file: POST again (it re-checks the stored object), then carry on
+  // from where it stopped, playing if it was.
+  #recoverCached() {
+    const a = this.#audio;
+    const ep = this.episode;
+    const id = this.#cacheId;
+    if (!a || !ep || !id) return;
+    const settled = this.#ready && !this.#positioning;
+    const at = settled ? a.currentTime : (this.#pendingStart ?? this.position);
+    const resume = this.playing || (this.#positioning && this.#wantPlay);
+    if (settled) this.#saveLocal();
+    void this.#endSegment();
+    this.#stopTimers();
+    this.#mediaRetried = id;
+    this.#ready = false;
+    this.#positioning = true;
+    this.#pendingStart = null;
+    this.#src = null;
+    this.#wantPlay = resume;
+    this.playing = resume;
+    this.#startAt(at);
+    void this.#prepare(this.#cacheGen, ep, true);
+  }
+
+  // A media error on a restored cached file nobody played: the publisher's file, still paused, at the
+  // same place, and the first Play asks the cache again. No POST until then.
+  #restoredToPublisher() {
+    const a = this.#audio;
+    const ep = this.episode;
+    if (!a || !ep) return;
+    const at = this.#ready && !this.#positioning ? a.currentTime : this.#pendingStart;
+    this.#ready = false;
+    this.#positioning = true;
+    this.#pendingStart = null;
+    this.#usePublisherForLoad(ep);
+    this.#cacheOnPlay = true;
+    // Null while the load still looks the position up: its own #begin applies it.
+    if (at !== null) this.#startAt(at);
+  }
+
+  /** The escape while the cache prepares the episode, or after it failed: the publisher's file, now. */
+  playFromPublisher(): void {
+    const ep = this.episode;
+    if (!browser || !ep || !this.#audio || !this.#awaitingFile()) return;
+    this.#clearCache();
+    this.playing = true;
+    this.#usePublisher(ep, true, true);
+    this.loading = this.#positioning && this.#pendingStart === null;
+    this.#startAnalysis(ep);
+  }
+
+  /** "Try again" after the cache couldn't prepare the episode: the same load, playing. */
+  retryCache(): void {
+    const ep = this.episode;
+    const u = this.#username;
+    if (!browser || !ep || !u) return;
+    void this.#load(u, ep, { autoplay: true });
   }
 
   toggle(): void {
     const a = this.#audio;
     if (!a || !this.episode) return;
+    // No file yet (the cache is answering or downloading): Play and Pause only record the intent.
+    if (this.#awaitingFile()) { this.#intend(!this.#wantPlay); return; }
     if (!a.paused) { a.pause(); return; }
+    // Restored with the publisher's file: the first Play goes through the cache.
+    if (this.#cacheOnPlay && auth.episodeCache) { this.#playThroughCache(); return; }
     if (this.#positioning) {
       // still resolving the start position: just (re)start, muted until it is applied
       this.#mute();
@@ -1036,7 +1402,8 @@ class Player {
   skip(delta: number): void {
     const a = this.#audio;
     if (!a) return;
-    this.seek(a.currentTime + delta);
+    // Without a file the element's time is the silent clip's: move from the start position instead.
+    this.seek((this.#awaitingFile() ? this.position : a.currentTime) + delta);
   }
 
   setRate(r: number): void {
@@ -1089,6 +1456,7 @@ class Player {
 
   reset(): void {
     this.#gen++;
+    this.#clearCache();
     this.#stopTimers();
     if (this.#seekTimer) { clearTimeout(this.#seekTimer); this.#seekTimer = null; }
     this.#ready = false;

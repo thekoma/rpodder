@@ -4,7 +4,7 @@
   import { auth } from '#lib/auth.svelte.js';
   import { player } from '#lib/player.svelte.js';
   import { skipPrefs, setSkipPref, loadSkipPrefs } from '#lib/skipPrefs.svelte.js';
-  import { durationMatches, statusLabel, statusLed } from '#lib/segments.js';
+  import { segmentsApply, statusLabel, statusLed } from '#lib/segments.js';
   import { formatClock } from '#lib/format.js';
   import { kindName } from '#lib/seekBar.js';
 
@@ -17,7 +17,7 @@
   let firstToggle = $state<HTMLInputElement | null>(null);
   let panel = $state<HTMLElement | null>(null);
 
-  let durOk = $derived(durationMatches(player.mediaDuration, player.analysis?.analysed_duration_ms ?? null));
+  let durOk = $derived(segmentsApply(player.analysis, player.mediaDuration));
   let label = $derived(statusLabel(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
   let led = $derived(statusLed(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
   // The button names the state too, since the LED itself has no words.

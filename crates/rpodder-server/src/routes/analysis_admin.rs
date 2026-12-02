@@ -17,7 +17,7 @@ use rpodder_core::types::{AnalysisStats, ReportedSegment};
 use rpodder_core::url::normalize_url;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
-use crate::analysis::{self, AnalysisSettings};
+use crate::analysis;
 use crate::state::AppState;
 
 macro_rules! with_repo {
@@ -124,7 +124,7 @@ async fn resolve(state: &AppState, param: &PodcastParam) -> Result<Scope, Status
 
 /// GET /api/admin/analysis
 pub async fn status(State(state): State<AppState>) -> Result<Json<AdminAnalysis>, StatusCode> {
-    let settings = AnalysisSettings::from(&*state.config);
+    let settings = state.settings.analysis();
     let stats = stats(&state.db).await.map_err(internal)?;
     let recent_reports = with_repo!(&*state.db, |repo| {
         SegmentRepo::recent_reports(&repo, RECENT_REPORTS).await

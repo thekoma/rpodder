@@ -7,7 +7,8 @@
   import { player } from '#lib/player.svelte.js';
   import { isSafeMediaUrl } from '#lib/playerLogic.js';
   import { formatClock } from '#lib/format.js';
-  import { durationMatches, statusLabel, statusLed } from '#lib/segments.js';
+  import { segmentsApply, statusLabel, statusLed } from '#lib/segments.js';
+  import { cacheErrorText, progressPercent, progressText } from '#lib/cacheLogic.js';
   import { spaceToggles } from '#lib/seekBar.js';
   import { nowPlaying, setNowPlayingOpen } from '#lib/nowPlaying.svelte.js';
   import Cover from './Cover.svelte';
@@ -23,7 +24,11 @@
   let expanded = $state(false);
   let remaining = $derived(Math.max(0, player.duration - player.position));
 
-  let durOk = $derived(durationMatches(player.mediaDuration, player.analysis?.analysed_duration_ms ?? null));
+  let durOk = $derived(segmentsApply(player.analysis, player.mediaDuration));
+  // The server is downloading the episode into its cache: a ring replaces the play button.
+  let prepPct = $derived(player.preparing ? progressPercent(player.preparing) : null);
+  let prepText = $derived(player.preparing ? progressText(player.preparing) : '');
+  const PREP_FAILED = "Couldn't prepare the episode";
   let label = $derived(statusLabel(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
   let led = $derived(statusLed(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
   // A stale offer disappears as soon as the preferences make it ineligible.
@@ -89,11 +94,29 @@
 
 <svelte:window onkeydown={onKey} />
 
+<!-- The cache's download in place of the play button: determinate with a total, else spinning. -->
+{#snippet prepRing(size: string)}
+  <span role="progressbar" aria-label="Preparing the episode" aria-valuetext={prepText}
+    aria-valuemin={prepPct !== null ? 0 : undefined} aria-valuemax={prepPct !== null ? 100 : undefined}
+    aria-valuenow={prepPct ?? undefined}
+    class="{size} shrink-0 rounded-full text-primary">
+    <svg viewBox="0 0 40 40" class="w-full h-full -rotate-90 {prepPct === null ? 'animate-spin' : ''}" aria-hidden="true">
+      <circle cx="20" cy="20" r="17" fill="none" stroke-width="3" class="stroke-rule-strong" />
+      <circle cx="20" cy="20" r="17" fill="none" stroke-width="3" stroke-linecap="round" pathLength="100"
+        stroke-dasharray="{prepPct ?? 25} 100" class="stroke-current transition-[stroke-dasharray] duration-200 ease-out" />
+    </svg>
+  </span>
+{/snippet}
+
 {#if auth.loggedIn && player.episode}
   {@const ep = player.episode}
 
   <!-- Announces the manual skip button when it appears. -->
   <div role="status" aria-live="polite" class="sr-only">{offer ? `${offerLabel} available` : ''}</div>
+  <!-- The cache's state, once when it starts preparing and once if it fails. -->
+  <div role="status" aria-live="polite" class="sr-only">
+    {player.cacheError ? `${PREP_FAILED}. ${cacheErrorText(player.cacheError)}` : (player.preparing ? 'Preparing the episode' : '')}
+  </div>
 
   <!-- Docked bar: above the phone tab bar, at the bottom on desktop -->
   <section aria-label="Player"
@@ -113,15 +136,28 @@
         </span>
         <span class="min-w-0">
           <span class="block text-sm font-semibold truncate">{ep.title}</span>
-          <span class="block text-xs text-ink-2 truncate">{ep.podcastTitle}</span>
+          {#if player.preparing}
+            <span class="block text-xs text-ink-2 truncate" aria-hidden="true">{prepText}</span>
+          {:else if player.cacheError}
+            <span class="block text-xs text-danger truncate">{PREP_FAILED}</span>
+          {:else}
+            <span class="block text-xs text-ink-2 truncate">{ep.podcastTitle}</span>
+          {/if}
         </span>
       </button>
       <div class="hidden md:flex items-center gap-3 min-w-0 flex-1">
         <Cover src={ep.imageUrl} title={ep.podcastTitle} size="sm" />
         <div class="min-w-0">
           <p class="text-sm font-semibold truncate" title={ep.title}>{ep.title}</p>
-          <a href="/discover/podcast?url={encodeURIComponent(ep.podcastUrl)}"
-            class="block text-xs text-ink-2 hover:text-ink hover:underline truncate">{ep.podcastTitle}</a>
+          {#if player.preparing}
+            <p class="text-xs text-ink-2 truncate" aria-hidden="true">{prepText}</p>
+          {:else if player.cacheError}
+            <!-- Why it failed, so the choice between Try again and the publisher is an informed one. -->
+            <p class="text-xs text-ink-2 truncate" title={cacheErrorText(player.cacheError)}>{cacheErrorText(player.cacheError)}</p>
+          {:else}
+            <a href="/discover/podcast?url={encodeURIComponent(ep.podcastUrl)}"
+              class="block text-xs text-ink-2 hover:text-ink hover:underline truncate">{ep.podcastTitle}</a>
+          {/if}
         </div>
       </div>
 
@@ -134,26 +170,44 @@
           {/if}
         </div>
         <span class="md:hidden"><CircleAlert class="w-5 h-5 text-danger" /></span>
+      {:else if player.cacheError}
+        <div class="hidden md:flex flex-1 items-center gap-2 min-w-0 text-sm">
+          <CircleAlert class="w-4 h-4 text-danger shrink-0" />
+          <span class="text-danger truncate">{PREP_FAILED}</span>
+          <button onclick={() => player.retryCache()} class="btn btn-secondary btn-sm shrink-0">Try again</button>
+          <button onclick={() => player.playFromPublisher()} class="btn btn-quiet btn-sm shrink-0">Play from the publisher</button>
+        </div>
+        <span class="md:hidden"><CircleAlert class="w-5 h-5 text-danger" /></span>
       {:else}
         <div class="flex items-center gap-1 md:gap-2 shrink-0">
           <button onclick={() => player.skip(-15)} aria-label="Back 15 seconds" title="Back 15 seconds"
+            disabled={player.preparing !== null}
             class="hidden md:inline-flex btn btn-quiet btn-icon relative">
             <RotateCcw class="w-5 h-5" /><span class="absolute text-[0.5rem] font-bold data mt-[1px]">15</span>
           </button>
-          <button onclick={() => player.toggle()} aria-label={player.playing ? 'Pause' : 'Play'}
-            class="w-10 h-10 rounded-full bg-primary text-primary-ink flex items-center justify-center hover:bg-primary-hover transition-colors cursor-pointer">
-            {#if player.playing}<Pause class="w-5 h-5" fill="currentColor" />{:else}<Play class="w-5 h-5 ml-0.5" fill="currentColor" />{/if}
-          </button>
+          {#if player.preparing}
+            {@render prepRing('w-10 h-10')}
+          {:else}
+            <button onclick={() => player.toggle()} aria-label={player.playing ? 'Pause' : 'Play'}
+              class="w-10 h-10 rounded-full bg-primary text-primary-ink flex items-center justify-center hover:bg-primary-hover transition-colors cursor-pointer">
+              {#if player.playing}<Pause class="w-5 h-5" fill="currentColor" />{:else}<Play class="w-5 h-5 ml-0.5" fill="currentColor" />{/if}
+            </button>
+          {/if}
           <button onclick={() => player.skip(30)} aria-label="Forward 30 seconds" title="Forward 30 seconds"
+            disabled={player.preparing !== null}
             class="hidden md:inline-flex btn btn-quiet btn-icon relative">
             <RotateCw class="w-5 h-5" /><span class="absolute text-[0.5rem] font-bold data mt-[1px]">30</span>
           </button>
           {#if offer}
             <button onclick={() => player.skipOffered()} class="hidden md:inline-flex btn btn-primary btn-sm min-w-6 min-h-6">{offerLabel}</button>
           {/if}
-          <span class="hidden md:inline text-xs text-ink-2 data whitespace-nowrap">
-            {formatClock(player.position)}{player.duration > 0 ? ` / ${formatClock(player.duration)}` : ''}
-          </span>
+          {#if player.preparing}
+            <button onclick={() => player.playFromPublisher()} class="hidden md:inline-flex btn btn-quiet btn-sm">Play from the publisher</button>
+          {:else}
+            <span class="hidden md:inline text-xs text-ink-2 data whitespace-nowrap">
+              {formatClock(player.position)}{player.duration > 0 ? ` / ${formatClock(player.duration)}` : ''}
+            </span>
+          {/if}
         </div>
 
         <div class="hidden md:flex items-center gap-2 shrink-0">
@@ -215,6 +269,18 @@
               {/if}
             </div>
           </div>
+        {:else if player.cacheError}
+          <div class="notice w-full border-danger/40">
+            <CircleAlert class="w-5 h-5 text-danger shrink-0" />
+            <div class="space-y-2">
+              <p>{PREP_FAILED}</p>
+              <p class="hint">{cacheErrorText(player.cacheError)}</p>
+              <div class="flex flex-wrap gap-2">
+                <button onclick={() => player.retryCache()} class="btn btn-secondary btn-sm">Try again</button>
+                <button onclick={() => player.playFromPublisher()} class="btn btn-quiet btn-sm">Play from the publisher</button>
+              </div>
+            </div>
+          </div>
         {:else}
           <div class="w-full">
             <SeekBar variant="sheet" />
@@ -229,17 +295,30 @@
           </div>
 
           <div class="flex items-center justify-center gap-6">
-            <button onclick={() => player.skip(-15)} aria-label="Back 15 seconds" class="btn btn-quiet w-14 h-14 rounded-full relative">
+            <button onclick={() => player.skip(-15)} aria-label="Back 15 seconds" disabled={player.preparing !== null}
+              class="btn btn-quiet w-14 h-14 rounded-full relative">
               <RotateCcw class="w-7 h-7" /><span class="absolute text-[0.625rem] font-bold data mt-[2px]">15</span>
             </button>
-            <button onclick={() => player.toggle()} aria-label={player.playing ? 'Pause' : 'Play'}
-              class="w-[4.5rem] h-[4.5rem] rounded-full bg-primary text-primary-ink flex items-center justify-center hover:bg-primary-hover transition-colors cursor-pointer shadow-[var(--shadow)]">
-              {#if player.playing}<Pause class="w-8 h-8" fill="currentColor" />{:else}<Play class="w-8 h-8 ml-1" fill="currentColor" />{/if}
-            </button>
-            <button onclick={() => player.skip(30)} aria-label="Forward 30 seconds" class="btn btn-quiet w-14 h-14 rounded-full relative">
+            {#if player.preparing}
+              {@render prepRing('w-[4.5rem] h-[4.5rem]')}
+            {:else}
+              <button onclick={() => player.toggle()} aria-label={player.playing ? 'Pause' : 'Play'}
+                class="w-[4.5rem] h-[4.5rem] rounded-full bg-primary text-primary-ink flex items-center justify-center hover:bg-primary-hover transition-colors cursor-pointer shadow-[var(--shadow)]">
+                {#if player.playing}<Pause class="w-8 h-8" fill="currentColor" />{:else}<Play class="w-8 h-8 ml-1" fill="currentColor" />{/if}
+              </button>
+            {/if}
+            <button onclick={() => player.skip(30)} aria-label="Forward 30 seconds" disabled={player.preparing !== null}
+              class="btn btn-quiet w-14 h-14 rounded-full relative">
               <RotateCw class="w-7 h-7" /><span class="absolute text-[0.625rem] font-bold data mt-[2px]">30</span>
             </button>
           </div>
+
+          {#if player.preparing}
+            <div class="flex flex-col items-center gap-2 text-center">
+              <p class="text-sm text-ink-2" aria-hidden="true">{prepText}</p>
+              <button onclick={() => player.playFromPublisher()} class="btn btn-secondary btn-sm">Play from the publisher</button>
+            </div>
+          {/if}
 
           <div class="flex items-center gap-3 w-full max-w-xs">
             <button onclick={() => player.toggleMute()} aria-label={volumeLabel} class="btn btn-quiet btn-icon">

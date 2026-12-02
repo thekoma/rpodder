@@ -6,9 +6,11 @@
 
 pub mod postgres;
 mod postgres_analysis;
+mod postgres_cache;
 mod postgres_copies;
 pub mod sqlite;
 mod sqlite_analysis;
+mod sqlite_cache;
 mod sqlite_copies;
 
 /// Rows per bulk insert and keys per postings lookup in the analysis repos.
@@ -179,6 +181,53 @@ pub(crate) struct CopyColumns<'a> {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// The columns of a `cache_entries` row, in the order both backends select them.
+macro_rules! cache_entry_cols {
+    () => {
+        "id, episode_id, requested_by, state, match_kind, alignment, storage_key, mime, bytes,
+         duration_ms, etag, content_length, error, created_at, last_used_at"
+    };
+}
+pub(crate) use cache_entry_cols;
+
+/// The `alignment` column of a cache entry.
+pub(crate) fn alignment_to_json(
+    a: &rpodder_core::types::CacheAlignment,
+) -> rpodder_core::repo::Result<String> {
+    serde_json::to_string(a).map_err(|e| rpodder_core::error::AppError::Internal(e.to_string()))
+}
+
+/// State, match and alignment of a stored cache entry. An alignment that does
+/// not parse is logged and the entry counts as unmatched: it still plays,
+/// without markers, until the next match rewrites it.
+pub(crate) fn cache_entry_kinds(
+    id: uuid::Uuid,
+    state: &str,
+    match_kind: &str,
+    alignment: Option<&str>,
+) -> rpodder_core::repo::Result<(
+    rpodder_core::types::CacheState,
+    rpodder_core::types::CacheMatch,
+    Option<rpodder_core::types::CacheAlignment>,
+)> {
+    use rpodder_core::error::AppError;
+    use rpodder_core::types::{CacheMatch, CacheState};
+    let state = CacheState::parse(state)
+        .ok_or_else(|| AppError::Internal(format!("unknown cache entry state '{state}'")))?;
+    let mut kind = CacheMatch::parse(match_kind)
+        .ok_or_else(|| AppError::Internal(format!("unknown cache match '{match_kind}'")))?;
+    let alignment = match alignment.map(serde_json::from_str) {
+        None => None,
+        Some(Ok(a)) => Some(a),
+        Some(Err(e)) => {
+            tracing::warn!(entry_id = %id, error = %e, "cache entry alignment does not parse; counted as unmatched");
+            kind = CacheMatch::Unmatched;
+            None
+        }
+    };
+    Ok((state, kind, alignment))
+}
+
 /// SQL condition (both backends, episodes aliased `e`) for episodes that came
 /// from a read of their feed: the feed updater sets the media type, guid or
 /// release date, while episodes created by episode-action uploads carry only
@@ -329,6 +378,8 @@ const MIGRATIONS: &[Migration] = migrations![
     "011_fingerprints_last_used",
     "012_analysis_requests_backfill",
     "013_listening_skips",
+    "014_instance_settings",
+    "015_cache_entries",
 ];
 
 /// Database backend, determined from the connection URL.
@@ -629,6 +680,8 @@ mod tests {
         assert_eq!(sqlite_jobs(&pool, &episodes).await, shifted());
 
         for down in [
+            include_str!("../../../migrations/sqlite/015_cache_entries.down.sql"),
+            include_str!("../../../migrations/sqlite/014_instance_settings.down.sql"),
             include_str!("../../../migrations/sqlite/013_listening_skips.down.sql"),
             include_str!("../../../migrations/sqlite/012_analysis_requests_backfill.down.sql"),
             include_str!("../../../migrations/sqlite/011_fingerprints_last_used.down.sql"),

@@ -31,7 +31,7 @@ use crate::analysis::copy_queue::CopyQueue;
 use crate::analysis::{
     AnalysisSettings, budget, scheduler, thread::AnalysisThread, worker::Worker,
 };
-use crate::state::AppState;
+use crate::settings::LiveSettings;
 
 const TOKEN_QUERY: &str = "?token=0123456789abcdef0123456789abcdef";
 /// Detected edges must be this close to the fixture's clip edges.
@@ -165,7 +165,7 @@ pub(super) fn settings(keep: i64, backfill: i64) -> AnalysisSettings {
 pub(super) fn worker(db: &Arc<Db>, s: AnalysisSettings, copies: Arc<CopyQueue>) -> Worker {
     Worker::new(
         db.clone(),
-        Arc::new(s),
+        LiveSettings::fixed(s),
         MediaFetcher::with_private("rpodder-test", true),
         AnalysisThread::spawn("test-analysis").unwrap(),
         tokio::time::Instant::now(),
@@ -286,11 +286,7 @@ async fn worker_end_to_end() {
         assert!((job.analysed_duration_ms.unwrap() - 150_000).abs() <= 50);
     }
 
-    let state = AppState {
-        db: app.db.clone(),
-        config: Arc::new(serde_json::from_value(json!({})).unwrap()),
-        copies: app.copies.clone(),
-    };
+    let state = app.state.clone();
     let text = crate::routes::health::metrics(axum::extract::State(state))
         .await
         .unwrap();
@@ -778,7 +774,7 @@ async fn worker_daily_cap_only_priority_one() {
     // Before the start delay, only priorities 1 and 2.
     let early = Worker::new(
         app.db.clone(),
-        Arc::new(settings(20, 0)),
+        LiveSettings::fixed(settings(20, 0)),
         MediaFetcher::with_private("rpodder-test", true),
         AnalysisThread::spawn("test-analysis").unwrap(),
         tokio::time::Instant::now() + std::time::Duration::from_secs(3600),
@@ -978,7 +974,7 @@ async fn job_of(app: &TestApp, episode_id: Uuid) -> AnalysisJob {
 fn early_worker(app: &TestApp, s: AnalysisSettings) -> Worker {
     Worker::new(
         app.db.clone(),
-        Arc::new(s),
+        LiveSettings::fixed(s),
         MediaFetcher::with_private("rpodder-test", true),
         AnalysisThread::spawn("test-analysis").unwrap(),
         tokio::time::Instant::now() + std::time::Duration::from_secs(3600),
@@ -1417,7 +1413,7 @@ async fn recompute_scope_rederives_segments_without_download() {
         assert!(segments(&app, *episode).await.is_empty());
     }
 
-    let s = Arc::new(settings(20, 0));
+    let s = LiveSettings::fixed(settings(20, 0));
     let counts = crate::analysis::recompute_scope(app.db.clone(), s.clone(), Some(podcast.id))
         .await
         .unwrap();

@@ -102,7 +102,7 @@ These are estimates for a Raspberry Pi 4 with SQLite; the Pi benchmark is still 
 
 - **CPU**: about 25 to 40 seconds of CPU per hour of audio, on a thread at the lowest priority (`nice 19` on Linux). A 45-minute episode takes roughly 20 to 30 seconds of CPU.
 - **Memory**: under 10 MB for decoding, plus about 116 KB per fingerprint compared.
-- **Network**: one download per episode, at most 2 MB/s per transfer and 2 GB per UTC day by default. Once the daily cap is reached, only the episode someone is playing is analysed until midnight UTC. The cap is checked when a worker claims a job, so with N workers it can be exceeded by up to N episodes (one episode with the default single worker).
+- **Network**: one download per episode (with the [episode cache](episode-cache.md) on, the downloaded file is kept and the first play reuses it), at most 2 MB/s per transfer and 2 GB per UTC day by default. Once the daily cap is reached, only the episode someone is playing is analysed until midnight UTC. The cap is checked when a worker claims a job, so with N workers it can be exceeded by up to N episodes (one episode with the default single worker).
 - **Backfill**: when a podcast enters analysis, the newest 10 episodes are queued (more episodes give the comparison more to work with); later ones are queued as they are published. If some of them fail, up to 3 more are tried so the podcast does not stay in "learning" forever.
 - **Startup**: background analysis waits 10 seconds plus a random delay of up to 60 minutes after boot. Analysis of an episode being played, and of an episode a user requested, starts at once.
 
@@ -122,7 +122,9 @@ On a small machine, leave `RPODDER_ANALYSIS_WORKERS` at 1. On a large PostgreSQL
 | `RPODDER_ANALYSIS_MAX_EPISODE_MB` | `512` | Give up on larger episodes |
 | `RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES` | `60` | Random start delay after boot |
 
-The same options are available in the TOML file in lower case (`analysis_workers`, and so on). See [Configuration](../getting-started/configuration.md#audio-analysis).
+The same options are available in the TOML file in lower case (`analysis_workers`, and so on).
+
+**Editing in Settings.** All of them except the on/off switch, the worker count and the start delay are also editable in **Settings → Server → Audio analysis**, a part of the Settings page that only administrators see, and the change applies without a restart. Each field shows its unit, its allowed range and, when the value was set there, the configuration value; the ↺ button next to such a field goes back to the configuration value. Values saved there are stored in the database and override the environment. The cache limits have a form of their own, see [Episode cache](episode-cache.md). The same limits are available through the [Admin API](../api/admin.md#instance-settings). See [Configuration](../getting-started/configuration.md#audio-analysis).
 
 ## The Admin panel card
 
@@ -133,7 +135,8 @@ The same options are available in the TOML file in lower case (`analysis_workers
 - "Downloaded today: X MB of Y MB" (or "no daily cap");
 - the ten most recent failures with episode, podcast and reason;
 - the ten most recently reported segments (see [Reports](#reports));
-- a field for a podcast feed URL and buttons **Re-analyse podcast**, **Re-analyse all**, **Purge podcast** and **Purge all**. Purge asks for confirmation. An unknown URL is rejected, never treated as "all".
+- a field for a podcast feed URL and buttons **Re-analyse podcast**, **Re-analyse all**, **Purge podcast** and **Purge all**. Purge asks for confirmation. An unknown URL is rejected, never treated as "all";
+- a link to the limits in **Settings → Server**.
 
 The same actions exist in the [Admin API](../api/admin.md#audio-analysis) and in the CLI.
 

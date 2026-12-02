@@ -3,8 +3,6 @@
 //! `/me/segments`, the chapters mirror, the admin view and the metric.
 #![cfg_attr(not(feature = "audio-analysis"), allow(unused_imports, dead_code))]
 
-use std::sync::Arc;
-
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -20,7 +18,6 @@ use super::{
     FEED, PRIVATE_FEED, TestApp, admin, chapter_list, chapters_uri, episode, media_url, podcast,
     segment, segments_uri, subscribe,
 };
-use crate::state::AppState;
 
 const REPORT: &str = "/api/2/me/segments/report";
 
@@ -373,11 +370,7 @@ async fn metrics_count_segment_reports() {
     assert_eq!(report(&app, &bob.cookie, ad.id).await, StatusCode::OK);
     assert_eq!(report(&app, &bob.cookie, intro.id).await, StatusCode::OK);
 
-    let state = AppState {
-        db: app.db.clone(),
-        config: Arc::new(serde_json::from_value(json!({})).unwrap()),
-        copies: app.copies.clone(),
-    };
+    let state = app.state.clone();
     let text = crate::routes::health::metrics(axum::extract::State(state))
         .await
         .unwrap();

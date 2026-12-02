@@ -751,3 +751,147 @@ pub trait ListeningRepo: Send + Sync {
         skips: &[(SegmentKind, i64)],
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 }
+
+// ---------------------------------------------------------------------------
+// Instance settings and the shared episode cache (docs/specs/episode-cache.md)
+// ---------------------------------------------------------------------------
+
+/// Admin overrides of configuration values, keyed `<group>.<name>`.
+pub trait InstanceSettingsRepo: Send + Sync {
+    /// Every stored row as (key, JSON text), ordered by key.
+    fn all_settings(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<(String, String)>>> + Send;
+    /// One transaction: upsert every (key, JSON) in `sets`, delete every key in
+    /// `removes`. The deletes run first, so a key in both ends up set. `by` is
+    /// `None` for the cache's own writes.
+    fn apply_settings(
+        &self,
+        sets: &[(String, String)],
+        removes: &[String],
+        by: Option<Uuid>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+}
+
+/// At most one cached file per episode. Every write after a download is
+/// guarded by the `storage_key` it was started with, so a reset or a
+/// re-download never receives a stale result.
+pub trait EpisodeCacheRepo: Send + Sync {
+    fn entry_for_episode(
+        &self,
+        episode_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Option<CacheEntry>>> + Send;
+    fn entry_by_id(
+        &self,
+        id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Option<CacheEntry>>> + Send;
+    /// One transaction (a plain `pool.begin()`; the SQLite pool has one
+    /// connection, so it is serialised):
+    /// 1. SELECT the episode's row.
+    /// 2. No row: if the caller's `preparing` rows (requested_by = user) number
+    ///    `max_preparing` or more, `LimitReached`. Otherwise INSERT … ON
+    ///    CONFLICT (episode_id) DO NOTHING with state 'preparing', then SELECT
+    ///    the row again.
+    /// 3. A `failed` row, or a `ready` row with `reset_ready`: the same limit
+    ///    check, then UPDATE … SET state='preparing', requested_by=$user,
+    ///    error=NULL, match_kind='pending', alignment=NULL, duration_ms=NULL,
+    ///    bytes=0, storage_key=$new_key, last_used_at=$now WHERE id=$id AND
+    ///    state=$seen_state AND storage_key=$seen_key.
+    ///
+    /// started = the INSERT inserted, or the UPDATE changed 1 row. A `ready`
+    /// row without `reset_ready`, and a `preparing` row (whoever started it),
+    /// give started = false with no limit check. On PostgreSQL two concurrent
+    /// claims by one user for different episodes may both pass the count (at
+    /// most 3 preparing): accepted.
+    #[allow(clippy::too_many_arguments)]
+    fn claim_entry(
+        &self,
+        user_id: Uuid,
+        episode_id: Uuid,
+        new_id: Uuid,
+        new_key: &str,
+        reset_ready: bool,
+        max_preparing: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> impl std::future::Future<Output = Result<ClaimOutcome>> + Send;
+    /// The analysis adds its file. One transaction: no row → INSERT a row with
+    /// state 'ready', match_kind 'identical', requested_by NULL, last_used_at =
+    /// now (ON CONFLICT (episode_id) DO NOTHING); a `failed` row → UPDATE it to
+    /// the same values WHERE id AND state='failed'. A `preparing` or `ready`
+    /// row is left alone. Returns whether the file was adopted; on false the
+    /// caller deletes the object it stored under `key`.
+    fn adopt_entry(
+        &self,
+        new_id: Uuid,
+        episode_id: Uuid,
+        key: &str,
+        ready: &ReadyFile,
+        duration_ms: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    /// Oldest first.
+    fn preparing_entries(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<CacheEntry>>> + Send;
+    /// Ready entries whose match_kind is 'pending', the most recently used first.
+    fn pending_matches(&self) -> impl std::future::Future<Output = Result<Vec<CacheEntry>>> + Send;
+    /// Sets ready (bytes, mime, etag, content_length) only WHERE id=$id AND
+    /// state='preparing' AND storage_key=$key. Returns false otherwise; the
+    /// caller then deletes the object it stored under `key`.
+    fn entry_ready(
+        &self,
+        id: Uuid,
+        key: &str,
+        ready: &ReadyFile,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    /// Sets failed with `error`, with the guard of `entry_ready`.
+    fn entry_failed(
+        &self,
+        id: Uuid,
+        key: &str,
+        error: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Writes the match (match_kind, duration_ms, alignment, as given) only
+    /// WHERE id=$id AND state='ready' AND storage_key=$key. Returns whether a
+    /// row changed.
+    fn entry_matched(
+        &self,
+        id: Uuid,
+        key: &str,
+        m: CacheMatch,
+        duration_ms: Option<i64>,
+        alignment: Option<&CacheAlignment>,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    fn touch_entry(
+        &self,
+        id: Uuid,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Deletes the row WHERE id AND storage_key.
+    fn delete_entry(
+        &self,
+        id: Uuid,
+        key: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Ready entries used before `used_before`, least recently used first, at
+    /// most `limit`.
+    fn evictable_entries(
+        &self,
+        used_before: chrono::DateTime<chrono::Utc>,
+        limit: i64,
+    ) -> impl std::future::Future<Output = Result<Vec<CacheEntry>>> + Send;
+    /// Ready entries with last_used_at before `before`, plus every row whose
+    /// episode_id is NULL; least recently used first.
+    fn entries_to_expire(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> impl std::future::Future<Output = Result<Vec<CacheEntry>>> + Send;
+    /// Deletes failed rows whose last_used_at is before `before` (claim_entry
+    /// sets last_used_at when it restarts a row); returns how many.
+    fn delete_failed_entries(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send;
+    fn cache_usage(&self) -> impl std::future::Future<Output = Result<CacheUsage>> + Send;
+}

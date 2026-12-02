@@ -44,14 +44,15 @@ pub mod scheduler;
 
 #[cfg(feature = "audio-analysis")]
 mod copies;
-#[cfg(feature = "audio-analysis")]
 pub mod pipeline;
 #[cfg(feature = "audio-analysis")]
 pub mod thread;
 #[cfg(feature = "audio-analysis")]
 pub mod worker;
 
-/// Analysis settings, clamped from [`AppConfig`].
+/// Analysis settings, clamped from [`AppConfig`]. The server reads them
+/// through [`crate::settings::LiveSettings`], which applies admin overrides
+/// first.
 #[derive(Clone, Debug)]
 #[cfg_attr(not(feature = "audio-analysis"), allow(dead_code))]
 pub struct AnalysisSettings {
@@ -228,15 +229,21 @@ fn take_pending() -> Vec<Uuid> {
     pending().drain().collect()
 }
 
+/// Start the scheduler and the workers. They read `live` at each pass, claim
+/// and download, so admin changes apply without a restart; the worker count
+/// and the start delay are configuration-only and read once here. With the
+/// episode `cache`, workers read ready entries instead of downloading and
+/// add the files they download.
 #[cfg(feature = "audio-analysis")]
 pub async fn start(
     db: std::sync::Arc<rpodder_db::Db>,
-    settings: AnalysisSettings,
+    live: std::sync::Arc<crate::settings::LiveSettings>,
+    cache: Option<std::sync::Arc<crate::cache::EpisodeCache>>,
     copies: std::sync::Arc<copy_queue::CopyQueue>,
 ) -> anyhow::Result<()> {
     use rpodder_core::repo::AnalysisRepo;
-    use std::sync::Arc;
 
+    let settings = live.analysis();
     let now = chrono::Utc::now();
     let reset = with_repo!(&*db, |repo| AnalysisRepo::reset_running(&repo, now).await)?;
     let outdated = with_repo!(&*db, |repo| {
@@ -247,20 +254,20 @@ pub async fn start(
     let start_at = tokio::time::Instant::now() + delay;
 
     SCHEDULER_RUNNING.store(true, Ordering::SeqCst);
-    tokio::spawn(scheduler::run(db.clone(), settings.clone(), start_at));
+    tokio::spawn(scheduler::run(db.clone(), live.clone(), start_at));
 
-    let shared = Arc::new(settings.clone());
     for n in 0..settings.workers {
         let thread = thread::AnalysisThread::spawn(&format!("rpodder-analysis-{n}"))?;
         let fetcher = rpodder_feed::MediaFetcher::new(&rpodder_feed::analysis_user_agent());
         let worker = worker::Worker::new(
             db.clone(),
-            shared.clone(),
+            live.clone(),
             fetcher,
             thread,
             start_at,
             copies.clone(),
-        );
+        )
+        .with_cache(cache.clone());
         tokio::spawn(worker.run());
     }
 
@@ -296,7 +303,7 @@ pub async fn start(
 #[cfg(feature = "audio-analysis")]
 pub async fn recompute_scope(
     db: std::sync::Arc<rpodder_db::Db>,
-    settings: std::sync::Arc<AnalysisSettings>,
+    settings: std::sync::Arc<crate::settings::LiveSettings>,
     podcast: Option<Uuid>,
 ) -> anyhow::Result<(usize, usize)> {
     use rpodder_core::repo::AnalysisRepo;

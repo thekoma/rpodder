@@ -35,6 +35,17 @@ pub fn analysis_user_agent() -> String {
     .to_string()
 }
 
+/// User-Agent of downloads made for a listener (the episode cache): the same
+/// one as feed fetches, since a person asked to play the episode.
+pub fn listener_user_agent() -> String {
+    concat!(
+        "rpodder/",
+        env!("CARGO_PKG_VERSION"),
+        " (+https://github.com/thekoma/rpodder)"
+    )
+    .to_string()
+}
+
 /// Streaming GET of media files with the SSRF checks of feed fetches.
 #[derive(Clone)]
 pub struct MediaFetcher {
@@ -211,6 +222,19 @@ mod tests {
         let ua = header_value(&request, "user-agent").unwrap_or_default();
         assert!(ua.starts_with("rpodder-skipbot/"), "{ua}");
         assert!(ua.contains("docs/bot.md"), "{ua}");
+    }
+
+    #[test]
+    fn listener_ua_names_the_project() {
+        let ua = listener_user_agent();
+        assert_eq!(
+            ua,
+            format!(
+                "rpodder/{} (+https://github.com/thekoma/rpodder)",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        assert!(!ua.contains("skipbot"), "{ua}");
     }
 
     /// Serve a 302 to `location` and return its URL.

@@ -11,6 +11,17 @@ export function durationMatches(mediaDuration: number, analysedMs: number | null
   return Math.abs(mediaDuration - analysedMs / 1000) <= DURATION_TOLERANCE_S;
 }
 
+/**
+ * Whether the analysed segments apply to the playing file; null while unknown. A response for a cache
+ * entry (`cache_entry`) refers to the file the server holds, so its `copy` decides, whatever length the
+ * browser measures (VBR MP3 estimates differ). Every other response needs the analysed length.
+ */
+export function segmentsApply(r: SegmentsResponse | null, mediaDuration: number): boolean | null {
+  if (!r) return null;
+  if (r.cache_entry === true && r.copy) return r.copy.status === 'matched';
+  return durationMatches(mediaDuration, r.analysed_duration_ms);
+}
+
 /** Whether a response warrants another poll: analysis in progress, a copy being matched, or a busy server. */
 export function shouldPoll(r: SegmentsResponse): boolean {
   const s: AnalysisStatus = r.status;
@@ -21,7 +32,7 @@ export function shouldPoll(r: SegmentsResponse): boolean {
 /** The analysis is final and the playing copy has another length. */
 export function mismatchKnown(r: SegmentsResponse | null, mediaDuration: number): boolean {
   if (!r || (r.status !== 'done' && r.status !== 'learning')) return false;
-  return durationMatches(mediaDuration, r.analysed_duration_ms) === false;
+  return segmentsApply(r, mediaDuration) === false;
 }
 
 /** Ask the server to match this copy: once per load, on a known mismatch it has not yet answered. */
@@ -31,7 +42,7 @@ export function shouldAskCopy(r: SegmentsResponse | null, mediaDuration: number,
 
 export function visibleSegments(r: SegmentsResponse | null, mediaDuration: number): Segment[] {
   if (!r) return [];
-  return durationMatches(mediaDuration, r.analysed_duration_ms) === true ? r.segments : [];
+  return segmentsApply(r, mediaDuration) === true ? r.segments : [];
 }
 
 export function segmentAt(segs: Segment[], seconds: number): Segment | null {

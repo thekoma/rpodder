@@ -51,7 +51,9 @@
     if (auth.loggedIn) {
       const username = auth.username;
       getMe().then(me => {
-        if (me) auth.setAdmin(me.is_admin);
+        if (!me) return;
+        auth.setAdmin(me.is_admin);
+        auth.setEpisodeCache(me.episode_cache === true);
       }).catch((e) => {
         // Pages that swallow a 401 (the directory, when private) would otherwise show empty lists.
         if (isAuthError(e)) sessionExpired(username);

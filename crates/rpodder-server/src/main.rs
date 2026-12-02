@@ -1,10 +1,12 @@
 mod analysis;
+mod cache;
 mod config;
 mod email;
 mod feed_updater;
 mod middleware;
 mod podcast_index;
 mod routes;
+mod settings;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -172,11 +174,18 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
         "server config"
     );
 
+    let live = settings::LiveSettings::load(&cfg, &db).await?;
     let db = Arc::new(db);
+    // Its startup sweep runs before any analysis job.
+    let (episode_cache, cache_status) =
+        cache::EpisodeCache::from_config(&cfg, db.clone(), live.clone()).await;
     let state = AppState {
         db: db.clone(),
         config: Arc::new(cfg.clone()),
         copies: Arc::new(analysis::copy_queue::CopyQueue::default()),
+        settings: live.clone(),
+        cache: episode_cache,
+        cache_status,
     };
     let app = api_router(state.clone());
 
@@ -192,7 +201,8 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
     if analysis::enabled(&cfg)
         && let Err(e) = analysis::start(
             db.clone(),
-            analysis::AnalysisSettings::from(&cfg),
+            live.clone(),
+            state.cache.clone(),
             state.copies.clone(),
         )
         .await
@@ -265,7 +275,8 @@ async fn recompute(
     cfg: &config::AppConfig,
     podcast: Option<uuid::Uuid>,
 ) -> anyhow::Result<()> {
-    let settings = Arc::new(analysis::AnalysisSettings::from(cfg));
+    // Configuration defaults by design: admin overrides are not read.
+    let settings = settings::LiveSettings::from_config(cfg);
     let (podcasts, fingerprints) =
         analysis::recompute_scope(Arc::new(db), settings, podcast).await?;
     println!(
@@ -487,6 +498,12 @@ fn api_router(state: AppState) -> Router {
         .route("/api/2/me/segments", get(routes::segments::me_segments))
         .route("/api/2/me/skips", post(routes::skips::report_skips))
         .route(
+            "/api/2/me/cache",
+            get(routes::cache::lookup).post(routes::cache::prepare),
+        )
+        .route("/api/2/me/cache/{id}", get(routes::cache::by_id))
+        .route("/api/2/me/cache/{id}/audio", get(routes::cache::audio))
+        .route(
             "/api/2/me/analysis/requests",
             post(routes::analysis_requests::request_analysis),
         )
@@ -551,6 +568,11 @@ fn api_router(state: AppState) -> Router {
             "/api/admin/analysis/purge",
             post(routes::analysis_admin::purge_analysis),
         )
+        .route(
+            "/api/admin/settings",
+            get(routes::admin_settings::get_settings).put(routes::admin_settings::put_settings),
+        )
+        .route("/api/admin/cache", get(routes::admin_settings::get_cache))
         .route_layer(axum_mw::from_fn(middleware::auth::require_admin_layer()))
         .route_layer(axum_mw::from_fn(middleware::auth::require_auth_layer(
             state.clone(),

@@ -162,6 +162,8 @@ export interface MeInfo {
   email?: string;
   is_admin: boolean;
   is_active: boolean;
+  /** The instance's episode cache is on; absent on servers without it. */
+  episode_cache?: boolean;
 }
 
 /** `null` when the server can't answer; throws `ApiError` (401) when the session no longer holds. */
@@ -653,6 +655,8 @@ export interface SegmentsResponse {
   algo_version: number | null;
   segments: Segment[];
   copy: CopyInfo | null;
+  /** Present only when the server used the `cache` entry id: the segments refer to that file. */
+  cache_entry?: true;
 }
 
 /** `null` on any failure (404, network, bad session): the player just shows no markers. */
@@ -661,6 +665,7 @@ export async function getSegments(
   episodeUrl: string,
   durationS = 0,
   probe: CopyProbe | null = null,
+  cacheId: string | null = null,
 ): Promise<SegmentsResponse | null> {
   try {
     let path = `/api/2/me/segments?podcast=${enc(podcastUrl)}&episode=${enc(episodeUrl)}`;
@@ -671,6 +676,7 @@ export async function getSegments(
         if (probe.bytes !== null) path += `&copy_bytes=${probe.bytes}`;
       }
     }
+    if (cacheId) path += `&cache=${enc(cacheId)}`;
     const resp = await request(path);
     if (!resp.ok) return null;
     return await resp.json();
@@ -827,6 +833,161 @@ export async function getEpisodeData(podcastUrl: string, episodeUrl: string): Pr
     const resp = await request(`/api/2/data/episode.json?podcast=${enc(podcastUrl)}&url=${enc(episodeUrl)}`);
     if (!resp.ok) return null;
     return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+// --- Shared episode cache ---
+
+export type CacheMatch = 'identical' | 'aligned' | 'unmatched' | 'pending';
+export interface CacheReadyView { state: 'ready'; id: string; url: string; expires_at: string | null; match: CacheMatch }
+export type CacheView =
+  | { state: 'off' }
+  | { state: 'none' }
+  | CacheReadyView
+  | { state: 'preparing'; id: string; received: number; total: number | null }
+  | { state: 'failed'; id: string; error: string };
+
+const CACHE_MATCHES: readonly string[] = ['identical', 'aligned', 'unmatched', 'pending'];
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const byteCount = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+
+/** The disk route is a path of this API: resolve it like every other request, so `<audio>` gets an absolute URL. */
+function cacheAudioUrl(url: string): string {
+  const full = url.startsWith('/') ? `${API_BASE}${url}` : url;
+  try {
+    return typeof location === 'undefined' ? full : new URL(full, location.href).toString();
+  } catch {
+    return full;
+  }
+}
+
+/** Checks a view from the server; anything that is not one of the documented shapes is `null`. */
+function parseCacheView(body: unknown): CacheView | null {
+  if (!isObject(body)) return null;
+  const state = body.state;
+  if (state === 'off' || state === 'none') return { state };
+  if (typeof body.id !== 'string' || body.id === '') return null;
+  const id = body.id;
+  if (state === 'ready') {
+    if (typeof body.url !== 'string' || body.url === '') return null;
+    const match = typeof body.match === 'string' && CACHE_MATCHES.includes(body.match) ? (body.match as CacheMatch) : 'pending';
+    const expires_at = typeof body.expires_at === 'string' ? body.expires_at : null;
+    return { state, id, url: cacheAudioUrl(body.url), expires_at, match };
+  }
+  if (state === 'preparing') return { state, id, received: byteCount(body.received) ?? 0, total: byteCount(body.total) };
+  if (state === 'failed') return { state, id, error: typeof body.error === 'string' ? body.error : 'download' };
+  return null;
+}
+
+async function cacheViewRequest(path: string, options: RequestInit = {}): Promise<CacheView | null> {
+  try {
+    const resp = await request(path, options);
+    if (!resp.ok) return null;
+    return parseCacheView(await resp.json());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ask for the episode's cache entry, starting its download when there is none (POST). A full queue or
+ * too many downloads of this user (429, 503) is `busy`; any other failure is `null` (play from the publisher).
+ */
+export async function prepareCached(podcastUrl: string, episodeUrl: string): Promise<CacheView | { state: 'busy' } | null> {
+  try {
+    const resp = await request('/api/2/me/cache', {
+      method: 'POST',
+      body: JSON.stringify({ podcast: podcastUrl, episode: episodeUrl }),
+    });
+    if (resp.status === 429 || resp.status === 503) return { state: 'busy' };
+    if (!resp.ok) return null;
+    return parseCacheView(await resp.json());
+  } catch {
+    return null;
+  }
+}
+
+/** Look the episode's entry up without starting a download (the restore after a reload). */
+export function findCached(podcastUrl: string, episodeUrl: string): Promise<CacheView | null> {
+  return cacheViewRequest(`/api/2/me/cache?podcast=${enc(podcastUrl)}&episode=${enc(episodeUrl)}`);
+}
+
+/** One entry by id: its progress, or a fresh URL. 404 or any error is `null`. */
+export function getCached(id: string): Promise<CacheView | null> {
+  return cacheViewRequest(`/api/2/me/cache/${enc(id)}`);
+}
+
+// --- Instance settings (admin) ---
+
+export interface SettingField { value: number; config: number; source: 'config' | 'admin'; min: number; max: number }
+export interface AdminSettings {
+  analysis: Record<string, SettingField>;
+  cache: Record<string, SettingField>;
+  fixed: Record<string, string | number | boolean>;
+}
+export type SettingsGroup = 'analysis' | 'cache';
+/** A name set to `null` goes back to the configuration value. */
+export type SettingsPatch = { analysis?: Record<string, number | null>; cache?: Record<string, number | null> };
+export type SettingsSaveResult = { ok: true; settings: AdminSettings } | { ok: false; field?: string; error: string };
+
+function isAdminSettings(v: unknown): v is AdminSettings {
+  return isObject(v) && isObject(v.analysis) && isObject(v.cache) && isObject(v.fixed);
+}
+
+export async function getAdminSettings(): Promise<AdminSettings | null> {
+  try {
+    const resp = await request('/api/admin/settings');
+    if (!resp.ok) return null;
+    const body: unknown = await resp.json();
+    return isAdminSettings(body) ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Saves the changed names. A 400 names the rejected setting in `field` (`group.name`); nothing is saved then. */
+export async function putAdminSettings(patch: SettingsPatch): Promise<SettingsSaveResult> {
+  let resp: Response;
+  try {
+    resp = await request('/api/admin/settings', { method: 'PUT', body: JSON.stringify(patch) });
+  } catch {
+    return { ok: false, error: "Couldn't reach the server." };
+  }
+  let body: unknown = null;
+  try {
+    body = await resp.json();
+  } catch {
+    // no JSON body
+  }
+  if (resp.ok && isAdminSettings(body)) return { ok: true, settings: body };
+  if (resp.status === 400 && isObject(body) && typeof body.error === 'string') {
+    return typeof body.field === 'string' ? { ok: false, field: body.field, error: body.error } : { ok: false, error: body.error };
+  }
+  return { ok: false, error: `Couldn't save the settings (HTTP ${resp.status}).` };
+}
+
+export interface AdminCache {
+  backend: 'off' | 'disk' | 's3';
+  problem: string | null;
+  where: string | null;
+  entries: number;
+  bytes: number;
+  preparing: number;
+  oldest_used: string | null;
+  free_bytes: number | null;
+  limits: { retention_days: number; max_bytes: number; low_space_bytes: number };
+  warning: { at: string; deleted: number; freed_bytes: number; reason: 'max_gb' | 'low_space'; still_low: boolean } | null;
+}
+
+export async function getAdminCache(): Promise<AdminCache | null> {
+  try {
+    const resp = await request('/api/admin/cache');
+    if (!resp.ok) return null;
+    const body: unknown = await resp.json();
+    return isObject(body) && typeof body.backend === 'string' && isObject(body.limits) ? (body as unknown as AdminCache) : null;
   } catch {
     return null;
   }

@@ -44,7 +44,7 @@ pub(crate) fn ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-fn parse_ts(s: &str) -> DateTime<Utc> {
+pub(crate) fn parse_ts(s: &str) -> DateTime<Utc> {
     s.parse().unwrap_or_default()
 }
 
@@ -52,7 +52,7 @@ fn day_str(day: NaiveDate) -> String {
     day.format("%Y-%m-%d").to_string()
 }
 
-fn parse_uuid(s: &str) -> Result<Uuid> {
+pub(crate) fn parse_uuid(s: &str) -> Result<Uuid> {
     s.parse()
         .map_err(|_| AppError::Internal(format!("invalid uuid '{s}' in analysis tables")))
 }

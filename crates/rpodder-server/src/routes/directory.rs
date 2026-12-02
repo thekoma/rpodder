@@ -487,7 +487,7 @@ async fn episode_analysis(
     if !subscribed {
         return Ok(Default::default());
     }
-    let s = crate::analysis::AnalysisSettings::from(&*state.config);
+    let s = state.settings.analysis();
     analysis_views(state, &s, chrono::Utc::now().date_naive(), podcast, listed).await
 }
 

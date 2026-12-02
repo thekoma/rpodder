@@ -794,7 +794,7 @@ pub const COPY_SLOT_CONFIDENCE: f32 = 0.95;
 
 /// A stretch both copies share: analysed `[start_ms, end_ms)` plays at copy
 /// time `t + offset_ms`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyPiece {
     pub start_ms: i64,
     pub end_ms: i64,
@@ -802,7 +802,7 @@ pub struct CopyPiece {
 }
 
 /// A region of the copy the analysed copy does not share (an inserted ad).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopySlot {
     pub id: Uuid,
     pub start_ms: i64,
@@ -842,27 +842,38 @@ pub struct StoredCopy {
 }
 
 impl EpisodeCopy {
-    /// `[start_ms, end_ms)` of the analysed copy on this copy's timeline: the
-    /// longest overlap with a single piece (ties: the earlier piece), moved by
-    /// its offset and clamped to `[0, self.duration_ms]`. `None` when nothing
-    /// overlaps or the result is shorter than `min_ms`.
+    /// [`translate_pieces`] over this copy's pieces and duration.
     pub fn translate(&self, start_ms: i64, end_ms: i64, min_ms: i64) -> Option<(i64, i64)> {
-        let mut best: Option<(i64, i64, i64)> = None; // (overlap, from, to) in analysed time
-        let mut best_offset = 0;
-        for p in &self.pieces {
-            let from = start_ms.max(p.start_ms);
-            let to = end_ms.min(p.end_ms);
-            let overlap = to - from;
-            if overlap > 0 && best.is_none_or(|(o, _, _)| overlap > o) {
-                best = Some((overlap, from, to));
-                best_offset = p.offset_ms;
-            }
-        }
-        let (_, from, to) = best?;
-        let start = (from + best_offset).clamp(0, self.duration_ms);
-        let end = (to + best_offset).clamp(0, self.duration_ms);
-        (end - start >= min_ms && end > start).then_some((start, end))
+        translate_pieces(&self.pieces, self.duration_ms, start_ms, end_ms, min_ms)
     }
+}
+
+/// `[start_ms, end_ms)` of the analysed copy on a copy's timeline: the longest
+/// overlap with a single piece (ties: the earlier piece), moved by its offset
+/// and clamped to `[0, duration_ms]`. `None` when nothing overlaps or the
+/// result is shorter than `min_ms`.
+pub fn translate_pieces(
+    pieces: &[CopyPiece],
+    duration_ms: i64,
+    start_ms: i64,
+    end_ms: i64,
+    min_ms: i64,
+) -> Option<(i64, i64)> {
+    let mut best: Option<(i64, i64, i64)> = None; // (overlap, from, to) in analysed time
+    let mut best_offset = 0;
+    for p in pieces {
+        let from = start_ms.max(p.start_ms);
+        let to = end_ms.min(p.end_ms);
+        let overlap = to - from;
+        if overlap > 0 && best.is_none_or(|(o, _, _)| overlap > o) {
+            best = Some((overlap, from, to));
+            best_offset = p.offset_ms;
+        }
+    }
+    let (_, from, to) = best?;
+    let start = (from + best_offset).clamp(0, duration_ms);
+    let end = (to + best_offset).clamp(0, duration_ms);
+    (end - start >= min_ms && end > start).then_some((start, end))
 }
 
 #[cfg(test)]
@@ -933,5 +944,172 @@ mod copy_tests {
         assert_eq!(c.translate(60_000, 90_000, 5_000), None);
         assert_eq!(c.translate(70_000, 80_000, 0), None);
         assert_eq!(copy(10_000, &[]).translate(0, 5_000, 1_000), None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared episode cache (docs/specs/episode-cache.md)
+// ---------------------------------------------------------------------------
+
+/// Lifecycle of a cache entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheState {
+    Preparing,
+    Ready,
+    Failed,
+}
+
+impl CacheState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CacheState::Preparing => "preparing",
+            CacheState::Ready => "ready",
+            CacheState::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "preparing" => Some(CacheState::Preparing),
+            "ready" => Some(CacheState::Ready),
+            "failed" => Some(CacheState::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// How a cache entry's file relates to the analysed copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheMatch {
+    Pending,
+    /// The file is the analysed copy (or the same audio).
+    Identical,
+    /// Aligned through [`CacheAlignment`].
+    Aligned,
+    Unmatched,
+}
+
+impl CacheMatch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CacheMatch::Pending => "pending",
+            CacheMatch::Identical => "identical",
+            CacheMatch::Aligned => "aligned",
+            CacheMatch::Unmatched => "unmatched",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(CacheMatch::Pending),
+            "identical" => Some(CacheMatch::Identical),
+            "aligned" => Some(CacheMatch::Aligned),
+            "unmatched" => Some(CacheMatch::Unmatched),
+            _ => None,
+        }
+    }
+}
+
+/// A cache entry's alignment to the analysed copy, stored as JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheAlignment {
+    pub pieces: Vec<CopyPiece>,
+    pub copy_slots: Vec<CopySlot>,
+}
+
+/// One cached file of an episode, shared by everyone who may play it.
+/// `requested_by` is never returned to any client.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CacheEntry {
+    pub id: Uuid,
+    /// `None` once the episode is deleted; the next eviction pass removes it.
+    pub episode_id: Option<Uuid>,
+    /// The user whose request started the current download.
+    pub requested_by: Option<Uuid>,
+    pub state: CacheState,
+    pub match_kind: CacheMatch,
+    /// Set when `match_kind` is `Aligned`.
+    pub alignment: Option<CacheAlignment>,
+    /// `episodes/<uuid>.<ext>`, fresh for every download.
+    pub storage_key: String,
+    pub mime: Option<String>,
+    pub bytes: i64,
+    pub duration_ms: Option<i64>,
+    pub etag: Option<String>,
+    pub content_length: Option<i64>,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: DateTime<Utc>,
+}
+
+/// What a finished download stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadyFile {
+    pub bytes: i64,
+    pub mime: Option<String>,
+    pub etag: Option<String>,
+    pub content_length: Option<i64>,
+}
+
+/// Cache totals for the admin card: `entries`, `bytes` and `oldest_used` over
+/// ready rows, `preparing` over downloads in progress.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheUsage {
+    pub entries: i64,
+    pub bytes: i64,
+    pub preparing: i64,
+    pub oldest_used: Option<DateTime<Utc>>,
+}
+
+/// Result of `EpisodeCacheRepo::claim_entry`.
+// Returned once per request; the entry stays unboxed for plain matching.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClaimOutcome {
+    /// `started`: this claim started a download the caller must enqueue.
+    Claimed { entry: CacheEntry, started: bool },
+    /// The user already has `max_preparing` downloads in progress.
+    LimitReached,
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_state_and_match_round_trip() {
+        for s in [CacheState::Preparing, CacheState::Ready, CacheState::Failed] {
+            assert_eq!(CacheState::parse(s.as_str()), Some(s));
+        }
+        for m in [
+            CacheMatch::Pending,
+            CacheMatch::Identical,
+            CacheMatch::Aligned,
+            CacheMatch::Unmatched,
+        ] {
+            assert_eq!(CacheMatch::parse(m.as_str()), Some(m));
+        }
+        assert_eq!(CacheState::parse("done"), None);
+        assert_eq!(CacheMatch::parse("matched"), None);
+    }
+
+    #[test]
+    fn cache_alignment_json_round_trip() {
+        let a = CacheAlignment {
+            pieces: vec![CopyPiece {
+                start_ms: 0,
+                end_ms: 60_000,
+                offset_ms: 25_000,
+            }],
+            copy_slots: vec![CopySlot {
+                id: Uuid::now_v7(),
+                start_ms: 0,
+                end_ms: 25_000,
+            }],
+        };
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::from_str::<CacheAlignment>(&json).unwrap(), a);
     }
 }

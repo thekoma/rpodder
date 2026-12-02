@@ -61,7 +61,7 @@ async fn run(w: &Worker, req: &CopyRequest, clock: &Clock) -> Result<Processed, 
     let db = &*w.db;
 
     // 1. Daily cap (copy bytes count against the analysis cap).
-    if let Some(cap) = w.s.daily_cap_bytes {
+    if let Some(cap) = w.s().daily_cap_bytes {
         let today = clock.now().date_naive();
         let used =
             with_repo!(db, |repo| AnalysisRepo::usage_for(&repo, today).await).map_err(db_error)?;
@@ -146,8 +146,15 @@ async fn run(w: &Worker, req: &CopyRequest, clock: &Clock) -> Result<Processed, 
     };
 
     // 5. Download.
-    let downloaded =
-        download_and_fingerprint(&w.fetcher, &w.thread, &url, req.mime.as_deref(), &w.s).await;
+    let downloaded = download_and_fingerprint(
+        &w.fetcher,
+        &w.thread,
+        &url,
+        req.mime.as_deref(),
+        &w.s(),
+        None,
+    )
+    .await;
     w.account(&downloaded, None, None, clock)
         .await
         .map_err(db_error)?;

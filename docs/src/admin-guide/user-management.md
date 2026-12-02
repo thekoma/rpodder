@@ -71,6 +71,10 @@ Each user shows:
 
 - **Force Feed Update** — triggers an immediate refresh of all feeds in the background
 
+### Instance settings
+
+The audio analysis and episode cache limits are not on this page: they are in **Settings → Server**, a part of the Settings page that only administrators see. The Admin page links there. See [Audio analysis](audio-analysis.md) and [Episode cache](episode-cache.md).
+
 ## Deactivating vs deleting
 
 - **Deactivate**: the user can't log in, but their data (subscriptions, episode actions, devices) is preserved. Useful for temporary suspension. All of the user's sessions are revoked, so after re-activation every app and browser has to log in again

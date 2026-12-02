@@ -113,6 +113,9 @@ services:
       RPODDER_ANALYSIS_BACKFILL_EPISODES: ${RPODDER_ANALYSIS_BACKFILL_EPISODES:-10}
       RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES: ${RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES:-60}
       RPODDER_ANALYSIS_USER_DAILY_MB: ${RPODDER_ANALYSIS_USER_DAILY_MB:--1}
+      # Episode cache (the E2E run uses the disk backend)
+      RPODDER_CACHE_BACKEND: ${RPODDER_CACHE_BACKEND:-off}
+      RPODDER_CACHE_DIR: /app/data/cache
     healthcheck:
       <<: *rpodder-healthcheck
     depends_on:
@@ -146,6 +149,9 @@ services:
       RPODDER_ANALYSIS_BACKFILL_EPISODES: ${RPODDER_ANALYSIS_BACKFILL_EPISODES:-10}
       RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES: ${RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES:-60}
       RPODDER_ANALYSIS_USER_DAILY_MB: ${RPODDER_ANALYSIS_USER_DAILY_MB:--1}
+      # Episode cache (the E2E run uses the disk backend)
+      RPODDER_CACHE_BACKEND: ${RPODDER_CACHE_BACKEND:-off}
+      RPODDER_CACHE_DIR: /app/data/cache
     healthcheck:
       <<: *rpodder-healthcheck
     profiles:

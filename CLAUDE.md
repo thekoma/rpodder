@@ -104,7 +104,7 @@ docker compose --profile frontend up -d
 ```
 crates/
   rpodder-core/     Domain types, error types, repo traits, URL normalization, privacy detection
-  rpodder-db/       sqlx implementations for PostgreSQL + SQLite (all 17 repo traits)
+  rpodder-db/       sqlx implementations for PostgreSQL + SQLite (all 19 repo traits)
   rpodder-feed/     Feed fetching (reqwest + retry) & parsing (feed-rs), plus the media fetcher for audio analysis
   rpodder-audio/    Audio analysis: decode, Chromaprint fingerprints, matcher, recurring-segment derivation
   rpodder-server/   axum HTTP server, route handlers, auth, CLI, email, OAuth, web UI embed
@@ -119,7 +119,7 @@ config/             Example config, systemd service
 
 ## Key Design Decisions
 
-- **Repo trait pattern**: `rpodder-core/src/repo.rs` defines 17 async traits. `rpodder-db` implements them for PG + SQLite.
+- **Repo trait pattern**: `rpodder-core/src/repo.rs` defines 19 async traits. `rpodder-db` implements them for PG + SQLite.
 - **Multi-DB via sqlx**: Raw queries with `query_as::<_, Row>()` + `FromRow`. No compile-time macros (no DATABASE_URL needed).
 - **UUID v7**: all entity IDs, time-sorted.
 - **Auth**: HTTP Basic Auth + session cookies (gpodder compat) + OAuth2/OIDC SSO. Admin/user roles with `is_admin` flag.
@@ -162,6 +162,17 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_ANALYSIS_MAX_RATE_KB` | `2048` | Per-transfer download rate in KB/s; `0` = no limit |
 | `RPODDER_ANALYSIS_MAX_EPISODE_MB` | `512` | Abort an episode download above this size |
 | `RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES` | `60` | Background analysis starts 10 s plus a random 0..N minutes after startup |
+| `RPODDER_CACHE_BACKEND` | `off` | Shared episode cache: `off`, `disk` or `s3` |
+| `RPODDER_CACHE_DIR` | `./data/cache` | Disk backend: cached files; both backends: temporary downloads |
+| `RPODDER_CACHE_S3_ENDPOINT` | | S3 endpoint, path-style (e.g. `https://s3.example.com`); the browser loads presigned URLs from it |
+| `RPODDER_CACHE_S3_BUCKET` | | S3 bucket |
+| `RPODDER_CACHE_S3_REGION` | `us-east-1` | S3 signing region |
+| `RPODDER_CACHE_S3_ACCESS_KEY`, `RPODDER_CACHE_S3_SECRET_KEY` | | S3 key, dedicated to the bucket; never logged or returned by an API |
+| `RPODDER_CACHE_RETENTION_DAYS` | `30` | Delete an entry unused for this many days (1-365); editable in Settings → Server |
+| `RPODDER_CACHE_MAX_GB` | `20` | Cache size cap in GiB (1-100000); editable in Settings → Server |
+| `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend: keep this much free space in GiB, `0` = off; editable in Settings → Server |
+
+The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`) and the three cache limits can be overridden in Settings → Server (admins only; /admin links there); the env var is the default and a row in `instance_settings` overrides it.
 
 ## Gotchas / Known Issues
 

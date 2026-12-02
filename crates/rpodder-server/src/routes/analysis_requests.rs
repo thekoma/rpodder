@@ -131,7 +131,7 @@ pub async fn request_analysis(
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
 
-    let s = AnalysisSettings::from(&*state.config);
+    let s = state.settings.analysis();
     let today = Utc::now().date_naive();
     // Before the backfill, so the first request on a podcast gets "soon" and
     // is charged even for its newest episodes.

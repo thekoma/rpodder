@@ -3,6 +3,7 @@
 //! and store segments, finish the job.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,12 +33,16 @@ use rpodder_feed::MediaFetcher;
 
 use super::copies;
 use super::copy_queue::CopyQueue;
-use super::pipeline::{Downloaded, PipelineError, download_and_fingerprint};
+use super::pipeline::{
+    Downloaded, PipelineError, download_and_fingerprint, fingerprint_file, url_extension,
+};
 use super::thread::AnalysisThread;
 use super::{
     AnalysisSettings, FINGERPRINT_UNUSED_DAYS, MATCH_LOCK, MAX_FINGERPRINTS_PER_PODCAST, budget,
     from_feed, metrics, podcast_is_private,
 };
+use crate::cache::EpisodeCache;
+use crate::settings::LiveSettings;
 
 const P: AlgoParams = AlgoParams::V1;
 const LEASE_MINUTES: i64 = 45;
@@ -128,6 +133,43 @@ struct DownloadMeta {
     etag: Option<String>,
 }
 
+/// A file this job owns, removed when dropped unless taken.
+struct TempFile(Option<PathBuf>);
+
+impl TempFile {
+    fn take(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Where the job's audio came from, and what to tell the cache when it ends
+/// `done`.
+enum Source {
+    /// A ready cache entry (id, storage key): it becomes `identical`.
+    Entry(Uuid, String),
+    /// The worker's own download; `kept` is its file, for the cache.
+    Download {
+        kept: TempFile,
+        content_type: Option<String>,
+        bytes: i64,
+    },
+}
+
+/// The fingerprint of the job's audio, or why there is none, with its source.
+struct Input {
+    result: Result<rpodder_audio::Fingerprinted, PipelineError>,
+    meta: DownloadMeta,
+    source: Source,
+}
+
 /// A stored fingerprint to match against.
 struct Other {
     meta: FingerprintMeta,
@@ -174,17 +216,21 @@ struct DeriveJob {
 
 pub struct Worker {
     pub(super) db: Arc<Db>,
-    pub(super) s: Arc<AnalysisSettings>,
+    /// Read at each claim and each download, so admin changes apply to the
+    /// next job.
+    pub(super) settings: Arc<LiveSettings>,
     pub(super) fetcher: MediaFetcher,
     pub(super) thread: AnalysisThread,
     start_at: tokio::time::Instant,
     copies: Arc<CopyQueue>,
+    /// The episode cache: read before downloading, filled after.
+    cache: Option<Arc<EpisodeCache>>,
 }
 
 impl Worker {
     pub fn new(
         db: Arc<Db>,
-        s: Arc<AnalysisSettings>,
+        settings: Arc<LiveSettings>,
         fetcher: MediaFetcher,
         thread: AnalysisThread,
         start_at: tokio::time::Instant,
@@ -192,12 +238,25 @@ impl Worker {
     ) -> Self {
         Self {
             db,
-            s,
+            settings,
             fetcher,
             thread,
             start_at,
             copies,
+            cache: None,
         }
+    }
+
+    /// Read ready entries of `cache` instead of downloading, and add the
+    /// files this worker downloads to it.
+    pub fn with_cache(mut self, cache: Option<Arc<EpisodeCache>>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// The analysis settings in effect now.
+    pub(super) fn s(&self) -> AnalysisSettings {
+        self.settings.analysis()
     }
 
     /// Claim and process one job. True if a job was claimed.
@@ -220,10 +279,10 @@ impl Worker {
             return Ok(true);
         }
         let today = now.date_naive();
-        let max_priority = self.max_priority(today).await?;
+        let s = self.s();
+        let max_priority = self.max_priority(&s, today).await?;
         // Jobs charged to a user over their daily cap wait for the next day.
-        let excluded = self
-            .s
+        let excluded = s
             .user_cap_bytes
             .map(|cap| budget::over_cap(today, cap))
             .unwrap_or_default();
@@ -273,9 +332,9 @@ impl Worker {
 
     /// The highest priority number this worker may claim now (see
     /// [`claim_ceiling`]).
-    async fn max_priority(&self, today: NaiveDate) -> Result<i16, AppError> {
+    async fn max_priority(&self, s: &AnalysisSettings, today: NaiveDate) -> Result<i16, AppError> {
         let before_start = tokio::time::Instant::now() < self.start_at;
-        let capped = match self.s.daily_cap_bytes {
+        let capped = match s.daily_cap_bytes {
             Some(cap) => {
                 with_repo!(&*self.db, |repo| AnalysisRepo::usage_for(&repo, today)
                     .await)?
@@ -290,22 +349,11 @@ impl Worker {
         let Some(target) = self.load_target(job, clock).await? else {
             return Ok(());
         };
-        let downloaded = download_and_fingerprint(
-            &self.fetcher,
-            &self.thread,
-            &target.url,
-            target.mime.as_deref(),
-            &self.s,
-        )
-        .await;
-        self.account(&downloaded, Some(job.origin), job.requested_by, clock)
-            .await?;
-        let Downloaded {
+        let Input {
             result,
-            content_length,
-            etag,
-            ..
-        } = downloaded;
+            meta,
+            source,
+        } = self.input(job, &target, clock).await?;
         let fingerprinted = match result {
             Ok(f) => f,
             Err(e) => {
@@ -322,12 +370,14 @@ impl Worker {
             energy: fingerprinted.energy,
             duration_ms: fingerprinted.duration_ms,
         };
-        let meta = DownloadMeta {
-            content_length,
-            etag,
-        };
+        let (etag, content_length) = (meta.etag.clone(), meta.content_length);
         let outcome = match self.analyse(job, &target, own, meta, clock).await {
-            Ok(Some(duration_ms)) => done(duration_ms),
+            Ok(Some(duration_ms)) => {
+                self.finish(job, done(duration_ms), clock).await?;
+                self.fill_cache(&target, source, etag, content_length, duration_ms)
+                    .await;
+                return Ok(());
+            }
             Ok(None) => {
                 debug!(episode_id = %job.episode_id, "analysis job no longer current, results dropped");
                 return Ok(());
@@ -343,6 +393,125 @@ impl Worker {
             Err(StepError::Db(e)) => return Err(e.into()),
         };
         self.finish(job, outcome, clock).await
+    }
+
+    /// The job's audio: a ready cache entry when there is one (no download,
+    /// no bytes accounted), else the worker's own download, kept for the
+    /// cache when it is on. A cached file that can't be read or decoded
+    /// falls back to the download, so one bad entry never blocks the
+    /// episode's analysis.
+    async fn input(
+        &self,
+        job: &AnalysisJob,
+        target: &Target,
+        clock: &Clock,
+    ) -> Result<Input, AppError> {
+        let ext = url_extension(&target.url);
+        if let Some(cache) = &self.cache {
+            let tmp = cache.analysis_tmp(Uuid::now_v7());
+            if let Some((entry, path)) = cache.analysis_input(target.episode_id, &tmp).await {
+                // A read-back (S3) is ours to remove; the stored file is not.
+                let _read_back = TempFile((path == tmp).then(|| tmp.clone()));
+                let result =
+                    fingerprint_file(&self.thread, &path, target.mime.as_deref(), ext.as_deref())
+                        .await;
+                match result {
+                    Ok(_) => {
+                        debug!(episode_id = %job.episode_id, entry_id = %entry.id, "analysis read the cached file");
+                        return Ok(Input {
+                            result,
+                            meta: DownloadMeta {
+                                content_length: entry.content_length,
+                                etag: entry.etag.clone(),
+                            },
+                            source: Source::Entry(entry.id, entry.storage_key),
+                        });
+                    }
+                    Err(e) => {
+                        warn!(episode_id = %job.episode_id, entry_id = %entry.id, error = ?e, "analysis can't read the cached file, downloading");
+                    }
+                }
+            }
+        }
+        let keep = self
+            .cache
+            .as_ref()
+            .map(|cache| cache.analysis_tmp(Uuid::now_v7()));
+        let downloaded = download_and_fingerprint(
+            &self.fetcher,
+            &self.thread,
+            &target.url,
+            target.mime.as_deref(),
+            &self.s(),
+            keep.as_deref(),
+        )
+        .await;
+        // Removed on every end but `done`.
+        let kept = TempFile(downloaded.kept.clone());
+        self.account(&downloaded, Some(job.origin), job.requested_by, clock)
+            .await?;
+        let Downloaded {
+            result,
+            bytes,
+            content_length,
+            etag,
+            content_type,
+            ..
+        } = downloaded;
+        Ok(Input {
+            result,
+            meta: DownloadMeta {
+                content_length,
+                etag,
+            },
+            source: Source::Download {
+                kept,
+                content_type,
+                bytes,
+            },
+        })
+    }
+
+    /// The job ended `done`: the entry it read is the analysed copy; else its
+    /// kept download joins the cache; else the episode's entry, if any, is
+    /// matched against the new analysis.
+    async fn fill_cache(
+        &self,
+        target: &Target,
+        source: Source,
+        etag: Option<String>,
+        content_length: Option<i64>,
+        duration_ms: i64,
+    ) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        match source {
+            Source::Entry(entry_id, key) => {
+                cache.analysed_from(entry_id, &key, duration_ms).await;
+            }
+            Source::Download {
+                mut kept,
+                content_type,
+                bytes,
+            } => match kept.take() {
+                Some(file) => {
+                    cache
+                        .adopt(
+                            target.episode_id,
+                            &file,
+                            &target.url,
+                            content_type.as_deref(),
+                            etag.as_deref(),
+                            content_length,
+                            bytes,
+                            duration_ms,
+                        )
+                        .await;
+                }
+                None => cache.match_episode(target.episode_id),
+            },
+        }
     }
 
     /// The episode, its podcast and primary URL; `None` when the job ended
@@ -547,7 +716,7 @@ impl Worker {
             AnalysisRepo::prune_fingerprints(
                 &repo,
                 Some(target.podcast_id),
-                self.s.keep,
+                self.s().keep,
                 MAX_FINGERPRINTS_PER_PODCAST,
                 unused_before,
             )
@@ -599,7 +768,7 @@ impl Worker {
         target: &Target,
         loaded: &mut HashMap<i64, Arc<Other>>,
     ) -> Result<Vec<Candidate>, AppError> {
-        let keep = self.s.keep;
+        let keep = self.s().keep;
         let metas = with_repo!(&*self.db, |repo| {
             AnalysisRepo::peer_fingerprints(&repo, target.podcast_id, target.episode_id, keep).await
         })?;
@@ -729,7 +898,7 @@ impl Worker {
         clock: &Clock,
     ) -> Result<(), StepError> {
         let db = &*self.db;
-        let keep = self.s.keep;
+        let keep = self.s().keep;
         let mut jobs = Vec::new();
         let mut hints = Vec::new();
         for &fp_id in affected {
@@ -1184,6 +1353,7 @@ fn failure_outcome(e: &PipelineError, attempts: i32, now: DateTime<Utc>) -> JobO
         PipelineError::Forbidden => ended(JobStatus::Failed, "forbidden_address"),
         PipelineError::TooLarge => ended(JobStatus::Failed, "too_large"),
         PipelineError::Panic(_) => ended(JobStatus::Failed, "panic"),
+        PipelineError::Io(_) => ended(JobStatus::Failed, "io_error"),
         PipelineError::Analyze(a) => analyze_outcome(a),
     }
 }

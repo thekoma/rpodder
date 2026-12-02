@@ -26,6 +26,8 @@ export RPODDER_ANALYSIS_BACKFILL_EPISODES=4
 export RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES=0
 # 1 MB per-user cap: one 2.4 MB requested episode uses it up (13_analysis_requests.sh).
 export RPODDER_ANALYSIS_USER_DAILY_MB=1
+# Shared episode cache on disk (16_episode_cache.sh).
+export RPODDER_CACHE_BACKEND=disk
 
 PROFILES="${1:-all}"
 EXIT_CODE=0

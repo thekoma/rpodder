@@ -13,17 +13,19 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use rpodder_core::repo::{
-    AnalysisRepo, CopyRepo, EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo,
+    AnalysisRepo, CopyRepo, EpisodeCacheRepo, EpisodeRepo, PodcastRepo, SegmentRepo,
+    SubscriptionRepo,
 };
 use rpodder_core::types::{
     AnalysisJob, COPY_MIN_SEGMENT_MS, COPY_QUEUE_MAX, COPY_SLOT_CONFIDENCE, COPY_TOLERANCE_MS,
-    Episode, EpisodeCopy, EpisodeSegment, JobOrigin, JobStatus, MAX_COPY_DURATION_MS,
-    MAX_COPY_URL_LEN, PRIORITY_LOW, PRIORITY_PLAYING, Podcast, SegmentKind, is_analysable,
+    CacheEntry, CacheMatch, CacheState, CopyPiece, CopySlot, Episode, EpisodeCopy, EpisodeSegment,
+    JobOrigin, JobStatus, MAX_COPY_DURATION_MS, MAX_COPY_URL_LEN, PRIORITY_LOW, PRIORITY_PLAYING,
+    Podcast, SegmentKind, is_analysable, translate_pieces,
 };
 use rpodder_core::url::normalize_url;
 
 use crate::analysis::copy_queue::{CopyRequest, CopyState, Pushed};
-use crate::analysis::{self, AnalysisSettings, limiter, scheduler};
+use crate::analysis::{self, limiter, scheduler};
 use crate::middleware::auth::AuthUser;
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
@@ -57,6 +59,9 @@ pub struct SegmentsQuery {
     pub copy_url: Option<String>,
     /// `Content-Length` of `copy_url`; parsed leniently.
     pub copy_bytes: Option<String>,
+    /// The id of the cache entry the player plays. Used only when it is
+    /// ready and belongs to this episode; otherwise ignored.
+    pub cache: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -90,6 +95,10 @@ pub struct SegmentsResponse {
     pub algo_version: Option<i16>,
     pub segments: Vec<SegmentView>,
     pub copy: Option<CopyView>,
+    /// `true` when the segments refer to the `cache` entry; absent when the
+    /// id was not used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_entry: Option<bool>,
 }
 
 impl SegmentsResponse {
@@ -101,6 +110,7 @@ impl SegmentsResponse {
             algo_version: None,
             segments: Vec::new(),
             copy: None,
+            cache_entry: None,
         }
     }
 }
@@ -147,7 +157,7 @@ impl CopyOutcome {
 }
 
 /// GET /api/2/me/segments?podcast=<feed url>&episode=<episode url>
-/// [&duration_ms=<int>&copy_url=<url>&copy_bytes=<int>]
+/// [&duration_ms=<int>&copy_url=<url>&copy_bytes=<int>][&cache=<entry id>]
 pub async fn me_segments(
     State(state): State<AppState>,
     Extension(auth_user): Extension<AuthUser>,
@@ -178,22 +188,31 @@ pub async fn me_segments(
         Some(job) => status_of_job(&state, user_id, job).await?,
     };
 
+    let algo_version = segments.first().map(|s| s.algo_version);
+    // The player plays a cache entry of this episode: the segments refer to
+    // that file, and no copy of the publisher is asked for.
+    if let Some(entry) = cache_entry(&state, params.cache.as_deref(), episode.id).await? {
+        let (segments, copy) = cached_views(&entry, &segments, &states);
+        return Ok(Json(SegmentsResponse {
+            status: status.status,
+            reason: status.reason,
+            analysed_duration_ms: entry.duration_ms,
+            algo_version,
+            segments,
+            copy: Some(copy),
+            cache_entry: Some(true),
+        }));
+    }
+
     let outcome = copy_outcome(&state, user_id, &podcast, &episode, job.as_ref(), &params).await?;
     let copy = outcome.as_ref().map(CopyOutcome::view);
-    let algo_version = segments.first().map(|s| s.algo_version);
     let mut analysed_duration_ms = job.and_then(|j| j.analysed_duration_ms);
-    let views = |segments: &[EpisodeSegment]| -> Vec<SegmentView> {
-        segments
-            .iter()
-            .map(|s| segment_view(s, s.start_ms, s.end_ms, &states))
-            .collect()
-    };
     let segments = match outcome {
         Some(CopyOutcome::Matched(copy)) => {
             analysed_duration_ms = Some(copy.duration_ms);
             translated_views(&copy, &segments, &states)
         }
-        _ => views(&segments),
+        _ => plain_views(&segments, &states),
     };
 
     Ok(Json(SegmentsResponse {
@@ -203,7 +222,68 @@ pub async fn me_segments(
         algo_version,
         segments,
         copy,
+        cache_entry: None,
     }))
+}
+
+/// The entry `id` names, when it is ready and belongs to `episode_id` (the
+/// caller already passed `find_episode` for it). A malformed or unknown id,
+/// an entry not ready or of another episode: `None`.
+async fn cache_entry(
+    state: &AppState,
+    id: Option<&str>,
+    episode_id: Uuid,
+) -> Result<Option<CacheEntry>, StatusCode> {
+    let Some(id) = id.and_then(|id| Uuid::parse_str(id.trim()).ok()) else {
+        return Ok(None);
+    };
+    let entry = with_repo!(state, |repo| EpisodeCacheRepo::entry_by_id(&repo, id).await)
+        .map_err(internal)?;
+    Ok(entry.filter(|e| e.state == CacheState::Ready && e.episode_id == Some(episode_id)))
+}
+
+/// The segments on a ready cache entry, and how its file stands.
+fn cached_views(
+    entry: &CacheEntry,
+    segments: &[EpisodeSegment],
+    states: &HashMap<Uuid, (bool, bool)>,
+) -> (Vec<SegmentView>, CopyView) {
+    let matched = CopyView {
+        status: "matched",
+        reason: None,
+    };
+    match (entry.match_kind, &entry.alignment, entry.duration_ms) {
+        (CacheMatch::Identical, _, _) => (plain_views(segments, states), matched),
+        (CacheMatch::Aligned, Some(a), Some(duration_ms)) => (
+            translate_with(&a.pieces, &a.copy_slots, duration_ms, segments, states),
+            matched,
+        ),
+        (CacheMatch::Pending, _, _) => (
+            Vec::new(),
+            CopyView {
+                status: "pending",
+                reason: None,
+            },
+        ),
+        _ => (
+            Vec::new(),
+            CopyView {
+                status: "unavailable",
+                reason: Some("not_aligned"),
+            },
+        ),
+    }
+}
+
+/// The analysed copy's segments as they are.
+fn plain_views(
+    segments: &[EpisodeSegment],
+    states: &HashMap<Uuid, (bool, bool)>,
+) -> Vec<SegmentView> {
+    segments
+        .iter()
+        .map(|s| segment_view(s, s.start_ms, s.end_ms, states))
+        .collect()
 }
 
 fn segment_view(
@@ -225,21 +305,45 @@ fn segment_view(
     }
 }
 
-/// The analysed copy's segments moved onto `copy` (same ids, so reports carry
-/// over), plus the ads found only in `copy`, sorted by start.
+/// The analysed copy's segments moved onto `copy` (see [`translate_with`]).
 fn translated_views(
     copy: &EpisodeCopy,
+    segments: &[EpisodeSegment],
+    states: &HashMap<Uuid, (bool, bool)>,
+) -> Vec<SegmentView> {
+    translate_with(
+        &copy.pieces,
+        &copy.copy_slots,
+        copy.duration_ms,
+        segments,
+        states,
+    )
+}
+
+/// The analysed copy's segments moved onto another copy of `duration_ms`
+/// through `pieces` (same ids, so reports carry over), plus the ads found
+/// only in that copy (`copy_slots`), sorted by start.
+fn translate_with(
+    pieces: &[CopyPiece],
+    copy_slots: &[CopySlot],
+    duration_ms: i64,
     segments: &[EpisodeSegment],
     states: &HashMap<Uuid, (bool, bool)>,
 ) -> Vec<SegmentView> {
     let mut views: Vec<SegmentView> = segments
         .iter()
         .filter_map(|s| {
-            let (start, end) = copy.translate(s.start_ms, s.end_ms, COPY_MIN_SEGMENT_MS)?;
+            let (start, end) = translate_pieces(
+                pieces,
+                duration_ms,
+                s.start_ms,
+                s.end_ms,
+                COPY_MIN_SEGMENT_MS,
+            )?;
             Some(segment_view(s, start, end, states))
         })
         .collect();
-    views.extend(copy.copy_slots.iter().map(|slot| SegmentView {
+    views.extend(copy_slots.iter().map(|slot| SegmentView {
         id: slot.id,
         start_ms: slot.start_ms,
         end_ms: slot.end_ms,
@@ -402,6 +506,38 @@ pub(crate) async fn find_episode(
     Ok((podcast, episode))
 }
 
+/// The episode `episode_id` and its podcast, for a request by `user_id`.
+/// Unknown ones are 404, and so is a private feed (by any of its addresses)
+/// the user doesn't subscribe to.
+pub(crate) async fn episode_access(
+    state: &AppState,
+    user_id: Uuid,
+    episode_id: Uuid,
+) -> Result<(Podcast, Episode), StatusCode> {
+    let episode = with_repo!(state, |repo| EpisodeRepo::find_by_id(&repo, episode_id)
+        .await)
+    .map_err(internal)?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    let podcast = with_repo!(state, |repo| {
+        PodcastRepo::find_by_id(&repo, episode.podcast_id).await
+    })
+    .map_err(internal)?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    let private = analysis::podcast_is_private(&state.db, podcast.id)
+        .await
+        .map_err(internal)?;
+    if private {
+        let subscribed = with_repo!(state, |repo| {
+            SubscriptionRepo::is_subscribed(&repo, user_id, podcast.id).await
+        })
+        .map_err(internal)?;
+        if !subscribed {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    }
+    Ok((podcast, episode))
+}
+
 /// Whether the episode's primary URL (what the worker downloads) can be
 /// analysed.
 pub(crate) async fn episode_is_analysable(
@@ -431,7 +567,7 @@ pub(crate) async fn start_backfill(state: &AppState, podcast: &Podcast) -> Resul
     if started.is_some() {
         return Ok(());
     }
-    let settings = AnalysisSettings::from(&*state.config);
+    let settings = state.settings.analysis();
     if let Err(e) =
         scheduler::ensure_jobs_for_podcast(&state.db, &settings, podcast.id, Utc::now()).await
     {
