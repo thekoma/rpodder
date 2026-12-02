@@ -525,6 +525,9 @@ pub trait AnalysisRepo: Send + Sync {
     fn subscribed_podcasts(
         &self,
     ) -> impl std::future::Future<Output = Result<Vec<(Uuid, i64)>>> + Send;
+    /// Every podcast with at least one stored fingerprint, subscribed or not.
+    fn fingerprinted_podcasts(&self)
+    -> impl std::future::Future<Output = Result<Vec<Uuid>>> + Send;
     fn analysis_started_at(
         &self,
         podcast_id: Uuid,

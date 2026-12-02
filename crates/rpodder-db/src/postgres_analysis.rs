@@ -429,6 +429,16 @@ impl repo::AnalysisRepo for PgRepo {
         .map_err(pg_err)
     }
 
+    async fn fingerprinted_podcasts(&self) -> Result<Vec<Uuid>> {
+        let rows: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT DISTINCT podcast_id FROM episode_fingerprints ORDER BY podcast_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
     async fn analysis_started_at(&self, podcast_id: Uuid) -> Result<Option<DateTime<Utc>>> {
         let row: Option<(DateTime<Utc>,)> =
             sqlx::query_as("SELECT started_at FROM analysis_podcasts WHERE podcast_id = $1")
@@ -786,13 +796,14 @@ impl repo::AnalysisRepo for PgRepo {
 
     async fn matches_for(&self, fp_id: i64) -> Result<Vec<MatchView>> {
         // Each side's run start, end and other fingerprint, plus where the run
-        // starts on the other side (last, so `ORDER BY 1, 2, 3` is unchanged).
-        let rows: Vec<(i32, i32, i64, Uuid, Uuid, bool, i32)> = sqlx::query_as(
-            "SELECT m.a_start, m.a_end, m.fp_b, f.episode_id, f.podcast_id, f.private, m.b_start
+        // starts on the other side and that side's duration (last, so
+        // `ORDER BY 1, 2, 3` is unchanged).
+        let rows: Vec<(i32, i32, i64, Uuid, Uuid, bool, i32, i64)> = sqlx::query_as(
+            "SELECT m.a_start, m.a_end, m.fp_b, f.episode_id, f.podcast_id, f.private, m.b_start, f.duration_ms
              FROM fingerprint_matches m JOIN episode_fingerprints f ON f.id = m.fp_b
              WHERE m.fp_a = $1
              UNION ALL
-             SELECT m.b_start, m.b_end, m.fp_a, f.episode_id, f.podcast_id, f.private, m.a_start
+             SELECT m.b_start, m.b_end, m.fp_a, f.episode_id, f.podcast_id, f.private, m.a_start, f.duration_ms
              FROM fingerprint_matches m JOIN episode_fingerprints f ON f.id = m.fp_a
              WHERE m.fp_b = $1
              ORDER BY 1, 2, 3",
@@ -812,6 +823,7 @@ impl repo::AnalysisRepo for PgRepo {
                     other_podcast,
                     other_private,
                     other_start,
+                    other_duration_ms,
                 )| {
                     MatchView {
                         start,
@@ -821,6 +833,7 @@ impl repo::AnalysisRepo for PgRepo {
                         other_episode,
                         other_podcast,
                         other_private,
+                        other_duration_ms,
                     }
                 },
             )

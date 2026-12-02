@@ -265,6 +265,8 @@ fn evidence(start: usize, end: usize, episodes: u128, cross: bool) -> Vec<Eviden
             other_episode: uuid(if cross { 1000 + n } else { n }),
             other_podcast: uuid(if cross { 2000 + n } else { 3000 }),
             cross,
+            other_start: start,
+            other_duration_ms: DURATION_MS,
         })
         .collect()
 }
@@ -391,14 +393,15 @@ fn check_bounds() {
 }
 
 fn check_cap() {
-    let mut ev = evidence(300, 460, 3, false); // confidence 0.875
-    ev.extend(evidence(500, 660, 2, false)); // 0.75
-    ev.extend(evidence(700, 900, 2, false)); // 0.75, longer: removed first
+    // About 34 + 34 + 40 s in a 151 s episode: over the 90 s cap floor (the 30% share is 45 s).
+    let mut ev = evidence(100, 400, 3, false); // confidence 0.875
+    ev.extend(evidence(450, 750, 2, false)); // 0.75
+    ev.extend(evidence(800, 1150, 2, false)); // 0.75, longer: removed first
     let segments = derive_one(&ev);
     let starts: Vec<i64> = segments.iter().map(|s| s.start_ms).collect();
     assert_eq!(
         starts,
-        vec![plain_edges(300, 460).0, plain_edges(500, 660).0],
+        vec![plain_edges(100, 400).0, plain_edges(450, 750).0],
         "{segments:?}"
     );
 }

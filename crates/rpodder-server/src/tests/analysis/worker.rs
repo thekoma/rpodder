@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use rpodder_audio::testkit::{FixtureEpisode, podcast_a, spot2_podcast, steady_tone, wav_bytes};
 use rpodder_audio::time::{ALGO_VERSION, HOP, item_count};
-use rpodder_core::repo::{AnalysisRepo, EpisodeRepo, PodcastRepo, SegmentRepo};
+use rpodder_core::repo::{AnalysisRepo, EpisodeRepo, PodcastRepo, SegmentRepo, UserRepo};
 use rpodder_core::types::{
     AnalysisJob, EpisodeSegment, FingerprintMatch, JobOrigin, JobOutcome, JobStatus,
     NewFingerprint, PRIORITY_BACKFILL, PRIORITY_LOW, PRIORITY_NEW, PRIORITY_PLAYING, PRIORITY_SOON,
@@ -1126,7 +1126,7 @@ async fn peer_count_case(n: usize, keep: usize) {
 
     let global = settings(i64::try_from(n - 1).unwrap(), 0);
     let w = worker(&app.db, global, Arc::new(CopyQueue::default()));
-    w.recompute_for_tests(&target).await.unwrap();
+    w.recompute_now(&target).await.unwrap();
     assert!(
         !has_intro(segments(&app, newest_episode).await),
         "{n} fingerprints: an intro shared by {keep} is no jingle over all of them"
@@ -1134,7 +1134,7 @@ async fn peer_count_case(n: usize, keep: usize) {
 
     let peers = settings(i64::try_from(keep).unwrap(), 0);
     let w = worker(&app.db, peers, Arc::new(CopyQueue::default()));
-    w.recompute_for_tests(&target).await.unwrap();
+    w.recompute_now(&target).await.unwrap();
     let segs = segments(&app, newest_episode).await;
     assert!(
         segs.iter().any(|s| s.kind == SegmentKind::Intro),
@@ -1213,7 +1213,7 @@ async fn preroll_learned_from_peers() {
     let target = std::collections::BTreeSet::from([fp3]);
 
     // While the peers have no pre-roll, nothing is learned.
-    w.recompute_for_tests(&target).await.unwrap();
+    w.recompute_now(&target).await.unwrap();
     let before = segments(&app, ep3).await;
     let ident = before
         .iter()
@@ -1238,7 +1238,7 @@ async fn preroll_learned_from_peers() {
             .await
             .unwrap();
     }
-    w.recompute_for_tests(&target).await.unwrap();
+    w.recompute_now(&target).await.unwrap();
     let after = segments(&app, ep3).await;
     let ad = after
         .iter()
@@ -1317,7 +1317,7 @@ async fn preroll_learned_from_peers_in_the_same_batch() {
 
     let w = worker(&app.db, settings(20, 0), Arc::new(CopyQueue::default()));
     let batch = std::collections::BTreeSet::from([fp_l, fp_1, fp_2]);
-    w.recompute_for_tests(&batch).await.unwrap();
+    w.recompute_now(&batch).await.unwrap();
 
     for peer in [peer1, peer2] {
         let segs = segments(&app, peer).await;
@@ -1340,4 +1340,142 @@ async fn preroll_learned_from_peers_in_the_same_batch() {
         .unwrap_or_else(|| panic!("no learned pre-roll: [{}]", describe(&segs)));
     assert_eq!((ad.start_ms, ad.end_ms), (0, anchor.start_ms));
     assert_eq!(ad.confidence, PREROLL_CONFIDENCE, "learned, not found");
+}
+
+/// `rpodder analysis recompute`: segments re-derived from stored matches,
+/// one batch per podcast, without downloading anything.
+#[tokio::test]
+async fn recompute_scope_rederives_segments_without_download() {
+    let app = TestApp::new().await;
+    let alice = app.create_user("alice").await;
+    let (podcast, fps) = seed_fingerprints(&app, &alice, 3).await;
+    // The three share an intro (items 0..100). `replace_matches` clears both
+    // sides: each row goes in with the later of its two fingerprints.
+    let row = |fp_a: i64, fp_b: i64| FingerprintMatch {
+        fp_a,
+        fp_b,
+        a_start: 0,
+        a_end: 100,
+        b_start: 0,
+        b_end: 100,
+    };
+    let repo = app.repo();
+    let [(_, fp0), (_, fp1), (_, fp2)] = [fps[0], fps[1], fps[2]];
+    AnalysisRepo::replace_matches(&repo, fp1, &[row(fp1, fp0)])
+        .await
+        .unwrap();
+    AnalysisRepo::replace_matches(&repo, fp2, &[row(fp2, fp0), row(fp2, fp1)])
+        .await
+        .unwrap();
+    for (episode, _) in &fps {
+        assert!(segments(&app, *episode).await.is_empty());
+    }
+
+    let s = Arc::new(settings(20, 0));
+    let counts = crate::analysis::recompute_scope(app.db.clone(), s.clone(), Some(podcast.id))
+        .await
+        .unwrap();
+    assert_eq!(counts, (1, 3));
+    for (episode, _) in &fps {
+        let segs = segments(&app, *episode).await;
+        assert!(
+            segs.iter().any(|s| s.kind == SegmentKind::Intro),
+            "[{}]",
+            describe(&segs)
+        );
+    }
+    let today = Utc::now().date_naive();
+    assert_eq!(
+        AnalysisRepo::usage_for(&repo, today).await.unwrap(),
+        0,
+        "nothing downloaded"
+    );
+    // Every podcast with fingerprints, subscribed or not: add one nobody
+    // subscribes to any more.
+    let (orphan, _) = seed_fingerprints(&app, &alice, 2).await;
+    sqlx::query("UPDATE podcasts SET subscribers = 0 WHERE id = ?")
+        .bind(orphan.id.to_string())
+        .execute(&sqlite_pool(&app))
+        .await
+        .unwrap();
+    let subscribed = AnalysisRepo::subscribed_podcasts(&repo).await.unwrap();
+    assert!(subscribed.iter().all(|(id, _)| *id != orphan.id));
+    let all = crate::analysis::recompute_scope(app.db.clone(), s, None)
+        .await
+        .unwrap();
+    assert_eq!(all, (2, 5));
+}
+
+/// A rule change that relabels a segment keeps its identity: an intro an
+/// admin suppressed, recomputed into an ad with the same edges (a cross match
+/// with another podcast now labels it), is the same segment, still suppressed.
+#[tokio::test]
+async fn relabelled_segment_keeps_its_reports() {
+    let app = TestApp::new().await;
+    let alice = app.create_user("alice").await;
+    let root = app.create_user("root").await;
+    UserRepo::set_admin(&app.repo(), root.user.id, true)
+        .await
+        .unwrap();
+    let (_, fps) = seed_fingerprints(&app, &alice, 3).await;
+    let (_, other) = seed_fingerprints(&app, &alice, 1).await;
+    let [(_, fp0), (_, fp1), (target, fp2)] = [fps[0], fps[1], fps[2]];
+    let fp_q = other[0].1;
+    let row = |fp_a: i64, fp_b: i64, b_start: i32| FingerprintMatch {
+        fp_a,
+        fp_b,
+        a_start: 0,
+        a_end: 100,
+        b_start,
+        b_end: b_start + 100,
+    };
+    let repo = app.repo();
+    AnalysisRepo::replace_matches(&repo, fp1, &[row(fp1, fp0, 0)])
+        .await
+        .unwrap();
+    AnalysisRepo::replace_matches(&repo, fp2, &[row(fp2, fp0, 0), row(fp2, fp1, 0)])
+        .await
+        .unwrap();
+    let w = worker(&app.db, settings(20, 0), Arc::new(CopyQueue::default()));
+    w.recompute_now(&std::collections::BTreeSet::from([fp0, fp1, fp2]))
+        .await
+        .unwrap();
+    let before = segments(&app, target).await;
+    let intro = before
+        .iter()
+        .find(|s| s.kind == SegmentKind::Intro)
+        .unwrap_or_else(|| panic!("intro: [{}]", describe(&before)))
+        .clone();
+    assert!(
+        SegmentRepo::add_report(&repo, intro.id, root.user.id, Utc::now())
+            .await
+            .unwrap()
+    );
+
+    // The same stretch now also matches another podcast: cross evidence
+    // labels it an ad.
+    let rows = [row(fp2, fp0, 0), row(fp2, fp1, 0), row(fp2, fp_q, 500)];
+    AnalysisRepo::replace_matches(&repo, fp2, &rows)
+        .await
+        .unwrap();
+    w.recompute_now(&std::collections::BTreeSet::from([fp2]))
+        .await
+        .unwrap();
+    let after = segments(&app, target).await;
+    let relabelled = after
+        .iter()
+        .find(|s| s.id == intro.id)
+        .unwrap_or_else(|| panic!("the segment kept its id: [{}]", describe(&after)));
+    assert_eq!(relabelled.kind, SegmentKind::Ad, "[{}]", describe(&after));
+    assert_eq!(
+        (relabelled.start_ms, relabelled.end_ms),
+        (intro.start_ms, intro.end_ms)
+    );
+    let states = SegmentRepo::report_states(&repo, target, alice.user.id)
+        .await
+        .unwrap();
+    assert!(
+        states.contains(&(intro.id, false, true)),
+        "still suppressed: {states:?}"
+    );
 }

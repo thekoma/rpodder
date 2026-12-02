@@ -65,7 +65,7 @@ pub enum Scope {
 }
 
 impl Scope {
-    fn podcast_id(&self) -> Option<Uuid> {
+    pub(crate) fn podcast_id(&self) -> Option<Uuid> {
         match self {
             Scope::Podcast(id) => Some(*id),
             Scope::All | Scope::Unknown => None,

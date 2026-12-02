@@ -330,6 +330,8 @@ pub fn catalog_evidence(
             other_episode: other.episode,
             other_podcast: other.podcast,
             cross: false,
+            other_start: run.b_start,
+            other_duration_ms: other.analysis.duration_ms,
         }));
     }
     evidence.extend(cross_evidence(catalog, own, p));
@@ -382,6 +384,8 @@ fn cross_evidence(
             other_episode: other.episode,
             other_podcast: other.podcast,
             cross: true,
+            other_start: run.b_start,
+            other_duration_ms: other.analysis.duration_ms,
         }));
     }
     evidence

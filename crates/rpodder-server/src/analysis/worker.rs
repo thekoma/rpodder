@@ -767,9 +767,9 @@ impl Worker {
         self.derive_and_write(jobs, hints, clock).await
     }
 
-    /// [`Self::recompute`] for tests, with the current time.
-    #[cfg(test)]
-    pub(crate) async fn recompute_for_tests(&self, affected: &BTreeSet<i64>) -> anyhow::Result<()> {
+    /// [`Self::recompute`] with the current time, for the `recompute` CLI
+    /// ([`super::recompute_scope`]) and tests.
+    pub(crate) async fn recompute_now(&self, affected: &BTreeSet<i64>) -> anyhow::Result<()> {
         let clock = Clock {
             base: Utc::now(),
             started: Instant::now(),
@@ -919,6 +919,8 @@ fn evidence_for(meta: &FingerprintMeta, views: &[MatchView]) -> Vec<Evidence> {
                 other_episode: v.other_episode,
                 other_podcast: v.other_podcast,
                 cross,
+                other_start: usize::try_from(v.other_start).ok()?,
+                other_duration_ms: v.other_duration_ms,
             })
         })
         .collect()
@@ -1067,37 +1069,58 @@ fn segment_kind(kind: Kind) -> SegmentKind {
 }
 
 /// Segments to store: each keeps the id and `created_at` of an existing one
-/// with the same kind and both edges within [`SAME_EDGE_MS`] (X10).
+/// with the same kind and both edges within [`SAME_EDGE_MS`] (X10). One left
+/// unmatched then keeps the id of an existing one with both edges that close
+/// and another kind: a rule change that relabels a segment (an intro read as
+/// an ad, say) keeps its identity, so its reports and suppression stay.
+/// Same-kind matches are made first, so a relabel never takes a segment that
+/// another derived one would match by kind.
 fn stable_segments(
     episode_id: Uuid,
     derived: &[DerivedSegment],
     existing: &[EpisodeSegment],
     now: DateTime<Utc>,
 ) -> Vec<EpisodeSegment> {
+    let close = |e: &EpisodeSegment, d: &DerivedSegment| {
+        (e.start_ms - d.start_ms).abs() <= SAME_EDGE_MS
+            && (e.end_ms - d.end_ms).abs() <= SAME_EDGE_MS
+    };
     let mut used = HashSet::new();
-    derived
+    let mut kept: Vec<Option<&EpisodeSegment>> = derived
         .iter()
         .map(|d| {
             let kind = segment_kind(d.kind);
-            let same = existing.iter().find(|e| {
-                !used.contains(&e.id)
-                    && e.kind == kind
-                    && (e.start_ms - d.start_ms).abs() <= SAME_EDGE_MS
-                    && (e.end_ms - d.end_ms).abs() <= SAME_EDGE_MS
-            });
+            let same = existing
+                .iter()
+                .find(|e| !used.contains(&e.id) && e.kind == kind && close(e, d));
             if let Some(e) = same {
                 used.insert(e.id);
             }
-            EpisodeSegment {
-                id: same.map_or_else(Uuid::now_v7, |e| e.id),
-                episode_id,
-                start_ms: d.start_ms,
-                end_ms: d.end_ms,
-                kind,
-                confidence: d.confidence,
-                algo_version: ALGO_VERSION,
-                created_at: same.map_or(now, |e| e.created_at),
+            same
+        })
+        .collect();
+    for (d, slot) in derived.iter().zip(kept.iter_mut()) {
+        if slot.is_none() {
+            *slot = existing
+                .iter()
+                .find(|e| !used.contains(&e.id) && close(e, d));
+            if let Some(e) = slot {
+                used.insert(e.id);
             }
+        }
+    }
+    derived
+        .iter()
+        .zip(kept)
+        .map(|(d, same)| EpisodeSegment {
+            id: same.map_or_else(Uuid::now_v7, |e| e.id),
+            episode_id,
+            start_ms: d.start_ms,
+            end_ms: d.end_ms,
+            kind: segment_kind(d.kind),
+            confidence: d.confidence,
+            algo_version: ALGO_VERSION,
+            created_at: same.map_or(now, |e| e.created_at),
         })
         .collect()
 }
@@ -1214,11 +1237,31 @@ mod tests {
         );
         assert_eq!(new[0].id, old[0].id);
         assert_eq!(new[0].created_at, old[0].created_at);
-        // Same edges, other kind: a new segment.
-        assert_ne!(new[1].id, old[1].id);
-        assert_eq!(new[1].created_at, now);
+        // Same edges, other kind (relabelled by a rule change): the same
+        // segment, with its new kind.
+        assert_eq!(new[1].id, old[1].id);
+        assert_eq!(new[1].kind, SegmentKind::Outro);
+        assert_eq!(new[1].created_at, old[1].created_at);
         // An edge moved by more than a second: a new segment.
         assert_ne!(new[2].id, old[1].id);
+        assert_eq!(new[2].created_at, now);
+    }
+
+    #[test]
+    fn a_same_kind_match_wins_over_a_relabel() {
+        let old = vec![segment(SegmentKind::Ad, 40_000, 60_000)];
+        // The relabelled one comes first, but the ad still keeps the id.
+        let new = stable_segments(
+            Uuid::nil(),
+            &[
+                derived(Kind::Intro, 40_200, 60_100),
+                derived(Kind::Ad, 40_100, 59_900),
+            ],
+            &old,
+            Utc::now(),
+        );
+        assert_ne!(new[0].id, old[0].id);
+        assert_eq!(new[1].id, old[0].id);
     }
 
     #[test]
@@ -1273,6 +1316,7 @@ mod tests {
             other_episode: peer,
             other_podcast: Uuid::nil(),
             other_private: false,
+            other_duration_ms: 150_000,
         }
     }
 
@@ -1389,6 +1433,7 @@ mod tests {
             other_episode,
             other_podcast,
             other_private: false,
+            other_duration_ms: 150_000,
         };
         let (peer, far, cross_episode) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let views = [
@@ -1421,6 +1466,7 @@ mod tests {
             other_episode: Uuid::now_v7(),
             other_podcast,
             other_private,
+            other_duration_ms: 150_000,
         };
         let views = [
             view(podcast, false),

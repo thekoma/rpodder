@@ -256,6 +256,7 @@ both!(
     queued_or_running_counts,
     usage_ledger,
     marker_and_subscribed_podcasts,
+    fingerprinted_podcasts_lists_each_once,
     episode_candidates_order_and_filters,
     drop_queued_for_unsubscribed_rules,
     store_fingerprint_rules,
@@ -1107,6 +1108,25 @@ async fn marker_and_subscribed_podcasts<R: Repo>(r: &R) {
     let subscribed = r.subscribed_podcasts().await.unwrap();
     assert_eq!(subscribed, vec![(p.id, 3), (s.id, 1)]);
     assert!(!subscribed.iter().any(|(id, _)| *id == unsubscribed.id));
+}
+
+async fn fingerprinted_podcasts_lists_each_once<R: Repo>(r: &R) {
+    assert!(r.fingerprinted_podcasts().await.unwrap().is_empty());
+    // Nobody subscribes to `orphan` any more; it still has fingerprints.
+    let orphan = podcast(r, 0).await;
+    let busy = podcast(r, 2).await;
+    let bare = podcast(r, 1).await;
+    fingerprint(r, &episode(r, orphan.id, year(2024)).await, false, 1, &[]).await;
+    fingerprint(r, &episode(r, busy.id, year(2023)).await, false, 1, &[]).await;
+    fingerprint(r, &episode(r, busy.id, year(2024)).await, false, 1, &[]).await;
+    episode(r, bare.id, year(2024)).await;
+
+    let listed = r.fingerprinted_podcasts().await.unwrap();
+    assert_eq!(listed.len(), 2, "each podcast once: {listed:?}");
+    assert_eq!(
+        listed.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([orphan.id, busy.id])
+    );
 }
 
 async fn episode_candidates_order_and_filters<R: Repo>(r: &R) {
@@ -3339,6 +3359,22 @@ async fn matches_for_returns_other_start<R: Repo>(r: &R) {
         from_old,
         vec![(2, 242, 0, f_new), (7_311, 7_471, 5_000, f_new)],
         "the stored a/b orientation does not leak into the view"
+    );
+
+    // Each view carries the other fingerprint's duration, in both orientations.
+    r.exec(format!(
+        "UPDATE episode_fingerprints SET duration_ms = 3696000 WHERE id = {f_old}"
+    ))
+    .await;
+    let durations =
+        |views: Vec<MatchView>| -> Vec<i64> { views.iter().map(|m| m.other_duration_ms).collect() };
+    assert_eq!(
+        durations(r.matches_for(f_new).await.unwrap()),
+        vec![3_696_000, 3_696_000]
+    );
+    assert_eq!(
+        durations(r.matches_for(f_old).await.unwrap()),
+        vec![150_000, 150_000]
     );
 
     // An item inside the run maps to the same audio on the other side.

@@ -280,6 +280,60 @@ pub async fn start(
     Ok(())
 }
 
+/// Re-derive segments from the stored matches, without downloading anything:
+/// for `podcast`, or every podcast with fingerprints when `None` (subscribed
+/// or not: a public feed's segments are served to anyone). Each podcast is
+/// one batch with all its fingerprints, so peers learn from each other in the
+/// same pass (the learned pre-roll). Returns the podcasts that had
+/// fingerprints and the fingerprints recomputed.
+///
+/// The `rpodder analysis recompute` CLI runs it as a separate process.
+/// [`MATCH_LOCK`] only covers one process, so if the server analyses an
+/// episode meanwhile, this run can write a neighbour's segments from the
+/// matches it read before, and that neighbour stays stale until it is
+/// recomputed again. Run it while analysis is idle, or run it again
+/// afterwards. Each episode's segments are still written in one transaction.
+#[cfg(feature = "audio-analysis")]
+pub async fn recompute_scope(
+    db: std::sync::Arc<rpodder_db::Db>,
+    settings: std::sync::Arc<AnalysisSettings>,
+    podcast: Option<Uuid>,
+) -> anyhow::Result<(usize, usize)> {
+    use rpodder_core::repo::AnalysisRepo;
+    use std::collections::BTreeSet;
+
+    let podcasts: Vec<Uuid> = match podcast {
+        Some(id) => vec![id],
+        None => with_repo!(&*db, |repo| AnalysisRepo::fingerprinted_podcasts(&repo)
+            .await)?,
+    };
+    // Built as the server builds its workers; nothing is fetched.
+    let worker = worker::Worker::new(
+        db.clone(),
+        settings,
+        rpodder_feed::MediaFetcher::new(&rpodder_feed::analysis_user_agent()),
+        thread::AnalysisThread::spawn("rpodder-recompute")?,
+        tokio::time::Instant::now(),
+        std::sync::Arc::new(copy_queue::CopyQueue::default()),
+    );
+    let (mut recomputed, mut fingerprints) = (0, 0);
+    for podcast_id in podcasts {
+        let ids: BTreeSet<i64> = with_repo!(&*db, |repo| {
+            AnalysisRepo::fingerprints_for_podcast(&repo, podcast_id).await
+        })?
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        worker.recompute_now(&ids).await?;
+        recomputed += 1;
+        fingerprints += ids.len();
+    }
+    Ok((recomputed, fingerprints))
+}
+
 /// A random delay in `0..=max`, at one-second resolution.
 #[cfg(feature = "audio-analysis")]
 fn random_delay(max: Duration) -> Duration {

@@ -21,13 +21,17 @@ Only the fingerprints (about 365 KB per audio hour on SQLite) and the segment ti
 An intro, outro or sponsor read is a stretch of audio that recurs. rpodder looks for it in two places:
 
 - **In the same podcast**: a stretch that comes back in at least 2 other episodes of the podcast. One that appears in most of them and sits near the start or end is an intro or outro jingle; otherwise a recurring stretch of 15 seconds or more is an ad.
-- **In another podcast on the same server**: one other podcast is enough, for a stretch between 10 and 120 seconds. This catches a promo or sponsor spot that runs in several shows. A match that is only cross-podcast and longer than 120 seconds is dropped, so two feeds that carry the same episode, or a long shared programme, aren't skipped.
+- **In another podcast on the same server**: one other podcast is enough, for a stretch between 10 and 120 seconds. This catches a promo or sponsor spot that runs in several shows. A match that is only cross-podcast and longer than 120 seconds is dropped, so two feeds that carry the same episode, or a long shared programme, aren't skipped. The same goes for matches with one other episode at a constant offset that add up to more than 120 seconds: that is the same programme in two feeds, and it is ignored.
 
 Evidence from another podcast decides the label: a stretch that recurs across podcasts is an **ad** even at the very start or end of an episode, where a stretch found only within one podcast would be an intro or outro. A network ident shared by two shows is therefore labelled ad. Both are skipped by default, so listeners see no difference in what is skipped.
 
-**Learned pre-roll slot.** Some hosts put a different ad before the show's own ident in every episode. If an episode's first recognised segment starts between 8 and 120 seconds in, and a neighbour episode in the same podcast has an ad found by recurring audio covering at least 70% of the time before the same ident, the stretch from 0 to that point is marked as an ad in this episode too, even though it matched nothing. The position is what is learned, not the audio. These segments have a low confidence (0.4): they are the first to go when the 30% cap applies, and a learned pre-roll never teaches another episode. An episode learns the slot only when its segments are recomputed after the neighbour's ad is found. If that ad comes from a podcast analysed later, the episode picks the slot up the next time one of its neighbours is analysed.
+Within one podcast, a recurring stretch in the intro or outro zone is also labelled **ad** when at least 2 other episodes carry it in their middle. For this, a peer's intro or outro zone counts as at least 120 seconds (at most half of that peer), so short clips don't fake a middle, and the peer's match must cover most of the region (at least 15 seconds and at least half of it), so a short sting reused as a bumper doesn't count. The peers that carry it in their middle must also be at least a quarter of the peers that carry it at all, so recap episodes that replay the theme don't count. That is a campaign spot that happened to run at the start or end, not the show's own intro.
 
-**Existing segments.** The rules are applied whenever an episode's segments are recomputed from the stored matches: when a neighbouring episode is analysed, or after a request. rpodder does not download anything again for it, and the analysis version is unchanged. Segments of podcasts that nobody analyses again stay as they were.
+**Limit on skipping.** The segments of an episode that can be skipped add up to at most 30% of its duration, but never less than 90 seconds, and that floor is never more than 60% of the episode. When they add up to more, the least certain ones are dropped first.
+
+**Learned pre-roll slot.** Some hosts put a different ad before the show's own ident in every episode. If an episode's first recognised segment starts between 8 and 120 seconds in, and a neighbour episode in the same podcast has an ad found by recurring audio covering at least 70% of the time before the same ident, the stretch from 0 to that point is marked as an ad in this episode too, even though it matched nothing. The position is what is learned, not the audio. These segments have a low confidence (0.4): they are the first to go when the cap applies, and a learned pre-roll never teaches another episode. An episode learns the slot only when its segments are recomputed after the neighbour's ad is found. If that ad comes from a podcast analysed later, the episode picks the slot up the next time one of its neighbours is analysed.
+
+**Existing segments.** The rules are applied whenever an episode's segments are recomputed from the stored matches: when a neighbouring episode is analysed, or after a request. rpodder does not download anything again for it, and the analysis version is unchanged. Segments of podcasts that nobody analyses again stay as they were; `rpodder analysis recompute` re-derives them on demand.
 
 ## Requests from the podcast page
 
@@ -149,9 +153,14 @@ Detection makes mistakes, so listeners can report a segment as wrongly marked: f
 rpodder analysis status                          # stats as JSON
 rpodder analysis reanalyse [--podcast URL]       # queue episodes again (all podcasts without --podcast)
 rpodder analysis purge [--podcast URL]           # delete segments, fingerprints and jobs
+rpodder analysis recompute [--podcast URL]       # re-derive segments from stored matches (no download)
 ```
 
 `reanalyse` and `purge` talk to the database directly, so they work whether or not the server is running. A running server picks the queued work up within about a minute. Purging does not recompute the segments other podcasts derived from the purged evidence; those are refreshed as those podcasts are analysed again.
+
+`recompute` re-derives the segments of one podcast, or of every podcast with stored fingerprints (subscribed or not), from the fingerprints and matches already stored, with the current rules. Nothing is downloaded, so it is the way to apply changed detection rules to existing segments without re-analysing. Each podcast is recomputed as one batch, so its episodes learn from each other (for example the pre-roll slot). It applies changed derivation rules only; changes to how episodes are matched (for example a spot that one episode carries twice) reach existing episodes after `rpodder analysis reanalyse`. Segment reports follow a segment whose edges stay the same, even when its label changes. It prints `{"podcasts": n, "fingerprints": m}`.
+
+It can run while the server is running, but run it while analysis is idle, or run it again afterwards. The server serialises its own matching, but not with this separate process. An episode analysed meanwhile can leave a neighbour with segments derived from the older matches, until that neighbour is recomputed again.
 
 ## Metrics
 

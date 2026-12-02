@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use uuid::Uuid;
 
-use crate::time::{HOP, ITEM_WINDOW, item_center_hop, items_for_ms, samples_to_ms};
+use crate::time::{HOP, ITEM_WINDOW, SAMPLE_RATE, item_center_hop, items_for_ms, samples_to_ms};
 
 /// Thresholds of the matcher and of segment derivation. [`AlgoParams::V1`] is ALGO_VERSION 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,6 +99,9 @@ pub struct AlgoParams {
     pub inward_ms: i64,
     /// Cap on the summed segment length per episode, as a share of its duration.
     pub max_skippable_share: f64,
+    /// The cap never goes below this, ms: a short episode (a 3-minute clip with a pre-roll and a
+    /// post-roll) can be mostly ads.
+    pub cap_floor_ms: i64,
     /// Podcasts with fewer analysed episodes get no segments.
     pub min_podcast_episodes: usize,
 }
@@ -141,6 +144,7 @@ impl AlgoParams {
         snap_ms: 1_500,
         inward_ms: 500,
         max_skippable_share: 0.30,
+        cap_floor_ms: 90_000,
         min_podcast_episodes: 3,
     };
 }
@@ -172,6 +176,12 @@ const EDGE_BIT_ERRORS: u32 = 2;
 const PAIR_OFFSET_NEIGHBOURS: i64 = 1;
 /// Cross candidates kept per fingerprint.
 const CANDIDATES_PER_FP: usize = 2;
+/// In [`match_pair`], overlapping runs whose offsets differ by at most this much are one match
+/// seen by neighbouring scans, ms.
+const NEAR_DUPLICATE_TOLERANCE_MS: i64 = 2_000;
+/// [`NEAR_DUPLICATE_TOLERANCE_MS`] in items (16).
+const NEAR_DUPLICATE_OFFSET_ITEMS: i64 =
+    NEAR_DUPLICATE_TOLERANCE_MS * SAMPLE_RATE as i64 / 1000 / HOP as i64;
 
 /// The posting key of an item: its top 28 bits, as AcoustID masks values.
 pub fn key(v: u32) -> u32 {
@@ -217,7 +227,7 @@ pub fn match_pair(
             too_long.extend(t);
         }
     }
-    finalize(kept, &too_long, a.len().min(b.len()), p)
+    finalize(dedupe_per_offset(kept), &too_long, a.len().min(b.len()), p)
 }
 
 /// Runs shared by two copies of one episode: the best `max_offsets` offsets, each scanned at
@@ -414,17 +424,35 @@ fn scan_offset(
     (kept, too_long)
 }
 
-/// Dedupe, then the rerun rejection.
-fn finalize(kept: Vec<Scored>, too_long: &[Run], shorter_len: usize, p: &AlgoParams) -> Vec<Run> {
-    let kept = dedupe(kept);
+/// The rerun rejection over deduplicated runs.
+fn finalize(kept: Vec<Run>, too_long: &[Run], shorter_len: usize, p: &AlgoParams) -> Vec<Run> {
     let limit = p.duplicate_share * shorter_len as f64;
     let duplicate = kept.iter().chain(too_long).any(|r| r.len() as f64 >= limit);
     if duplicate { Vec::new() } else { kept }
 }
 
-/// When two runs overlap on side `a` by more than half of the shorter one, keeps the stronger:
-/// more matching positions, then the longer, then the earlier.
-fn dedupe(mut runs: Vec<Scored>) -> Vec<Run> {
+/// One-to-one dedupe: when two runs overlap on side `a` by more than half of the shorter one,
+/// keeps the stronger (more matching positions, then the longer, then the earlier).
+fn dedupe(runs: Vec<Scored>) -> Vec<Run> {
+    dedupe_where(runs, |_, _| true)
+}
+
+/// [`dedupe`] for [`match_pair`]: two runs clash only when they also lie on (nearly) the same
+/// offset, within [`NEAR_DUPLICATE_OFFSET_ITEMS`]. Neighbouring scans of one match collapse, while
+/// a spot that one episode carries twice (a pre-roll and a mid-roll) keeps a run for each copy.
+fn dedupe_per_offset(runs: Vec<Scored>) -> Vec<Run> {
+    dedupe_where(runs, |x, y| {
+        (offset_of(x) - offset_of(y)).abs() <= NEAR_DUPLICATE_OFFSET_ITEMS
+    })
+}
+
+fn offset_of(run: &Run) -> i64 {
+    run.b_start as i64 - run.a_start as i64
+}
+
+/// Keeps runs strongest first; a run is dropped when it overlaps a kept one on side `a` by more
+/// than half of the shorter and `same_match` holds for the pair.
+fn dedupe_where(mut runs: Vec<Scored>, same_match: impl Fn(&Run, &Run) -> bool) -> Vec<Run> {
     runs.sort_by(|x, y| {
         y.matches
             .cmp(&x.matches)
@@ -439,7 +467,7 @@ fn dedupe(mut runs: Vec<Scored>) -> Vec<Run> {
                 .a_end
                 .min(run.a_end)
                 .saturating_sub(k.a_start.max(run.a_start));
-            overlap * 2 > k.len().min(run.len())
+            overlap * 2 > k.len().min(run.len()) && same_match(k, &run)
         });
         if !clashes {
             kept.push(run);
@@ -544,6 +572,11 @@ fn round_robin(queues: &[Vec<(u32, i64, i64)>], max: usize) -> Vec<(i64, i64)> {
 
 /// Scans `offset ± offset_slack` for runs of at least `min_items`, then dedupes and applies the
 /// rerun rejection.
+///
+/// Used for cross-podcast matches only. When any scan finds a run longer than `max_run_ms`, the
+/// whole verification gives nothing: such a run is never stored, and the shorter pieces at that
+/// offset (on either side of a mismatch) would otherwise reach the matches table on their own,
+/// adding up to less than `cross_only_max_ms` and turning the programme two feeds share into ads.
 pub fn verify_at_offset(
     a: &[u32],
     a_energy: &[u8],
@@ -560,7 +593,10 @@ pub fn verify_at_offset(
         kept.extend(k);
         too_long.extend(t);
     }
-    finalize(kept, &too_long, a.len().min(b.len()), p)
+    if !too_long.is_empty() {
+        return Vec::new();
+    }
+    finalize(dedupe(kept), &too_long, a.len().min(b.len()), p)
 }
 
 #[cfg(test)]
@@ -607,6 +643,114 @@ mod tests {
         assert_eq!(picked, vec![long, apart]);
         let picked = dedupe(vec![scored(short, 45), scored(long, 40)]);
         assert_eq!(picked, vec![short]);
+    }
+
+    /// `len` random items (xorshift64 from `seed`): unrelated audio, about 16 bits from anything.
+    fn random_items(seed: u64, len: usize) -> Vec<u32> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u32
+            })
+            .collect()
+    }
+
+    /// An episode of 2000 random items with `spot` copied in at each of `at`, and a loud energy
+    /// track (no silent item).
+    fn episode(seed: u64, spot: &[u32], at: &[usize]) -> (Vec<u32>, Vec<u8>) {
+        episode_of(2000, seed, spot, at)
+    }
+
+    /// [`episode`] with `len` items.
+    fn episode_of(len: usize, seed: u64, spot: &[u32], at: &[usize]) -> (Vec<u32>, Vec<u8>) {
+        let mut items = random_items(seed, len);
+        for &start in at {
+            items[start..start + spot.len()].copy_from_slice(spot);
+        }
+        let energy = vec![80u8; items.len() + 22];
+        (items, energy)
+    }
+
+    fn run(a_start: usize, b_start: usize, len: usize) -> Run {
+        Run {
+            a_start,
+            a_end: a_start + len,
+            b_start,
+            b_end: b_start + len,
+        }
+    }
+
+    #[test]
+    fn match_pair_keeps_both_copies_on_side_b() {
+        let p = AlgoParams::V1;
+        let spot = random_items(7, 300);
+        let (a, a_energy) = episode(1, &spot, &[100]);
+        // B carries the spot twice: a pre-roll and a mid-roll.
+        let (b, b_energy) = episode(2, &spot, &[50, 1200]);
+        let runs = match_pair(&a, &a_energy, &b, &b_energy, &p);
+        assert_eq!(runs, vec![run(100, 50, 300), run(100, 1200, 300)]);
+        // Copies still need a single mapping: `copy_runs` keeps one of the two.
+        assert_eq!(copy_runs(&a, &a_energy, &b, &b_energy, &p, 8).len(), 1);
+    }
+
+    #[test]
+    fn match_pair_keeps_both_copies_on_side_a() {
+        let p = AlgoParams::V1;
+        let spot = random_items(7, 300);
+        let (a, a_energy) = episode(1, &spot, &[50, 1200]);
+        let (b, b_energy) = episode(2, &spot, &[100]);
+        let runs = match_pair(&a, &a_energy, &b, &b_energy, &p);
+        assert_eq!(runs, vec![run(50, 100, 300), run(1200, 100, 300)]);
+    }
+
+    #[test]
+    fn verify_gives_nothing_when_the_shared_stretch_is_too_long() {
+        let p = AlgoParams::V1;
+        let min_items = items_for_ms(p.cross_min_run_ms);
+        // About 10 minutes the two feeds share, with a 5 s mismatch about 70 s before its end: a
+        // run of about 9 minutes (over `max_run_ms`), a gap, then a 70 s piece.
+        let stretch = random_items(9, 4847);
+        let (a, a_energy) = episode_of(12_000, 1, &stretch, &[1000]);
+        let (mut b, b_energy) = episode_of(12_000, 2, &stretch, &[3000]);
+        let gap = 3000 + stretch.len() - 605;
+        b[gap..gap + 40].copy_from_slice(&random_items(11, 40));
+        assert!(verify_at_offset(&a, &a_energy, &b, &b_energy, 2000, min_items, &p).is_empty());
+        // The 70 s piece alone, at the same offset, still verifies.
+        let piece = &stretch[stretch.len() - 565..];
+        let (a, a_energy) = episode_of(12_000, 1, piece, &[1000]);
+        let (b, b_energy) = episode_of(12_000, 2, piece, &[3000]);
+        let runs = verify_at_offset(&a, &a_energy, &b, &b_energy, 2000, min_items, &p);
+        assert_eq!(runs, vec![run(1000, 3000, piece.len())]);
+    }
+
+    #[test]
+    fn near_duplicate_runs_still_collapse() {
+        let scored = |run, matches| Scored { run, matches };
+        let best = run(0, 0, 100);
+        // The neighbouring scan one item over sees the same match, a little weaker.
+        let neighbour = run(1, 2, 100);
+        // The same `a` items at an offset far away: another copy, kept.
+        let elsewhere = run(0, 300, 100);
+        let picked = dedupe_per_offset(vec![
+            scored(neighbour, 80),
+            scored(best, 90),
+            scored(elsewhere, 70),
+        ]);
+        assert_eq!(picked, vec![best, elsewhere]);
+        // 16 items (2 s) apart still collapse; 17 do not.
+        let near = run(0, 16, 100);
+        let far = run(0, 17, 100);
+        assert_eq!(
+            dedupe_per_offset(vec![scored(best, 90), scored(near, 80)]),
+            vec![best]
+        );
+        assert_eq!(
+            dedupe_per_offset(vec![scored(best, 90), scored(far, 80)]),
+            vec![best, far]
+        );
     }
 
     #[test]

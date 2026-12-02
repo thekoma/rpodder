@@ -79,6 +79,14 @@ enum AnalysisAction {
         #[arg(long)]
         podcast: Option<String>,
     },
+    /// Re-derive segments from stored matches (no download). Run it while
+    /// analysis is idle, or run it again afterwards: an episode analysed
+    /// meanwhile can leave a neighbour's segments derived from older matches
+    Recompute {
+        /// Feed URL of one podcast (default: every podcast with fingerprints)
+        #[arg(long)]
+        podcast: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -242,8 +250,34 @@ async fn cmd_analysis(cfg: config::AppConfig, action: AnalysisAction) -> anyhow:
             let n = purge(&db, &analysis_scope(&db, podcast.as_deref()).await?).await?;
             println!("{}", serde_json::json!({ "purged": n }));
         }
+        AnalysisAction::Recompute { podcast } => {
+            let podcast_id = analysis_scope(&db, podcast.as_deref()).await?.podcast_id();
+            recompute(db, &cfg, podcast_id).await?;
+        }
     }
     Ok(())
+}
+
+/// `rpodder analysis recompute`: re-derive segments from stored matches.
+#[cfg(feature = "audio-analysis")]
+async fn recompute(
+    db: Db,
+    cfg: &config::AppConfig,
+    podcast: Option<uuid::Uuid>,
+) -> anyhow::Result<()> {
+    let settings = Arc::new(analysis::AnalysisSettings::from(cfg));
+    let (podcasts, fingerprints) =
+        analysis::recompute_scope(Arc::new(db), settings, podcast).await?;
+    println!(
+        "{}",
+        serde_json::json!({ "podcasts": podcasts, "fingerprints": fingerprints })
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "audio-analysis"))]
+async fn recompute(_: Db, _: &config::AppConfig, _: Option<uuid::Uuid>) -> anyhow::Result<()> {
+    anyhow::bail!("this build has no audio analysis (the audio-analysis feature is off)")
 }
 
 /// The podcast a CLI analysis command applies to (all when no URL is given).

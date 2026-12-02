@@ -6,7 +6,7 @@
 //! `docs/specs/skip-segments-dai-copies.md`.
 
 use crate::matching::{AlgoParams, Run, copy_runs, is_eligible};
-use crate::segments::nearest_silence;
+use crate::segments::{nearest_silence, skippable_cap_ms};
 use crate::time::{items_to_ms, run_end_ms, run_start_ms};
 
 /// Offsets scanned (each slot of a new length adds one).
@@ -275,7 +275,7 @@ fn limit_slots(slots: Vec<(i64, i64)>, duration_ms: i64, p: &AlgoParams) -> Vec<
         .filter(|&(s, e)| (p.min_segment_ms..=p.max_segment_ms).contains(&(e - s)))
         .collect();
     let total: i64 = kept.iter().map(|&(s, e)| e - s).sum();
-    if (total as f64) > p.max_skippable_share * duration_ms as f64 {
+    if (total as f64) > skippable_cap_ms(duration_ms, p) {
         Vec::new()
     } else {
         kept

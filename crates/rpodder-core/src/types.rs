@@ -606,6 +606,8 @@ pub struct MatchView {
     pub other_episode: Uuid,
     pub other_podcast: Uuid,
     pub other_private: bool,
+    /// Analysed duration of the other fingerprint, ms.
+    pub other_duration_ms: i64,
 }
 
 #[derive(Debug, Clone)]
