@@ -88,13 +88,11 @@ docker compose --profile sqlite up -d rpodder-sqlite
 # Create a user:
 docker compose --profile sqlite exec rpodder-sqlite rpodder user create myuser mypass
 
-# Standalone frontend (nginx) + API backend:
-docker compose --profile frontend up -d
 ```
 
 - `Dockerfile` — Multi-stage: `oven/bun` (frontend) → `rust:bookworm` (backend) → `debian:bookworm-slim` (runtime)
 - `Dockerfile.dev` — cargo-watch for live reload
-- `docker-compose.yml` — Profiles: dev (PG + cargo-watch), release (PG + release build), sqlite, frontend, test (mock RSS for the E2E suite)
+- `docker-compose.yml` — Profiles: dev (PG + cargo-watch), release (PG + release build), sqlite, test (mock RSS for the E2E suite). rpodder serves the web UI itself; there is no separate frontend container
 - `.env.oauth` — OAuth2 config (gitignored), loaded by release profile
 
 **NEVER destroy Docker volumes** (`-v` flag) without asking — the user's podcast data persists there.

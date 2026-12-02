@@ -259,8 +259,7 @@ Goal: browser-based UI for managing subscriptions, discovering podcasts, and adm
 - [x] Admin panel: feed management (force update, view status)
 - [x] OAuth / OIDC authentication (SSO via generic OIDC — Authentik, Keycloak, etc.)
 - [x] User registration endpoint (web form)
-- [x] Dockerfile for standalone Svelte container (nginx)
-- [x] docker-compose profile for separate frontend
+- [x] ~~Dockerfile for standalone Svelte container (nginx)~~ and ~~docker-compose profile for separate frontend~~: removed in 2026-12, rpodder serves the web UI itself
 
 ## Deferred / Maybe
 

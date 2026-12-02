@@ -4,7 +4,6 @@
 #   dev        PostgreSQL + dev server with cargo-watch live reload
 #   release    PostgreSQL + production release build
 #   sqlite     Self-contained SQLite mode (no external DB)
-#   frontend   Standalone Svelte frontend (nginx) + API backend
 #
 # Usage:
 #   docker compose --profile dev up -d            # dev mode (cargo-watch)
@@ -173,46 +172,6 @@ services:
       retries: 3
     profiles:
       - test
-
-  # ---------------------------------------------------------------------------
-  # Standalone frontend (Svelte SPA served by nginx)
-  # ---------------------------------------------------------------------------
-  rpodder-web:
-    build:
-      context: ./web
-      dockerfile: Dockerfile
-    labels:
-      <<: *rpodder-labels
-      com.docker.compose.description: "rpodder web UI (nginx)"
-    ports:
-      - "8080:8080"
-    depends_on:
-      rpodder-api:
-        condition: service_started
-    profiles:
-      - frontend
-
-  # API-only backend (no embedded UI) for separate frontend
-  rpodder-api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        CARGO_BUILD_FLAGS: "--no-default-features"
-    labels:
-      <<: *rpodder-labels
-      com.docker.compose.description: "rpodder API (no UI)"
-    ports:
-      - "3005:3005"
-    volumes:
-      - sqlite-data:/app/data
-    environment:
-      RPODDER_DATABASE_URL: sqlite:///app/data/rpodder.db
-      RPODDER_PORT: "3005"
-      # Local dev/E2E: the mock feeds run on the compose network.
-      RPODDER_ALLOW_PRIVATE_FEEDS: "true"
-    profiles:
-      - frontend
 
 volumes:
   pgdata:

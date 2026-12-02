@@ -68,14 +68,6 @@ docker compose exec rpodder-sqlite rpodder user create admin admin --admin
 
 Self-contained mode — no external database needed. Data stored in a Docker volume.
 
-### Standalone frontend
-
-```bash
-docker compose --profile frontend up -d
-```
-
-Runs the Svelte SPA in a separate nginx container, with the API backend as a separate service. Useful for custom frontend deployments.
-
 ## Environment files
 
 Sensitive configuration (OAuth secrets, API keys) can be stored in `.env.oauth`:
