@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use rpodder_core::error::AppError;
 use rpodder_core::repo::{
-    AnalysisRepo, CopyRepo, DeviceRepo, EpisodeCacheRepo, EpisodeRepo, InstanceSettingsRepo,
-    ListeningRepo, PodcastRepo, SegmentRepo, SubscriptionRepo, UserRepo,
+    AnalysisRepo, CopyRepo, DeviceRepo, EpisodeActionRepo, EpisodeCacheRepo, EpisodeRepo,
+    InstanceSettingsRepo, ListeningRepo, PodcastRepo, SegmentRepo, SubscriptionRepo, UserRepo,
 };
 use rpodder_core::types::*;
 use rpodder_db::Db;
@@ -163,6 +163,7 @@ trait Repo:
     + DeviceRepo
     + SubscriptionRepo
     + ListeningRepo
+    + EpisodeActionRepo
     + InstanceSettingsRepo
     + EpisodeCacheRepo
     + Raw
@@ -179,6 +180,7 @@ impl<T> Repo for T where
         + DeviceRepo
         + SubscriptionRepo
         + ListeningRepo
+        + EpisodeActionRepo
         + InstanceSettingsRepo
         + EpisodeCacheRepo
         + Raw
@@ -304,6 +306,7 @@ both!(
     migrations_down_then_up_on_existing_rows,
     matches_for_returns_other_start,
     listening_add_skips_upserts,
+    listening_data_reads_stretches_and_skips,
     instance_settings_apply_and_list,
     cache_entry_claim,
     cache_entry_guards,
@@ -3463,6 +3466,173 @@ async fn listening_add_skips_upserts<R: Repo>(r: &R) {
             .await,
         3
     );
+}
+
+async fn device<R: Repo>(r: &R, user: Uuid, uid: &str) -> Device {
+    let now = Utc::now();
+    DeviceRepo::upsert(
+        r,
+        &Device {
+            id: Uuid::now_v7(),
+            user_id: user,
+            device_id: uid.to_string(),
+            caption: uid.to_string(),
+            device_type: DeviceType::Mobile,
+            sync_group_id: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// One action of `user` on `episode` from `device`, total 1800.
+#[allow(clippy::too_many_arguments)]
+async fn action<R: Repo>(
+    r: &R,
+    user: Uuid,
+    device: Uuid,
+    episode: Uuid,
+    kind: EpisodeActionType,
+    started: Option<i32>,
+    position: i32,
+    at: DateTime<Utc>,
+) {
+    EpisodeActionRepo::create(
+        r,
+        &EpisodeAction {
+            id: Uuid::now_v7(),
+            user_id: user,
+            device_id: Some(device),
+            episode_id: episode,
+            action: kind,
+            podcast_ref_url: None,
+            episode_ref_url: None,
+            started,
+            position: Some(position),
+            total: Some(1800),
+            timestamp: at,
+            created_at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn at(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+}
+
+/// The stretch of `data` with this web flag and `started`.
+fn find(
+    data: &rpodder_core::listening::ListeningData,
+    web: bool,
+    started: Option<i64>,
+) -> Option<rpodder_core::listening::Stretch> {
+    data.stretches
+        .iter()
+        .find(|s| s.web == web && s.started == started)
+        .cloned()
+}
+
+async fn listening_data_reads_stretches_and_skips<R: Repo>(r: &R) {
+    let u = user(r, false).await;
+    let p = podcast(r, 1).await;
+    let e = episode(r, p.id, None).await;
+    let phone = device(r, u, "phone").await;
+    let browser = device(r, u, "rpodder-web").await;
+    let base = at("2026-06-10T12:00:00Z");
+    let play = EpisodeActionType::Play;
+    for (dev, started, position, when) in [
+        (phone.id, Some(0), 60, base),
+        (phone.id, Some(0), 300, base + mins(1)),
+        (phone.id, Some(0), 50, at("2026-01-05T08:00:00Z")),
+        (browser.id, Some(300), 600, base + mins(2)),
+        (phone.id, None, 100, base + mins(3)),
+        (phone.id, Some(0), 900, at("1970-01-01T00:00:10Z")),
+        (phone.id, Some(10), 70, at("2026-06-01T00:00:00Z")),
+        (phone.id, Some(20), 80, at("2026-05-31T23:59:59Z")),
+        (phone.id, Some(30), 90, at("2026-06-01T00:00:00.500Z")),
+    ] {
+        action(r, u, dev, e.id, play, started, position, when).await;
+    }
+    action(
+        r,
+        u,
+        phone.id,
+        e.id,
+        EpisodeActionType::Download,
+        None,
+        0,
+        base + mins(4),
+    )
+    .await;
+    r.add_skips(
+        u,
+        p.id,
+        NaiveDate::from_ymd_opt(2026, 6, 10).unwrap(),
+        &[(SegmentKind::Ad, 15)],
+    )
+    .await
+    .unwrap();
+
+    let june = NaiveDate::from_ymd_opt(2026, 6, 1);
+    let data = r.listening_data(u, june).await.unwrap();
+    assert_eq!(data.stretches.len(), 5);
+    let phone0 = find(&data, false, Some(0)).expect("phone stretch at 0");
+    assert_eq!(
+        (phone0.position, phone0.total, phone0.first_at),
+        (Some(300), Some(1800), base)
+    );
+    assert_eq!(phone0.podcast.id, p.id);
+    assert_eq!(phone0.episode_id, e.id);
+    assert_eq!(find(&data, true, Some(300)).unwrap().position, Some(600));
+    assert_eq!(find(&data, false, None).unwrap().position, Some(100));
+    assert!(find(&data, false, Some(10)).is_some(), "midnight is in");
+    assert!(
+        find(&data, false, Some(30)).is_some(),
+        "a fraction past midnight is in"
+    );
+    assert!(
+        find(&data, false, Some(20)).is_none(),
+        "the second before is out"
+    );
+    assert_eq!(data.skips.len(), 1);
+    let skip = &data.skips[0];
+    assert_eq!(
+        (
+            skip.kind,
+            skip.seconds,
+            skip.skips,
+            skip.podcast.title.as_str()
+        ),
+        (SegmentKind::Ad, 15, 1, p.title.as_str())
+    );
+
+    let all = r.listening_data(u, None).await.unwrap();
+    assert_eq!(
+        all.stretches.len(),
+        6,
+        "the 1970 play stays below the floor"
+    );
+    assert_eq!(
+        find(&all, false, Some(0)).unwrap().first_at,
+        at("2026-01-05T08:00:00Z")
+    );
+    assert!(find(&all, false, Some(20)).is_some());
+
+    // A deleted device leaves its actions with a NULL device, still counted.
+    r.exec(format!("DELETE FROM devices WHERE id = '{}'", phone.id))
+        .await;
+    let after = r.listening_data(u, None).await.unwrap();
+    assert_eq!(after.stretches.len(), 6);
+    assert_eq!(find(&after, false, Some(0)).unwrap().position, Some(300));
+    assert_eq!(find(&after, false, None).unwrap().position, Some(100));
+
+    let stranger = user(r, false).await;
+    let none = r.listening_data(stranger, None).await.unwrap();
+    assert!(none.stretches.is_empty() && none.skips.is_empty());
 }
 
 // ---------------------------------------------------------------------------

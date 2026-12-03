@@ -11,6 +11,7 @@ pub mod episodes;
 pub mod favorites;
 pub mod health;
 pub mod helpers;
+pub mod listening;
 pub mod lists;
 pub mod oauth;
 pub mod registration;

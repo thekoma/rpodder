@@ -106,6 +106,7 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
 | PUT | `/api/admin/settings` | Admin: change limits, `{"analysis": {"daily_mb": 4096}, "cache": {"max_gb": 40}}`; `null` resets one to the configuration value |
 | GET | `/api/admin/cache` | Admin: cache backend, usage, limits and the last cleanup warning |
 | POST | `/api/2/me/skips` | Count segments the player skipped: `{"podcast": "…", "episode": "…", "skipped": [{"kind": "ad\|intro\|outro", "seconds": n}]}` (1 to 3 kinds) → `204` (authenticated; `400`, `404`). Counters per user, podcast, UTC day and kind |
+| GET | `/api/2/me/listening?period=30d\|year\|all` | Your listening stats: audio hours from your synced play actions, ad and intro/outro time skipped in the browser, buckets by day, month or year, and one row per podcast (authenticated; `period` defaults to `year`, others → `400`) |
 | POST | `/api/2/me/segments/report` | Report a segment as wrongly marked: `{"segment_id": "…"}` → `{"reported": true}` (authenticated, idempotent) |
 | DELETE | `/api/2/me/segments/report` | Withdraw your report, same body → `{"reported": false}` |
 | POST | `/api/2/me/analysis/requests` | Queue an episode (and up to 5 following ones) for analysis: `{"podcast": "…", "episode": "…", "following": 0..5}` → `{"result": "queued\|already\|unsupported", "queued": n, "deferred": null\|{"reason", "resumes_at"}}` (authenticated, subscribed; `400`, `403`, `404`, `429` when 20 requested jobs already wait) |

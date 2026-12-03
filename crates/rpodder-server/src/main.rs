@@ -497,6 +497,7 @@ fn api_router(state: AppState) -> Router {
         .route("/api/2/me/build", get(routes::health::build_info))
         .route("/api/2/me/segments", get(routes::segments::me_segments))
         .route("/api/2/me/skips", post(routes::skips::report_skips))
+        .route("/api/2/me/listening", get(routes::listening::listening))
         .route(
             "/api/2/me/cache",
             get(routes::cache::lookup).post(routes::cache::prepare),

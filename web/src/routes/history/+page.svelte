@@ -4,21 +4,36 @@
   import { getHistory, type HistoryItem } from '#lib/api.js';
   import { goto } from '$app/navigation';
   import { browser } from '$app/env';
+  // Aliased: `page` is loadPage's page number below.
+  import { page as route } from '$app/state';
   import { dayLabel, feedFallbackTitle, formatClock, formatTime } from '#lib/format.js';
+  import ListeningStats from '#lib/components/ListeningStats.svelte';
 
   const PAGE_SIZE = 50;
 
+  // The view lives in the URL (`?tab=listening`), so reload and Back keep it.
+  let view = $derived(route.url.searchParams.get('tab') === 'listening' ? 'listening' : 'plays');
+  const views = [
+    { id: 'plays', label: 'Plays', href: '/history' },
+    { id: 'listening', label: 'Listening', href: '/history?tab=listening' },
+  ] as const;
+
   let items = $state<HistoryItem[]>([]);
   let loading = $state(true);
-  let loaded = $state(false);
+  // A plain flag, not $state: the effect below sets it and must not re-run on its own write.
+  let playsLoaded = false;
   let currentPage = $state(0);
   let hasMore = $state(false);
   let failed = $state(false);
 
   $effect(() => {
-    if (!browser || loaded) return;
-    loaded = true;
-    if (!auth.username) { goto('/login'); return; }
+    if (browser && !auth.username) goto('/login');
+  });
+
+  // The list loads on the first Plays view and keeps its page when the user comes back to it.
+  $effect(() => {
+    if (!browser || view !== 'plays' || playsLoaded || !auth.username) return;
+    playsLoaded = true;
     loadPage(0);
   });
 
@@ -56,12 +71,29 @@
 <svelte:head><title>History · rpodder</title></svelte:head>
 
 <div class="space-y-6">
-  <header>
+  <header class="space-y-4">
     <h1 class="text-[1.75rem] font-bold tracking-[-0.02em] leading-tight">History</h1>
-    <p class="text-sm text-ink-2 mt-1">Every play, download and delete your apps reported, newest first.</p>
+    <nav aria-label="History views" class="flex items-center gap-1 border-b border-rule">
+      {#each views as v (v.id)}
+        {@const active = view === v.id}
+        <a href={v.href} aria-current={active ? 'page' : undefined}
+          class="relative px-3 py-2.5 text-sm font-semibold whitespace-nowrap transition-colors
+            {active ? 'text-ink' : 'text-ink-2 hover:text-ink'}">
+          {v.label}
+          {#if active}<span class="absolute left-3 right-3 -bottom-px h-[3px] bg-red rounded-t-[2px]"></span>{/if}
+        </a>
+      {/each}
+    </nav>
+    <p class="text-sm text-ink-2">
+      {view === 'plays'
+        ? 'Every play, download and delete your apps reported, newest first.'
+        : 'How long you listened and what rpodder skipped for you.'}
+    </p>
   </header>
 
-  {#if loading && items.length === 0}
+  {#if view === 'listening'}
+    {#if auth.username}<ListeningStats />{/if}
+  {:else if loading && items.length === 0}
     <div class="panel divide-y divide-rule" aria-busy="true">
       {#each [0, 1, 2, 3, 4] as i (i)}
         <div class="flex items-center gap-4 px-4 py-3"><div class="skeleton h-4 w-12"></div><div class="skeleton h-5 w-16"></div><div class="flex-1 space-y-2"><div class="skeleton h-4 w-1/2"></div><div class="skeleton h-3 w-1/4"></div></div></div>

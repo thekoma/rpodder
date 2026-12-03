@@ -342,6 +342,25 @@ pub(crate) fn meaningful_title(title: Option<String>, url: &str) -> Option<Strin
     title.filter(|t| !t.trim().is_empty() && t != url)
 }
 
+/// A skip counter kind the listening stats count: ad, intro or outro.
+pub(crate) fn counted_skip_kind(s: &str) -> Option<rpodder_core::types::SegmentKind> {
+    use rpodder_core::types::SegmentKind;
+    SegmentKind::parse(s)
+        .filter(|k| matches!(k, SegmentKind::Ad | SegmentKind::Intro | SegmentKind::Outro))
+}
+
+/// Logs, once per request, how many listening rows were dropped because a
+/// value did not parse. Counts only: no URL, no title.
+pub(crate) fn warn_unreadable_listening_rows(
+    read: usize,
+    data: &rpodder_core::listening::ListeningData,
+) {
+    let dropped = read.saturating_sub(data.stretches.len() + data.skips.len());
+    if dropped > 0 {
+        tracing::warn!(dropped, "listening rows skipped: unreadable values");
+    }
+}
+
 use tracing::info;
 
 /// A schema migration: `migrations/{postgresql,sqlite}/<name>.up.sql`, compiled

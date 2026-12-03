@@ -750,6 +750,15 @@ pub trait ListeningRepo: Send + Sync {
         day: chrono::NaiveDate,
         skips: &[(SegmentKind, i64)],
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+
+    /// The user's play actions from `from` (UTC day; `None` = from
+    /// `listening::earliest_day()`) grouped into stretches, and all of the
+    /// user's ad, intro and outro skip counters. Read-only, two queries.
+    fn listening_data(
+        &self,
+        user_id: Uuid,
+        from: Option<chrono::NaiveDate>,
+    ) -> impl std::future::Future<Output = Result<crate::listening::ListeningData>> + Send;
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ mod episode_cache;
 mod episode_sync;
 mod feed_refresh;
 mod holdings;
+mod listening;
 mod opml_export;
 mod skips;
 mod subscription_sync;

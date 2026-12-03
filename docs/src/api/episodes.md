@@ -214,6 +214,51 @@ Records that the web player skipped segments for this user. The player sends one
 
 The server keeps, per user, podcast, UTC day and kind, the sum of `seconds` and a count `skips` of the reports that included that kind. One jump over two ads in a row is one report, so it counts once. The day is the UTC day on which the server received the report. The counters belong to the user, are deleted with the account, and are never shown to others. Analysis doesn't need to be on for the call to be accepted; with analysis off the player never sends it.
 
+### Listening stats
+
+```
+GET /api/2/me/listening?period=30d|year|all
+```
+
+The signed-in user's listening stats, as the web UI's History → Listening view shows them. Requires authentication; there is no username in the path. `period` is `30d` (the last 30 UTC days, by day), `year` (this UTC year, by month) or `all` (by month, or by year when the first activity is more than 24 months back). It defaults to `year`; any other value is `400`.
+
+```json
+{
+  "from": "2026-01-01",
+  "unit": "month",
+  "buckets": [
+    { "start": "2026-01-01", "listened_seconds": 111600, "ad_seconds": 1920 }
+  ],
+  "totals": {
+    "listened_seconds": 1483200,
+    "browser_seconds": 219600,
+    "ad_seconds": 33900,
+    "intro_outro_seconds": 7800,
+    "skips": 1342,
+    "finished_episodes": 318,
+    "finished_podcasts": 27
+  },
+  "skips_since": "2026-12-02",
+  "podcasts": [
+    { "id": "0190…", "title": "Passa dal BSMT", "listened_seconds": 345600, "browser_seconds": 64800, "ad_seconds": 11100 }
+  ]
+}
+```
+
+- `from` is the first day counted, `null` for `all`. `buckets` lists every day, month or year of the period (`unit`), zeros included.
+- Listening time comes from the `play` actions every client uploaded. A stretch is the play actions of one episode, device and `started`, worth `min(position, total) − started` seconds: 0 without `started`, at most 12 hours. A `total` of 30 seconds or less counts as unknown. It counts on the UTC day of its first action in the period.
+- An episode is finished when a stretch reaches within 30 seconds of its known `total`.
+- Days are UTC, like the skip counters.
+- `skips_since` is the first day skips were counted for this user (see [Counting skips](#counting-skips)), `null` if none.
+- `browser_seconds` counts the web player's listening time from that day on; it is what "ads per hour heard" divides by.
+- `podcasts` has one row per podcast played or skipped in the period, most listened first. It carries titles and ids, never a feed or episode URL; `title` is empty for a feed not fetched yet.
+
+| Status | Meaning |
+|--------|---------|
+| `200` | The stats |
+| `400` | Unknown `period` |
+| `401` | Not authenticated |
+
 ### Copies with different ads
 
 Some hosts insert different ads per download, so the file a client plays can differ in length from the analysed one, and the analysed positions don't apply to it. A client that sees this (its duration differs from `analysed_duration_ms` by more than 2 seconds) asks again with `duration_ms`, and with the final URL of the file it plays as `copy_url` and that URL's `Content-Length` as `copy_bytes`. The server then fetches that copy and aligns it to the analysed one. The `copy` field answers:

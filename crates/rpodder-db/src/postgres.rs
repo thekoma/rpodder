@@ -5,6 +5,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use rpodder_core::error::AppError;
+use rpodder_core::listening::{self, ListeningData, PodcastRef, SkipRow, Stretch};
 use rpodder_core::repo::{self, Result};
 use rpodder_core::types::*;
 
@@ -1901,5 +1902,106 @@ impl repo::ListeningRepo for PgRepo {
             .map_err(db_err)?;
         }
         tx.commit().await.map_err(db_err)
+    }
+
+    async fn listening_data(
+        &self,
+        user_id: Uuid,
+        from: Option<chrono::NaiveDate>,
+    ) -> Result<ListeningData> {
+        let stretch_rows: Vec<PgStretchRow> = sqlx::query_as(
+            "SELECT p.id AS podcast_id, p.title, ea.episode_id, MIN(ea.timestamp) AS first_at,
+                    ea.started, MAX(ea.position) AS position, MAX(ea.total) AS total,
+                    MAX(CASE WHEN d.device_id = $1 THEN 1 ELSE 0 END) AS web
+             FROM episode_actions ea
+             JOIN episodes e ON e.id = ea.episode_id
+             JOIN podcasts p ON p.id = e.podcast_id
+             LEFT JOIN devices d ON d.id = ea.device_id
+             WHERE ea.user_id = $2 AND ea.action = 'play' AND ea.timestamp >= $3
+             GROUP BY ea.episode_id, ea.device_id, ea.started, p.id, p.title",
+        )
+        .bind(listening::WEB_DEVICE)
+        .bind(user_id)
+        .bind(listening::lower_bound(from))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let skip_rows: Vec<PgSkipRow> = sqlx::query_as(
+            "SELECT p.id AS podcast_id, p.title, s.day, s.kind, s.seconds, s.skips
+             FROM listening_skips s JOIN podcasts p ON p.id = s.podcast_id
+             WHERE s.user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        let read = stretch_rows.len() + skip_rows.len();
+        let data = ListeningData {
+            stretches: stretch_rows
+                .into_iter()
+                .map(PgStretchRow::into_stretch)
+                .collect(),
+            skips: skip_rows
+                .into_iter()
+                .filter_map(PgSkipRow::into_skip)
+                .collect(),
+        };
+        crate::warn_unreadable_listening_rows(read, &data);
+        Ok(data)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PgStretchRow {
+    podcast_id: Uuid,
+    title: String,
+    episode_id: Uuid,
+    first_at: DateTime<Utc>,
+    started: Option<i32>,
+    position: Option<i32>,
+    total: Option<i32>,
+    web: i32,
+}
+
+impl PgStretchRow {
+    fn into_stretch(self) -> Stretch {
+        Stretch {
+            podcast: PodcastRef {
+                id: self.podcast_id,
+                title: self.title,
+            },
+            episode_id: self.episode_id,
+            first_at: self.first_at,
+            started: self.started.map(i64::from),
+            position: self.position.map(i64::from),
+            total: self.total.map(i64::from),
+            web: self.web != 0,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PgSkipRow {
+    podcast_id: Uuid,
+    title: String,
+    day: chrono::NaiveDate,
+    kind: String,
+    seconds: i64,
+    skips: i32,
+}
+
+impl PgSkipRow {
+    fn into_skip(self) -> Option<SkipRow> {
+        Some(SkipRow {
+            podcast: PodcastRef {
+                id: self.podcast_id,
+                title: self.title,
+            },
+            day: self.day,
+            kind: crate::counted_skip_kind(&self.kind)?,
+            seconds: self.seconds,
+            skips: i64::from(self.skips),
+        })
     }
 }

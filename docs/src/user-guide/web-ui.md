@@ -10,7 +10,7 @@ The green bar at the top holds:
 
 - **Library**: your subscriptions and what you were listening to (home page once signed in)
 - **Discover**: search, popular, trending and categories
-- **History**: every play, download and delete your apps reported
+- **History**: every play, download and delete your apps reported, and how long you listened
 - **Devices**: your sync devices and sync groups
 - **Admin**: the admin panel (administrators only)
 - **Your username**: a menu with **Settings**, the documentation, the light/dark theme switch, and **Log out**
@@ -201,6 +201,8 @@ The web player is a sync device called **Web player** (`rpodder-web`). In **Sett
 ![History](../assets/screenshots/history.png)
 
 Your episode actions grouped by day, newest first: the time, a stamp for the action (Played, Downloaded, Deleted, Marked new), the episode and podcast, and the position reached. Click an entry to open the podcast.
+
+The Listening view adds up the audio hours your apps synced, by day for 30 days, by month for this year, or for all time. It also shows how much ad, intro and outro time the browser player skipped for you, and a table per podcast. Only the browser skips cuts, so ads per hour heard compares skipped ads with the time you played in the browser.
 
 ### Devices
 

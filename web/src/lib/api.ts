@@ -630,6 +630,41 @@ export async function getPositions(podcastUrl: string): Promise<PlayItem[]> {
   return strictJson<PlayItem[]>(`/api/2/me/positions?podcast=${enc(podcastUrl)}`);
 }
 
+// --- Listening stats (History → Listening) ---
+
+export type ListeningPeriod = '30d' | 'year' | 'all';
+export type ListeningUnit = 'day' | 'month' | 'year';
+export interface ListeningBucket { start: string; listened_seconds: number; ad_seconds: number }
+export interface ListeningPodcast {
+  id: string;
+  title: string;
+  listened_seconds: number;
+  browser_seconds: number;
+  ad_seconds: number;
+}
+export interface ListeningSummary {
+  /** First UTC day counted (`YYYY-MM-DD`), null for all time. */
+  from: string | null;
+  unit: ListeningUnit;
+  buckets: ListeningBucket[];
+  totals: {
+    listened_seconds: number;
+    browser_seconds: number;
+    ad_seconds: number;
+    intro_outro_seconds: number;
+    skips: number;
+    finished_episodes: number;
+    finished_podcasts: number;
+  };
+  /** The user's first skip-counter day of all time. */
+  skips_since: string | null;
+  podcasts: ListeningPodcast[];
+}
+
+export async function getListening(period: ListeningPeriod): Promise<ListeningSummary> {
+  return strictJson<ListeningSummary>(`/api/2/me/listening?period=${period}`);
+}
+
 // --- Recurring-segment analysis ---
 
 export type SegmentKind = 'intro' | 'outro' | 'ad' | 'unknown';
