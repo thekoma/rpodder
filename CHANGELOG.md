@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026.12.0 — 2026-12-03
+
+### Added
+- **The web player skips intros, outros and recurring ads** — the server listens to each episode once (Chromaprint fingerprints, pure Rust, no ffmpeg) and finds the jingles and ad spots that come back across episodes, or in another podcast. The web player skips them and shows a toast with **Undo**; after you seek it offers a skip button instead. **Skip jingles** and **Skip ads** are on by default, in Settings and per podcast. The cuts show on the seek bar and in the chapters API. rpodder never edits the audio: it plays the publisher's file and jumps.
+- **Hosts with dynamic ads** — when the player's copy has other ads than the one the server analysed (more than 2 s apart), the server aligns the player's copy to it, so the cuts still land in the right place. A host whose redirect chain has a hop without CORS (The Daily) can't be matched.
+- **Report a wrong cut** — **Don't skip this** in the Now playing panel, or `POST /api/2/me/segments/report`. A cut reported by 2 users or 1 admin is no longer skipped for anyone.
+- **Analysis on request** — the episode menu on the podcast page has **Analyse** and **Analyse this and the next 5**, and every row shows its analysis state. A per-user daily cap is available.
+- **A new player** — one full-width seek bar that shows the cuts and seeks by click, drag or keyboard; a Now playing panel from 1024 px with the episode's description and its cuts; after a reload the last episode comes back paused 5 s before where it stopped (Play or Space resumes, never autoplay).
+- **Up next** — a listening queue in the Now playing panel and the phone sheet: **Play next** and **Add to Up next** from the episode menu, drag or keyboard to reorder, and the next episode starts when one ends. The first three are analysed ahead.
+- **Cuts on the podcast page** — a summary of what analysis found for the podcast, with its own skip settings.
+- **Listening stats** — History → Listening shows the hours heard on every synced device, the ad and jingle time the web player skipped, and a table per podcast.
+- **An optional shared episode cache** — `RPODDER_CACHE_BACKEND=disk` or `s3` (off by default): the web player plays rpodder's copy of the publisher's file, one copy per episode shared by every user who may play it, so the cuts fit shows with dynamic ads. Old copies leave by retention, maximum size and free disk space. Admins can switch it off and on in Settings → Server without a restart; switched off, it stores nothing new and empties itself.
+- **Server settings in Settings** — administrators edit the analysis and cache limits in Settings → Server at runtime; the environment stays the default, and a value set there can be reset. `/admin` keeps users, queues and errors.
+
+### Changed
+- **Audio analysis is on by default** — the server downloads the new episodes of every podcast with at least one subscriber, private feeds included (their cuts show only to subscribers), and the 10 newest when a podcast is added. It sends the User-Agent `rpodder-skipbot`, at most 2 MB/s, and starts 10 s to 60 min after startup. Turn it off with `RPODDER_AUDIO_ANALYSIS_ENABLED=false`, or build without the `audio-analysis` feature.
+- **Database migrations 006–016** run at startup on PostgreSQL and SQLite.
+- **Request logs record paths without query strings.**
+- **The standalone frontend compose profile is gone** (`web/Dockerfile`, `web/nginx.conf`): rpodder serves the web UI itself. The API-only build (`--no-default-features`) stays.
+
 ## 2026.11.1 — 2026-11-03
 
 ### Changed
