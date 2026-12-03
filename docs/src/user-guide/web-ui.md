@@ -264,7 +264,7 @@ Every device that synced with rpodder, with its id, type and number of subscript
 
 For administrators only. **Status** shows which optional features are on, what each needs and how to turn it on; see [Server status](../admin-guide/server-status.md). **Server settings**, behind the gear in the top bar, holds the limits for the whole instance: **Audio analysis** (see [Audio analysis](../admin-guide/audio-analysis.md)), **Episode cache** (see [Episode cache](../admin-guide/episode-cache.md)) and the Users list (see [User Management](../admin-guide/user-management.md)).
 
-The **Providers** section, after the episode cache, lists the [provider plugins](../admin-guide/providers.md), one card each. On a card you can:
+In Server settings, the **Providers** section, above the Users list, lists the [provider plugins](../admin-guide/providers.md), one card each. On a card you can:
 
 - fill in the plugin's settings, in a form the plugin defines. Passwords and other secrets are never shown again once saved: leave the field empty to keep the saved value;
 - enable or disable the plugin;

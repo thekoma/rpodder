@@ -10,6 +10,8 @@ async function request(path: string, options: RequestInit = {}): Promise<Respons
     headers: {
       'Content-Type': 'application/json',
       ...options.headers,
+      // Provider feed URLs come back without the user's token: the web UI compares canonical URLs.
+      'X-Rpodder-Canonical-Feeds': '1',
     },
   });
   return resp;
@@ -196,6 +198,8 @@ export interface MeInfo {
   episode_cache?: boolean;
   /** Admins only: how many features are in attention or failing (the Status badge). */
   attention?: number;
+  /** The user can read at least one provider that has podcasts; absent on servers without providers. */
+  providers?: boolean;
 }
 
 /** `null` when the server can't answer; throws `ApiError` (401) when the session no longer holds. */
@@ -590,14 +594,36 @@ export async function uploadSubscriptionChanges(
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message?: string) {
+  /** The config keys a 422 is about (`invalid_value`, `missing_config`, `unknown_field`). */
+  fields?: string[];
+  /** The machine code of a `{"error", "message"}` body, such as `busy` or `replaces_builtin`. */
+  code?: string;
+  constructor(status: number, message?: string, fields?: string[], code?: string) {
     super(message ?? `HTTP ${status}`);
     this.name = 'ApiError';
     this.status = status;
+    this.fields = fields;
+    this.code = code;
   }
 }
 
 const enc = encodeURIComponent;
+
+/** The error of a non-2xx answer: the body's `message`, `fields` and `error` code when it has them. */
+async function errorFrom(resp: Response): Promise<ApiError> {
+  let body: unknown = null;
+  try {
+    body = await resp.json();
+  } catch {
+    // empty or not JSON: the error is the bare status
+  }
+  if (!isObject(body) || typeof body.message !== 'string') return new ApiError(resp.status);
+  const fields = Array.isArray(body.fields) && body.fields.every(f => typeof f === 'string')
+    ? (body.fields as string[])
+    : undefined;
+  const code = typeof body.error === 'string' ? body.error : undefined;
+  return new ApiError(resp.status, body.message, fields, code);
+}
 
 async function strictRequest(path: string, options: RequestInit = {}): Promise<Response> {
   let resp: Response;
@@ -606,7 +632,7 @@ async function strictRequest(path: string, options: RequestInit = {}): Promise<R
   } catch (e) {
     throw new ApiError(0, e instanceof Error ? e.message : 'Network error');
   }
-  if (!resp.ok) throw new ApiError(resp.status);
+  if (!resp.ok) throw await errorFrom(resp);
   return resp;
 }
 
@@ -1170,4 +1196,136 @@ export async function getAdminCache(): Promise<AdminCache | null> {
   } catch {
     return null;
   }
+}
+
+// --- Provider plugins (docs/specs/provider-plugins.md, "HTTP API") ---
+
+export type ProviderFieldKind = 'text' | 'secret' | 'number' | 'bool' | 'select' | 'text_list';
+export type ProviderConfigValue = string | number | boolean | string[] | null;
+
+export interface ProviderConfigField {
+  key: string;
+  label: string;
+  kind: ProviderFieldKind;
+  required: boolean;
+  help?: string | null;
+  default?: unknown;
+  options?: { value: string; label: string }[];
+}
+
+export interface ProviderSyncReport {
+  podcasts: number;
+  podcasts_invalid: number;
+  episodes_new: number;
+  episodes_adopted: number;
+  episodes_skipped_no_media: number;
+  episodes_skipped_foreign: number;
+}
+
+export type ProviderAccess = 'all' | 'users';
+
+export interface AdminProvider {
+  id: string;
+  /** The id when the plugin is missing. */
+  name: string;
+  version: string | null;
+  origin: 'builtin' | 'file' | 'github' | 'missing';
+  repo: string | null;
+  installed_tag: string | null;
+  latest_tag: string | null;
+  update_available: boolean;
+  /** Null unless the plugin is an external process. */
+  process: 'running' | 'down' | null;
+  process_message: string | null;
+  config_version: number | null;
+  enabled: boolean;
+  access: ProviderAccess;
+  users: string[];
+  attention: { reason: string; detail: string | null } | null;
+  config_fields: ProviderConfigField[];
+  /** One key per schema field; a secret is always null. */
+  config: Record<string, ProviderConfigValue>;
+  secrets_set: string[];
+  health: { status: string; message: string | null; checked_at: string | null } | null;
+  syncing: boolean;
+  last_sync_at: string | null;
+  last_sync_error: string | null;
+  last_sync_report: ProviderSyncReport | null;
+  podcasts: number;
+}
+
+export interface AdminProviders {
+  feeds_enabled: boolean;
+  dir: string;
+  github_token_set: boolean;
+  providers: AdminProvider[];
+}
+
+/** A key left out of `config` is unchanged; a secret set to `""` is cleared. */
+export interface AdminProviderPatch {
+  enabled?: boolean;
+  access?: ProviderAccess;
+  users?: string[];
+  config?: Record<string, ProviderConfigValue>;
+}
+
+export interface MyProviderPodcast {
+  /** The canonical feed URL: subscribe and open the podcast page with it. */
+  url: string;
+  /** `url` with the user's token, for podcast apps. */
+  feed_url: string;
+  title: string;
+  description: string | null;
+  logo_url: string | null;
+  subscribed: boolean;
+}
+
+export interface MyProvider {
+  id: string;
+  name: string;
+  podcasts: MyProviderPodcast[];
+}
+
+const providerPath = (id: string) => `/api/admin/providers/${enc(id)}`;
+
+export async function getAdminProviders(): Promise<AdminProviders> {
+  return strictJson<AdminProviders>('/api/admin/providers');
+}
+
+export async function putAdminProvider(id: string, patch: AdminProviderPatch): Promise<AdminProvider> {
+  return strictJson<AdminProvider>(providerPath(id), { method: 'PUT', body: JSON.stringify(patch) });
+}
+
+export async function syncAdminProvider(id: string): Promise<AdminProvider> {
+  return strictJson<AdminProvider>(`${providerPath(id)}/sync`, { method: 'POST' });
+}
+
+/** Always sends `accept: true`: the form's risk checkbox is required. */
+export async function installAdminProvider(repo: string, replaceBuiltin = false): Promise<AdminProvider> {
+  return strictJson<AdminProvider>('/api/admin/providers/install', {
+    method: 'POST',
+    body: JSON.stringify({ repo, accept: true, replace_builtin: replaceBuiltin }),
+  });
+}
+
+export async function updateAdminProvider(id: string): Promise<AdminProvider> {
+  return strictJson<AdminProvider>(`${providerPath(id)}/update`, { method: 'POST' });
+}
+
+export async function deleteAdminProvider(id: string): Promise<void> {
+  await strictRequest(providerPath(id), { method: 'DELETE' });
+}
+
+/** `null` removes the stored token. */
+export async function putGithubToken(token: string | null): Promise<void> {
+  await strictRequest('/api/admin/providers/github-token', { method: 'PUT', body: JSON.stringify({ token }) });
+}
+
+export async function getMyProviders(): Promise<MyProvider[]> {
+  return strictJson<MyProvider[]>('/api/2/me/providers');
+}
+
+/** A new feed token: every link with the old one stops working. */
+export async function rotateFeedToken(): Promise<{ token: string }> {
+  return strictJson<{ token: string }>('/api/2/me/feed-token', { method: 'POST' });
 }

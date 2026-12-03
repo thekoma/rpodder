@@ -35,7 +35,7 @@ The SHA-256 check of a GitHub download (see [From GitHub](#from-github)) proves 
 
 ## Configuring a plugin
 
-The Admin page has a **Providers** section, after the episode cache, with one card per plugin. A card shows the plugin's name, id, version and origin (built in, a file in the providers directory, or a GitHub repository), whether it is enabled, who can use it, its health and its last sync.
+Server settings (the gear in the top bar) has a **Providers** section, above the Users list, with one card per plugin. A card shows the plugin's name, id, version and origin (built in, a file in the providers directory, or a GitHub repository), whether it is enabled, who can use it, its health and its last sync.
 
 1. Fill in the settings. The form comes from the plugin: Il Post asks for an email and a password. Required settings are marked. Passwords and other secrets are write-only: once saved, the field stays empty and says the value is saved. Leave it empty to keep the stored value.
 2. Choose who can use the plugin (see [Access](#access)).
