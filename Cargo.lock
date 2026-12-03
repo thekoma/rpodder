@@ -2174,6 +2174,7 @@ dependencies = [
 [[package]]
 name = "rpodder-provider-ilpost"
 version = "0.1.0"
+source = "git+https://github.com/thekoma/rpodder-provider-ilpost?tag=v0.1.0#241a96541c6f3e2ed1c3674c890d0b1d41e1c5f2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2187,6 +2188,7 @@ dependencies = [
 [[package]]
 name = "rpodder-provider-sdk"
 version = "0.1.0"
+source = "git+https://github.com/thekoma/rpodder-provider-sdk?tag=v0.1.0#e39ed40fd3fd74c5f16f7fdb1dc37b1f5a880063"
 dependencies = [
  "async-trait",
  "chrono",

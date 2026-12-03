@@ -80,7 +80,7 @@ The repos stay local until the user approves creating them on GitHub, before the
 
 **Dependency tree.** `sdk ← ilpost ← rpodder`, and rpodder also depends on the SDK directly. Both edges must point at the same source, or Cargo sees two crates and `dyn Provider` does not match.
 
-**During development:**
+**During development** (until the "Before merge" steps below, done on 2026-12-03):
 - `providers/` in the rpodder worktree holds clones of the two local repos: `git clone ~/src/rpodder-provider-sdk providers/rpodder-provider-sdk`, and the same for ilpost. The first step adds the line `/providers/` to the root `.gitignore`. The origin repos in `~/src` stay the source of truth: SDK and Il Post changes are made, tested (`cargo test --all-features`) and committed there, and the clones follow with `git -C providers/<repo> pull`. Nothing is edited inside `providers/`.
 - The root `Cargo.toml` gains `exclude = ["providers"]` in `[workspace]`, so the clones are not workspace members and `cargo test --workspace`, `cargo clippy --workspace` and `cargo fmt --all` do not run on them. Path dependencies still resolve.
 - `crates/rpodder-server/Cargo.toml` uses path deps: `rpodder-provider-sdk = { path = "../../providers/rpodder-provider-sdk", features = ["host"] }` and `rpodder-provider-ilpost = { path = "../../providers/rpodder-provider-ilpost", optional = true }`; the dev-dependency is the same SDK path with `features = ["host", "fake"]`.
@@ -108,13 +108,15 @@ The repos stay local until the user approves creating them on GitHub, before the
 
 The rpodder branch is not pushed before step 5.
 
+Done on 2026-12-03, with the user's OK: both repos are public, both are tagged `v0.1.0` with signed tags, and the Il Post release carries the two static binaries. rpodder takes both crates from those tags.
+
 **Cargo features in `crates/rpodder-server/Cargo.toml`:** `default = ["web-ui", "audio-analysis", "provider-ilpost"]` and `provider-ilpost = ["dep:rpodder-provider-ilpost"]`. The SDK is a required dependency: serde, serde_json, chrono, async-trait, thiserror, tracing, and tokio with `io-std`, `io-util`, `rt`, `macros`, `time` and `sync`, plus `process` under the `host` feature.
 
 **The two repos' manifests.** Both use edition 2024 and the dependency versions of rpodder's workspace (tokio 1, serde 1, serde_json 1, chrono 0.4 with `serde`, thiserror 2), plus `async-trait = "0.1"` and `tracing = "0.1"`. Their dev-dependencies are `tempfile = "3"`, and `wiremock = "0.6"` for Il Post. The SDK's features are `default = []`; `host = ["tokio/process", "dep:libc"]`, with `libc = { version = "0.2", optional = true }`; and `fake = []`, which does not need `host`. Its bin `rpodder-provider-fake` has `required-features = ["fake"]`. The Il Post crate depends on the SDK with no feature, adds `reqwest` (see "Il Post plugin"), and has the bin `rpodder-provider-ilpost`.
 
 **Release asset convention for external plugins**, in the SDK README and used by the installer. A GitHub release of a plugin repo `owner/NAME` carries one binary per platform, named `NAME-{os}-{arch}`, where `{os}` and `{arch}` are Rust's `std::env::consts::OS` and `ARCH`: for example `rpodder-provider-ilpost-linux-x86_64` and `rpodder-provider-ilpost-linux-aarch64`. Binaries must be statically linked (musl), because the rpodder image is `debian:bookworm-slim` on amd64 and arm64. GitHub computes a SHA-256 digest for every asset uploaded since June 2025 and returns it in the release API as `"digest": "sha256:<hex>"` ([GitHub changelog, 2025-06-03](https://github.blog/changelog/2025-06-03-releases-now-expose-digests-for-release-assets/)); the installer checks the download against it. This is an integrity check of the transfer, not proof of who built the binary, and the docs say so.
 
-ilpost's `.github/workflows/release.yml` (before-merge step 3): on a `v*` tag, build `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` with `cargo zigbuild --release --target <t>`, rename `target/<t>/release/rpodder-provider-ilpost` to the asset name, and upload both with `softprops/action-gh-release`. No workflow runs before the repo is on GitHub, and nothing in v1 installs Il Post as a file.
+ilpost's `.github/workflows/release.yml` (before-merge step 3): on a `v*` tag, build `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` with `cargo build --release --target <t>` and `musl-tools`, each on its native runner (`ubuntu-24.04`, `ubuntu-24.04-arm`; errata: native runners replace `cargo zigbuild`, so no third-party build tool is needed). The workflow checks that the binary links no shared library, renames `target/<t>/release/rpodder-provider-ilpost` to the asset name, and uploads both with `softprops/action-gh-release`. No workflow runs before the repo is on GitHub, and nothing in v1 installs Il Post as a file.
 
 ## Interfaces
 

@@ -1,8 +1,5 @@
 target/
 .git/
-# Root-anchored entries above do not match inside the provider clones.
-providers/*/target/
-providers/*/.git/
 mygpo/
 gpodder2go/
 nextcloud-gpodder/

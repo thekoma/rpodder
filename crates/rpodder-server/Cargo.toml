@@ -42,10 +42,9 @@ rpodder-audio = { workspace = true, optional = true }
 libc = "0.2"
 hmac = "0.13"
 sha2 = "0.11"
-# Provider plugins (docs/specs/provider-plugins.md). Path dependencies on the
-# local clones in providers/ until the repos are on GitHub.
-rpodder-provider-sdk = { path = "../../providers/rpodder-provider-sdk", features = ["host"] }
-rpodder-provider-ilpost = { path = "../../providers/rpodder-provider-ilpost", optional = true }
+# Provider plugins (docs/specs/provider-plugins.md), from their GitHub tags.
+rpodder-provider-sdk = { git = "https://github.com/thekoma/rpodder-provider-sdk", tag = "v0.1.0", features = ["host"] }
+rpodder-provider-ilpost = { git = "https://github.com/thekoma/rpodder-provider-ilpost", tag = "v0.1.0", optional = true }
 
 [features]
 default = ["web-ui", "audio-analysis", "provider-ilpost"]
@@ -58,6 +57,6 @@ provider-ilpost = ["dep:rpodder-provider-ilpost"]
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
 rpodder-audio = { workspace = true, features = ["testkit"] }
-rpodder-provider-sdk = { path = "../../providers/rpodder-provider-sdk", features = ["host", "fake"] }
+rpodder-provider-sdk = { git = "https://github.com/thekoma/rpodder-provider-sdk", tag = "v0.1.0", features = ["host", "fake"] }
 # A test provider wrapping the SDK's FakeProvider implements its async trait.
 async-trait = "0.1"

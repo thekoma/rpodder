@@ -113,11 +113,10 @@ migrations/
   sqlite/           Idempotent SQL migrations (IF NOT EXISTS)
 tests/docker/        Integration test harness (Dockerfile + shell test scripts)
 config/             Example config, systemd service
-providers/          Local clones of the provider SDK and Il Post repos (gitignored, not workspace members; see below)
 .github/workflows/  CI (test/clippy/fmt/integration) + Release (build+push to ghcr.io)
 ```
 
-**`providers/`** holds clones of `~/src/rpodder-provider-sdk` and `~/src/rpodder-provider-ilpost`, which `crates/rpodder-server` uses as path dependencies until both repos are on GitHub (see `docs/specs/provider-plugins.md`). `exclude = ["providers"]` in the root `Cargo.toml` keeps them out of `cargo test/clippy/fmt --workspace`, and the `Dockerfile` copies them into the build. The `~/src` repos are the source of truth: change, test and commit there, then `git -C providers/<repo> pull`. Never edit inside `providers/`. Before merge the path dependencies become git tags and the directory goes away.
+**Provider plugins** live in their own repos: [`rpodder-provider-sdk`](https://github.com/thekoma/rpodder-provider-sdk) (the contract, the stdio protocol, the process host) and [`rpodder-provider-ilpost`](https://github.com/thekoma/rpodder-provider-ilpost) (compiled in behind the `provider-ilpost` feature). `crates/rpodder-server/Cargo.toml` takes both as git dependencies pinned to a tag (see `docs/specs/provider-plugins.md`). To change them, change, test and tag in their repo, then move the tag here.
 
 ## Key Design Decisions
 

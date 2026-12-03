@@ -35,9 +35,6 @@ ENV RPODDER_BUILD_SHA=${RPODDER_BUILD_SHA}
 # Copy everything needed for the build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
-# Local clones of the provider repos (path dependencies until they are on
-# GitHub; docs/specs/provider-plugins.md). Removed before merge.
-COPY providers/ providers/
 COPY migrations/ migrations/
 COPY deploy/ deploy/
 COPY --from=frontend /web/dist/ web/dist/

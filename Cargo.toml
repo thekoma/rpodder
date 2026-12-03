@@ -7,9 +7,6 @@ members = [
     "crates/rpodder-feed",
     "crates/rpodder-audio",
 ]
-# Local clones of the provider repos (docs/specs/provider-plugins.md): path
-# dependencies, never workspace members.
-exclude = ["providers"]
 
 [workspace.package]
 version = "2026.12.0"
