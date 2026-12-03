@@ -22,11 +22,12 @@ use rpodder_core::types::{
     JobOrigin, JobStatus, MAX_COPY_DURATION_MS, MAX_COPY_URL_LEN, PRIORITY_LOW, PRIORITY_PLAYING,
     Podcast, SegmentKind, is_analysable, translate_pieces,
 };
-use rpodder_core::url::normalize_url;
+use rpodder_core::url::{normalize_url, podcast_key};
 
 use crate::analysis::copy_queue::{CopyRequest, CopyState, Pushed};
 use crate::analysis::{self, limiter, scheduler};
 use crate::middleware::auth::AuthUser;
+use crate::routes::helpers::require_podcast_access;
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -480,7 +481,8 @@ pub(crate) async fn report_states(
 }
 
 /// The podcast and episode the request names. Unknown ones are 404, and so
-/// is a private feed (by any of its addresses) the user doesn't subscribe to.
+/// is a provider podcast the user cannot access, and a private feed (by any
+/// of its addresses) the user doesn't subscribe to.
 pub(crate) async fn find_episode(
     state: &AppState,
     user_id: Uuid,
@@ -504,10 +506,11 @@ pub(crate) async fn find_podcast(
     podcast_url: &str,
 ) -> Result<Podcast, StatusCode> {
     let podcast = with_repo!(state, |repo| {
-        PodcastRepo::find_by_url(&repo, &normalize_url(podcast_url)).await
+        PodcastRepo::find_by_url(&repo, &podcast_key(podcast_url)).await
     })
     .map_err(internal)?
     .ok_or(StatusCode::NOT_FOUND)?;
+    require_podcast_access(state, user_id, podcast.id).await?;
     // The raw URL: a tokenized address the client sent counts as private.
     let private = analysis::feed_is_private(&state.db, podcast_url, podcast.id)
         .await
@@ -525,8 +528,8 @@ pub(crate) async fn find_podcast(
 }
 
 /// The episode `episode_id` and its podcast, for a request by `user_id`.
-/// Unknown ones are 404, and so is a private feed (by any of its addresses)
-/// the user doesn't subscribe to.
+/// Unknown ones are 404, and so is a provider podcast the user cannot access,
+/// and a private feed (by any of its addresses) the user doesn't subscribe to.
 pub(crate) async fn episode_access(
     state: &AppState,
     user_id: Uuid,
@@ -536,6 +539,7 @@ pub(crate) async fn episode_access(
         .await)
     .map_err(internal)?
     .ok_or(StatusCode::NOT_FOUND)?;
+    require_podcast_access(state, user_id, episode.podcast_id).await?;
     let podcast = with_repo!(state, |repo| {
         PodcastRepo::find_by_id(&repo, episode.podcast_id).await
     })

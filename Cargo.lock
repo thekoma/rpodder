@@ -2131,6 +2131,7 @@ version = "2026.12.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "percent-encoding",
  "serde",
  "serde_json",
  "thiserror",
@@ -2171,11 +2172,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpodder-provider-ilpost"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "reqwest",
+ "rpodder-provider-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "rpodder-provider-sdk"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "rpodder-server"
 version = "2026.12.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "async-trait",
  "axum",
  "axum-extra",
  "base64 0.23.1",
@@ -2193,6 +2222,8 @@ dependencies = [
  "rpodder-core",
  "rpodder-db",
  "rpodder-feed",
+ "rpodder-provider-ilpost",
+ "rpodder-provider-sdk",
  "rust-embed",
  "serde",
  "serde_json",

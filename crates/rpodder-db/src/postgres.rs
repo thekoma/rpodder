@@ -29,7 +29,7 @@ pub(crate) fn db_err(e: sqlx::Error) -> AppError {
 // ---------------------------------------------------------------------------
 
 #[derive(sqlx::FromRow)]
-struct UserRow {
+pub(crate) struct UserRow {
     id: Uuid,
     username: String,
     password_hash: String,
@@ -396,6 +396,23 @@ impl repo::PodcastRepo for PgRepo {
         Ok(rows.into_iter().collect())
     }
 
+    async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<Podcast>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<PodcastRow> = sqlx::query_as(
+            "SELECT id, title, description, link, language, logo_url, author,
+                    subscribers, episode_count, last_update, update_interval_hours,
+                    content_hash, etag, http_last_modified, created_at, updated_at
+             FROM podcasts WHERE id = ANY($1)",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
     async fn add_url(&self, podcast_id: Uuid, url: &str) -> Result<()> {
         let max_order: Option<(i32,)> = sqlx::query_as(
             "SELECT COALESCE(MAX(\"order\"), -1) FROM podcast_urls WHERE podcast_id = $1",
@@ -551,7 +568,10 @@ impl repo::PodcastRepo for PgRepo {
                 "SELECT id, title, description, link, language, logo_url, author,
                         subscribers, episode_count, last_update, update_interval_hours,
                         content_hash, etag, http_last_modified, created_at, updated_at
-                 FROM podcasts WHERE language = $1 ORDER BY subscribers DESC LIMIT $2",
+                 FROM podcasts
+                 WHERE (language = $1)
+                   AND NOT EXISTS (SELECT 1 FROM provider_podcasts pp WHERE pp.podcast_id = podcasts.id)
+                 ORDER BY subscribers DESC LIMIT $2",
             )
             .bind(lang)
             .bind(count)
@@ -563,7 +583,9 @@ impl repo::PodcastRepo for PgRepo {
                 "SELECT id, title, description, link, language, logo_url, author,
                         subscribers, episode_count, last_update, update_interval_hours,
                         content_hash, etag, http_last_modified, created_at, updated_at
-                 FROM podcasts ORDER BY subscribers DESC LIMIT $1",
+                 FROM podcasts
+                 WHERE NOT EXISTS (SELECT 1 FROM provider_podcasts pp WHERE pp.podcast_id = podcasts.id)
+                 ORDER BY subscribers DESC LIMIT $1",
             )
             .bind(count)
             .fetch_all(&self.pool)
@@ -586,7 +608,8 @@ impl repo::PodcastRepo for PgRepo {
                     subscribers, episode_count, last_update, update_interval_hours,
                     content_hash, etag, http_last_modified, created_at, updated_at
              FROM podcasts
-             WHERE search_vector @@ to_tsquery('english', $1)
+             WHERE (search_vector @@ to_tsquery('english', $1))
+               AND NOT EXISTS (SELECT 1 FROM provider_podcasts pp WHERE pp.podcast_id = podcasts.id)
              ORDER BY subscribers DESC LIMIT $2",
         )
         .bind(&prefix_query)
@@ -606,7 +629,8 @@ impl repo::PodcastRepo for PgRepo {
                     subscribers, episode_count, last_update, update_interval_hours,
                     content_hash, etag, http_last_modified, created_at, updated_at
              FROM podcasts
-             WHERE title ILIKE $1 OR author ILIKE $1 OR description ILIKE $1
+             WHERE (title ILIKE $1 OR author ILIKE $1 OR description ILIKE $1)
+               AND NOT EXISTS (SELECT 1 FROM provider_podcasts pp WHERE pp.podcast_id = podcasts.id)
              ORDER BY subscribers DESC LIMIT $2",
         )
         .bind(&like_pattern)

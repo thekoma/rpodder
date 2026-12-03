@@ -1248,3 +1248,164 @@ mod up_next_tests {
         assert!(up_next_order(&[], &c).is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Provider plugins (docs/specs/provider-plugins.md)
+// ---------------------------------------------------------------------------
+
+/// Who may read a provider's podcasts: every active user, or the listed ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderAccess {
+    All,
+    Users,
+}
+
+impl ProviderAccess {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderAccess::All => "all",
+            ProviderAccess::Users => "users",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "all" => Some(ProviderAccess::All),
+            "users" => Some(ProviderAccess::Users),
+            _ => None,
+        }
+    }
+}
+
+/// A `providers` row. `config` holds secrets in plaintext: the type has no
+/// Serialize, so it reaches an API response only through a handler that
+/// masks them, and its Debug output leaves `config` out.
+#[derive(Clone, PartialEq)]
+pub struct ProviderRow {
+    pub id: String,
+    pub enabled: bool,
+    pub access: ProviderAccess,
+    /// JSON object text.
+    pub config: String,
+    pub settings_rev: i64,
+    pub plugin_version: Option<String>,
+    pub config_version: Option<i64>,
+    pub disabled_reason: Option<String>,
+    pub disabled_detail: Option<String>,
+    pub install_repo: Option<String>,
+    pub install_tag: Option<String>,
+    pub latest_tag: Option<String>,
+    pub latest_checked_at: Option<DateTime<Utc>>,
+    pub health: Option<String>,
+    pub health_message: Option<String>,
+    pub health_checked_at: Option<DateTime<Utc>>,
+    pub last_sync_at: Option<DateTime<Utc>>,
+    pub last_sync_error: Option<String>,
+    pub last_sync_report: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for ProviderRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderRow")
+            .field("id", &self.id)
+            .field("enabled", &self.enabled)
+            .field("access", &self.access)
+            .field("config", &format_args!("<{} bytes>", self.config.len()))
+            .field("settings_rev", &self.settings_rev)
+            .field("plugin_version", &self.plugin_version)
+            .field("config_version", &self.config_version)
+            .field("disabled_reason", &self.disabled_reason)
+            .field("disabled_detail", &self.disabled_detail)
+            .field("install_repo", &self.install_repo)
+            .field("install_tag", &self.install_tag)
+            .field("latest_tag", &self.latest_tag)
+            .field("latest_checked_at", &self.latest_checked_at)
+            .field("health", &self.health)
+            .field("health_message", &self.health_message)
+            .field("health_checked_at", &self.health_checked_at)
+            .field("last_sync_at", &self.last_sync_at)
+            .field("last_sync_error", &self.last_sync_error)
+            .field("last_sync_report", &self.last_sync_report)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// What an admin PUT writes through `ProviderRepo::update_provider_settings`.
+/// `config` holds secrets: no Debug.
+#[derive(Clone, PartialEq)]
+pub struct ProviderSettings {
+    pub enabled: bool,
+    pub access: ProviderAccess,
+    /// JSON object text.
+    pub config: String,
+    pub users: Vec<Uuid>,
+}
+
+/// Rows each UPDATE of `ProviderRepo::rebase_feed_urls` changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RebaseCounts {
+    pub podcasts: i64,
+    pub subscriptions: i64,
+    pub subscription_changes: i64,
+    pub episode_actions: i64,
+}
+
+/// A `provider_podcasts` row with the podcast's subscriber count.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderPodcastRow {
+    pub provider_id: String,
+    pub external_id: String,
+    pub podcast_id: Uuid,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    /// `podcasts.subscribers`, a BIGINT.
+    pub subscribers: i64,
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    #[test]
+    fn provider_access_round_trip() {
+        for a in [ProviderAccess::All, ProviderAccess::Users] {
+            assert_eq!(ProviderAccess::parse(a.as_str()), Some(a));
+        }
+        assert_eq!(ProviderAccess::parse("some"), None);
+    }
+
+    #[test]
+    fn provider_row_debug_leaves_the_config_out() {
+        let t = DateTime::<Utc>::default();
+        let row = ProviderRow {
+            id: "fake".to_string(),
+            enabled: true,
+            access: ProviderAccess::All,
+            config: r#"{"token":"secret-123"}"#.to_string(),
+            settings_rev: 0,
+            plugin_version: None,
+            config_version: None,
+            disabled_reason: None,
+            disabled_detail: None,
+            install_repo: None,
+            install_tag: None,
+            latest_tag: None,
+            latest_checked_at: None,
+            health: None,
+            health_message: None,
+            health_checked_at: None,
+            last_sync_at: None,
+            last_sync_error: None,
+            last_sync_report: None,
+            created_at: t,
+            updated_at: t,
+        };
+        let shown = format!("{row:?}");
+        assert!(shown.contains("fake"), "{shown}");
+        assert!(!shown.contains("secret-123"), "{shown}");
+    }
+}

@@ -327,7 +327,8 @@ impl LiveSettings {
     }
 }
 
-async fn all_settings(db: &Db) -> Result<Vec<(String, String)>, AppError> {
+/// Every stored row of `instance_settings` as (key, JSON text).
+pub(crate) async fn all_settings(db: &Db) -> Result<Vec<(String, String)>, AppError> {
     with_repo!(db, |repo| InstanceSettingsRepo::all_settings(&repo).await)
 }
 

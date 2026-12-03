@@ -12,7 +12,8 @@ Endpoints:
   /feed/repaired — item "rep-1" with only a <link> page until /feed/repaired/fix,
                    then with an <enclosure> too; item "rep-2" only ever has a
                    <link> (text post). Mimics what 2026.10.1-2026.10.2 stored.
-  /media/tone.wav    — 180 s playable WAV (440 Hz tone), supports Range.
+  /media/tone.wav    — 180 s playable WAV (440 Hz tone), supports Range;
+                       /media/tone-<anything>.wav serves the same WAV.
   /media/missing.mp3 — 404.
   /feed/jingle-a — 4 episodes (ep1 oldest) of 150 s, sharing an intro, an outro
                    and an ad (ep1-3; ep4 has the "spot2" clip instead). For the
@@ -456,7 +457,7 @@ class MockHandler(BaseHTTPRequestHandler):
             m.group(1), int(m.group(2))
         ) in JINGLE_EPISODES:
             self.handle_jingle_media(m.group(1), int(m.group(2)))
-        elif self.path == "/media/tone.wav":
+        elif re.fullmatch(r"/media/tone(-[\w.-]+)?\.wav", self.path):
             self.handle_tone()
         elif self.path == "/stats":
             self.handle_stats()

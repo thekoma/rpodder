@@ -13,6 +13,7 @@ mod feed_refresh;
 mod holdings;
 mod listening;
 mod opml_export;
+mod providers;
 mod settings_scope;
 mod skips;
 mod subscription_sync;
@@ -34,11 +35,18 @@ use rpodder_core::repo::{SessionRepo, UserRepo};
 use rpodder_core::types::{Session, User};
 use rpodder_db::{Db, sqlite::SqliteRepo};
 
+use rpodder_core::own_feeds::{self, FeedBase};
+use rpodder_provider_sdk::Provider;
+
 use crate::analysis::copy_queue::CopyQueue;
 use crate::cache::EpisodeCache;
 use crate::config::AppConfig;
+use crate::providers::{Entry, Origin, Providers};
 use crate::settings::LiveSettings;
 use crate::state::AppState;
+
+/// The base of rpodder's own feed URLs in every test.
+pub const TEST_BASE_URL: &str = "http://rpodder.test";
 
 #[derive(Clone)]
 pub struct TestApp {
@@ -63,9 +71,28 @@ impl TestApp {
 
     /// `config` holds `AppConfig` fields; the rest keep their defaults.
     /// The episode cache is built only when `config` turns it on.
+    ///
+    /// `base_url` is `http://rpodder.test` unless `config` sets it; with
+    /// `{"base_url": ""}` provider feeds are off (`state.feed_base` is None),
+    /// while the process-wide feed base stays `http://rpodder.test`. The
+    /// provider registry starts empty: `register` adds a built-in, and a test
+    /// of external plugins calls `load_dir` itself.
     pub async fn with_config(config: Value) -> Self {
+        Self::with_builtins(config, Vec::new()).await
+    }
+
+    /// `with_config`, with `builtins` known to the registry as its built-ins
+    /// (not registered: `register` does that), so a Remove can register one
+    /// again.
+    pub async fn with_builtins(mut config: Value, builtins: Vec<Arc<dyn Provider>>) -> Self {
         // Test feeds are served on loopback.
         rpodder_feed::allow_private_addresses(true);
+        // The process-wide base of rpodder's own feed URLs; every test sets
+        // the same value (docs/specs/provider-plugins.md, "TestApp").
+        own_feeds::set_feed_base(FeedBase::new(TEST_BASE_URL));
+        if config.get("base_url").is_none() {
+            config["base_url"] = TEST_BASE_URL.into();
+        }
         let db = Db::connect("sqlite::memory:").await.unwrap();
         db.migrate().await.unwrap();
         let db = Arc::new(db);
@@ -74,6 +101,8 @@ impl TestApp {
         let settings = LiveSettings::load(&config, &db).await.unwrap();
         let (cache, cache_status) =
             EpisodeCache::from_config(&config, db.clone(), settings.clone()).await;
+        let providers = Providers::new(&config, builtins);
+        let feed_base = FeedBase::new(&config.base_url);
         let state = AppState {
             db: db.clone(),
             config: Arc::new(config),
@@ -82,6 +111,8 @@ impl TestApp {
             cache,
             cache_status,
             feature_tests: Arc::default(),
+            providers,
+            feed_base,
         };
         let router = crate::api_router(state.clone());
         Self {
@@ -102,6 +133,15 @@ impl TestApp {
         config["cache_backend"] = "disk".into();
         config["cache_dir"] = dir.display().to_string().into();
         Self::with_config(config).await
+    }
+
+    /// Registers `provider` as a built-in.
+    pub async fn register(&self, provider: Arc<dyn Provider>) -> Arc<Entry> {
+        self.state
+            .providers
+            .register(&self.state.db, provider, Origin::BuiltIn)
+            .await
+            .expect("provider registered")
     }
 
     /// The episode cache (the test built the app with one).
@@ -196,5 +236,33 @@ impl TestApp {
             .unwrap();
         let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, headers, json)
+    }
+}
+
+/// A fresh directory under the system temp dir, removed on drop.
+pub struct TempDir(pub std::path::PathBuf);
+
+impl TempDir {
+    pub fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("rpodder-test-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    /// File names directly under `sub`.
+    pub fn files(&self, sub: &str) -> Vec<String> {
+        match std::fs::read_dir(self.0.join(sub)) {
+            Ok(entries) => entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }

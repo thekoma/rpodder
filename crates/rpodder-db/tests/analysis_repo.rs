@@ -6,9 +6,12 @@
 //! PostgreSQL inside a fresh schema (dropped when the test passes), so the
 //! global operations (`claim_next`, `stats`, `purge(None)`, …) see only the
 //! test's own rows. Without the variable the PostgreSQL half is skipped.
+//! The harness is in `common/mod.rs`.
+
+#[macro_use]
+mod common;
 
 use std::collections::{HashMap, HashSet};
-use std::str::FromStr;
 
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use uuid::Uuid;
@@ -185,70 +188,6 @@ impl<T> Repo for T where
         + EpisodeCacheRepo
         + Raw
 {
-}
-
-async fn sqlite_repo() -> SqliteRepo {
-    let db = Db::connect("sqlite::memory:").await.unwrap();
-    db.migrate().await.unwrap();
-    let Db::Sqlite(pool) = db else {
-        unreachable!("sqlite URL")
-    };
-    SqliteRepo::new(pool)
-}
-
-/// A repo on a fresh schema of the `RPODDER_TEST_PG_URL` database.
-async fn pg_repo() -> Option<(PgRepo, String)> {
-    let url = std::env::var("RPODDER_TEST_PG_URL")
-        .ok()
-        .filter(|u| !u.is_empty())?;
-    let schema = format!("analysis_test_{}", Uuid::now_v7().simple());
-    let admin = sqlx::PgPool::connect(&url)
-        .await
-        .expect("connect to RPODDER_TEST_PG_URL");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
-    let opts = sqlx::postgres::PgConnectOptions::from_str(&url)
-        .unwrap()
-        .options([("search_path", schema.as_str())]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    Db::Postgres(pool.clone()).migrate().await.unwrap();
-    Some((PgRepo::new(pool), schema))
-}
-
-async fn drop_pg_schema(repo: PgRepo, schema: &str) {
-    repo.exec(format!("DROP SCHEMA {schema} CASCADE")).await;
-    repo.pool.close().await;
-}
-
-/// `both!(name, …)` adds `name::sqlite` and `name::postgres` tests that run
-/// the generic `async fn name(&impl Repo)`.
-macro_rules! both {
-    ($($name:ident),+ $(,)?) => {$(
-        mod $name {
-            #[tokio::test]
-            async fn sqlite() {
-                let repo = super::sqlite_repo().await;
-                super::$name(&repo).await;
-            }
-
-            #[tokio::test]
-            async fn postgres() {
-                let Some((repo, schema)) = super::pg_repo().await else {
-                    eprintln!("skipped: RPODDER_TEST_PG_URL is not set");
-                    return;
-                };
-                super::$name(&repo).await;
-                super::drop_pg_schema(repo, &schema).await;
-            }
-        }
-    )+};
 }
 
 both!(

@@ -25,9 +25,13 @@ kubectl exec deploy/rpodder -- rpodder user create <name> <password> --admin
 - SQLite on a 2 Gi `PersistentVolumeClaim` (`persistence.data`) mounted at `/app/data`.
 - Episode cache off. Its volume (`persistence.cache`, 25 Gi, mounted at
   `/app/data/cache`) is off too.
-- One pod, `strategy: Recreate`, with `fsGroup: 1000` (the image's `rpodder` user).
+- One pod (`replicas: 1`, `strategy: Recreate`), with `fsGroup: 1000` (the image's
+  `rpodder` user), so a rollout never overlaps two pods. Keep both: with
+  [provider plugins](https://github.com/thekoma/rpodder/blob/main/docs/src/admin-guide/providers.md),
+  rpodder needs one process per database.
 - Service on port `3005`; ingress disabled by default.
 - Liveness/readiness/startup probes against `/health`.
+- Installed provider plugins on the data volume (`RPODDER_PROVIDERS_DIR=/app/data/providers`).
 
 ## Turning features on
 
@@ -84,6 +88,10 @@ persistence:
   data:
     enabled: false
 ```
+
+Without the data volume, provider plugins installed from GitHub are lost at
+every restart. Keep it enabled if you install any: with PostgreSQL it then
+holds only `/app/data/providers`.
 
 ## Upgrading from 0.1.0
 

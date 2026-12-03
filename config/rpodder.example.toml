@@ -14,7 +14,10 @@ port = 3005
 # Run migrations on startup (disable only if you manage migrations manually)
 # run_migrations = true
 
-# Base URL for email links and OAuth callbacks
+# Base URL for email links, OAuth callbacks and provider feed links.
+# Provider plugins need it; once provider podcasts exist, rpodder refuses to
+# start if it changes (see "rpodder providers rebase" in
+# docs/src/admin-guide/providers.md).
 # base_url = "https://pod.example.com"
 
 # Registration mode: "open" (anyone), "closed" (admin only), "invite" (email confirmation)
@@ -68,3 +71,11 @@ registration = "open"
 # analysis_max_episode_mb = 512
 # Background work starts 10 s plus a random 0..N minutes after startup
 # analysis_start_delay_max_minutes = 60
+
+# --- Provider plugins (podcasts from services that need a login) ---
+# See docs/src/admin-guide/providers.md. Il Post is built in; other plugins
+# are executable files in this directory. Keep it on persistent storage, or
+# installed plugins are lost when the container is recreated.
+# providers_dir = "./data/providers"
+# How often to look for new releases of plugins installed from GitHub, in hours (1 to 168)
+# providers_update_check_hours = 12

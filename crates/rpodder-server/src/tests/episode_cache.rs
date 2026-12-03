@@ -38,7 +38,7 @@ use rpodder_core::types::{
 use rpodder_core::url::normalize_url;
 use rpodder_feed::FeedFetcher;
 
-use super::{TestApp, TestUser};
+use super::{TempDir, TestApp, TestUser};
 use crate::cache::s3::tests::{
     AK as S3_AK, BUCKET as S3_BUCKET, REGION as S3_REGION, SK as S3_SK, start_fake,
 };
@@ -53,34 +53,6 @@ const WAIT: StdDuration = StdDuration::from_secs(60);
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
-
-/// A fresh directory under the system temp dir, removed on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("rpodder-cache-{}", Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    /// File names directly under `sub`.
-    fn files(&self, sub: &str) -> Vec<String> {
-        match std::fs::read_dir(self.0.join(sub)) {
-            Ok(entries) => entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect(),
-            Err(_) => Vec::new(),
-        }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 type Hook = Arc<dyn Fn(usize) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 

@@ -160,6 +160,21 @@ pub struct AppConfig {
     /// from Settings → Server.
     #[serde(default = "default_true")]
     pub cache_enabled: bool,
+
+    // --- Provider plugins (docs/specs/provider-plugins.md) ---
+    /// External plugin files, created at startup when missing (default
+    /// `./data/providers`).
+    #[serde(default = "default_providers_dir")]
+    pub providers_dir: String,
+    /// The GitHub API the installer asks for releases (default
+    /// `https://api.github.com`); tests point it at a mock.
+    #[serde(default = "default_providers_github_api")]
+    pub providers_github_api: String,
+    /// Hours between checks for new plugin releases, clamped to 1..=168
+    /// (default: 12). Read through
+    /// [`AppConfig::providers_update_check_interval`].
+    #[serde(default = "default_providers_update_check_hours")]
+    pub providers_update_check_hours: u64,
 }
 
 fn default_database_url() -> String {
@@ -234,6 +249,18 @@ fn default_cache_max_gb() -> u64 {
 fn default_cache_low_space_gb() -> u64 {
     2
 }
+fn default_providers_dir() -> String {
+    "./data/providers".into()
+}
+fn default_providers_github_api() -> String {
+    "https://api.github.com".into()
+}
+fn default_providers_update_check_hours() -> u64 {
+    12
+}
+
+/// Bounds of `providers_update_check_hours`: hourly to weekly.
+const PROVIDERS_UPDATE_CHECK_HOURS: std::ops::RangeInclusive<u64> = 1..=168;
 
 impl AppConfig {
     /// Load config from environment variables (RPODDER_*) and optional config file.
@@ -268,5 +295,48 @@ impl AppConfig {
 
     pub fn podcastindex_configured(&self) -> bool {
         !self.podcastindex_key.is_empty() && !self.podcastindex_secret.is_empty()
+    }
+
+    /// The pause between two checks for new plugin releases:
+    /// `providers_update_check_hours` clamped to 1..=168.
+    pub fn providers_update_check_interval(&self) -> std::time::Duration {
+        let hours = self.providers_update_check_hours.clamp(
+            *PROVIDERS_UPDATE_CHECK_HOURS.start(),
+            *PROVIDERS_UPDATE_CHECK_HOURS.end(),
+        );
+        std::time::Duration::from_secs(hours * 3600)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(json: serde_json::Value) -> AppConfig {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn provider_defaults() {
+        let cfg = config(serde_json::json!({}));
+        assert_eq!(cfg.providers_dir, "./data/providers");
+        assert_eq!(cfg.providers_github_api, "https://api.github.com");
+        assert_eq!(cfg.providers_update_check_hours, 12);
+        assert_eq!(
+            cfg.providers_update_check_interval(),
+            std::time::Duration::from_secs(12 * 3600)
+        );
+    }
+
+    #[test]
+    fn update_check_interval_is_clamped() {
+        for (hours, expected) in [(0, 1), (1, 1), (168, 168), (1000, 168)] {
+            let cfg = config(serde_json::json!({ "providers_update_check_hours": hours }));
+            assert_eq!(
+                cfg.providers_update_check_interval(),
+                std::time::Duration::from_secs(expected * 3600),
+                "{hours} hours"
+            );
+        }
     }
 }

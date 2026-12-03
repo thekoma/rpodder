@@ -9,6 +9,7 @@ rpodder includes a built-in web interface built with Svelte 5 and Tailwind CSS v
 The green bar at the top holds:
 
 - **Library**: your subscriptions and what you were listening to (home page once signed in)
+- **Providers**: podcasts from services your administrator connected through a [provider plugin](../admin-guide/providers.md). It appears once you can use at least one plugin that has podcasts; see [Providers](#providers)
 - **Discover**: search, popular, trending and categories
 - **History**: every play, download and delete your apps reported, and how long you listened
 - **Devices**: your sync devices and sync groups
@@ -59,6 +60,21 @@ Three tabs:
 - **Browse**: a search box that looks in this server's directory and, when configured, in [Podcast Index](https://podcastindex.org). Paste a feed address instead of a search term to subscribe to it directly. Below the search: popular podcasts, a few categories, and all category tags.
 - **Top podcasts**: the podcasts with the most subscribers on this server.
 - **Trending**: what is trending on Podcast Index, filtered by language (All, English, Italiano, Deutsch, Español, Français).
+
+### Providers
+
+Your administrator can connect services that publish podcasts only to subscribers, such as Il Post, through a [provider plugin](../admin-guide/providers.md), and choose who can use each one. When you can use one, the **Providers** page lists its podcasts, grouped by service, with cover, title and description. For each podcast:
+
+- **Subscribe** adds it to your library, like a subscription from Discover. Once you are subscribed, the button reads **Subscribed** and opens the podcast's page.
+- **Copy feed link** copies your personal link for podcast apps. Paste it in AntennaPod, Kasts or any other app. It contains your personal key, so don't share it.
+
+A subscribed provider podcast works like any other: it is in your library, its page lists the episodes, and the player and the analysis work as usual. Apps that sync with rpodder (AntennaPod, Kasts) receive your personal link on their own, also for podcasts you subscribed to here.
+
+Copy links from this page rather than typing them: a link with another address for the server (its LAN address, say) doesn't work.
+
+**Reset my feed link**, at the end of the page, gives you a new key, for example after you shared a link by mistake. After you confirm, every old link stops working. Syncing doesn't update your apps, so in each app add every feed again with its new link, then remove the old one. To stop following a feed, unsubscribe here: removing only the old link in an app keeps you subscribed.
+
+If your administrator removes your access, the podcasts' pages say they can't be found and their feeds refuse your apps. Your subscriptions stay listed in your apps.
 
 ### Listening in the browser
 
@@ -247,6 +263,16 @@ Every device that synced with rpodder, with its id, type and number of subscript
 ![Status](../assets/screenshots/status.png)
 
 For administrators only. **Status** shows which optional features are on, what each needs and how to turn it on; see [Server status](../admin-guide/server-status.md). **Server settings**, behind the gear in the top bar, holds the limits for the whole instance: **Audio analysis** (see [Audio analysis](../admin-guide/audio-analysis.md)), **Episode cache** (see [Episode cache](../admin-guide/episode-cache.md)) and the Users list (see [User Management](../admin-guide/user-management.md)).
+
+The **Providers** section, after the episode cache, lists the [provider plugins](../admin-guide/providers.md), one card each. On a card you can:
+
+- fill in the plugin's settings, in a form the plugin defines. Passwords and other secrets are never shown again once saved: leave the field empty to keep the saved value;
+- enable or disable the plugin;
+- choose who can use it: all users, or only the users you choose. Administrators need to be on the list too, or choose all users, to see its podcasts;
+- save. Enabling the plugin, or saving changed settings while it is enabled, starts a sync. The card shows that it is syncing, then the result: the health of the login, how many podcasts the plugin has, when it last synced, the last error, and how many episodes or podcasts the last sync skipped;
+- press **Sync now** to read every episode again.
+
+A card also shows when an update disabled the plugin because it needs a new setting, and when the plugin's file is missing. For a plugin installed from GitHub it offers **Update** when a new release is out, and every plugin that isn't built in can be removed with **Remove**: its podcasts and feeds stay, but stop updating. The section also has **Install from GitHub**, which installs a plugin from a repository you name once you confirm that you do so at your own risk, and an optional GitHub token, which raises the GitHub API's rate limit. When `RPODDER_BASE_URL` is not set, the section says that provider feeds are off.
 
 ## Themes
 

@@ -1,0 +1,16 @@
+# Override for the Docker E2E (run-integration.sh passes it after
+# docker-compose.yml): the base URL the test container uses, so provider feed
+# URLs canonicalize, and the shell plugin bind-mounted into the providers
+# directory (tests/20_providers.sh). Relative paths resolve against the
+# project directory, the first -f file's.
+services:
+  rpodder-sqlite:
+    environment:
+      RPODDER_BASE_URL: http://host.docker.internal:3005
+    volumes:
+      - ./tests/docker/fake-provider.sh:/app/data/providers/fake-provider:ro
+  rpodder-release:
+    environment:
+      RPODDER_BASE_URL: http://host.docker.internal:3005
+    volumes:
+      - ./tests/docker/fake-provider.sh:/app/data/providers/fake-provider:ro

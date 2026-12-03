@@ -27,7 +27,7 @@ No external dependencies beyond `chrono`, `uuid`, `serde`, `url`, `thiserror`. T
 
 **Database implementations for PostgreSQL and SQLite.**
 
-Implements all 13 repository traits from `rpodder-core` for both backends. Uses `sqlx` with runtime queries (no compile-time macros).
+Implements all 20 repository traits from `rpodder-core` for both backends. Uses `sqlx` with runtime queries (no compile-time macros).
 
 ### Key files
 

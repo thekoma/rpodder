@@ -148,6 +148,8 @@ PersistentVolumeClaim is the same one, with the same name.
   upgrade stops with a message. Change it to `sqlite:///app/data/rpodder.db`. The
   data stays where it is.
 
+The chart runs one pod (`replicas: 1`, `strategy: Recreate`), so a rollout stops the old pod before it starts the new one. Keep both values: with [provider plugins](../admin-guide/providers.md), rpodder needs one process per database, and two pods would sync and log in to each service twice. The chart also keeps installed provider plugins on the PVC (`RPODDER_PROVIDERS_DIR=/data/providers`). With the PVC disabled, as in the PostgreSQL example above, plugins installed from GitHub are lost at every restart.
+
 ## TrueCharts
 
 We're looking into [TrueCharts](https://truecharts.org) support. Once we've
@@ -184,8 +186,10 @@ controllers:
   # rpodder application
   # ---------------------------------------------------------------------------
   main:
+    # One rpodder per database (provider plugins); Recreate stops the old pod
+    # before the new one starts.
     replicas: 1
-    strategy: RollingUpdate
+    strategy: Recreate
 
     pod:
       securityContext:
@@ -383,6 +387,9 @@ route:
 #         secretName: rpodder-tls
 ```
 
+!!! note "Provider plugins"
+    Run one rpodder pod per database, as above. With `readOnlyRootFilesystem: true` and no volume, the default providers directory (`/app/data/providers`) is read-only, so plugins can't be installed from GitHub; the built-in Il Post plugin still works. To install plugins, mount a persistent volume and set `RPODDER_PROVIDERS_DIR` to a directory on it, as the SQLite mode below does. See [Provider plugins](../admin-guide/providers.md#the-providers-directory).
+
 ## Prometheus monitoring
 
 rpodder exposes metrics on a separate port (9091) that is **not** routed through the ingress. The `metrics` Service above makes it reachable only inside the cluster.
@@ -538,6 +545,7 @@ controllers:
       main:
         env:
           RPODDER_DATABASE_URL: sqlite:///app/data/rpodder.db
+          RPODDER_PROVIDERS_DIR: /app/data/providers
 
 persistence:
   data:

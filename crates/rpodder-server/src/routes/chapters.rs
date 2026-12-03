@@ -10,10 +10,13 @@ use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use rpodder_core::own_feeds::parse_own_feed;
 use rpodder_core::repo::{ChapterRepo, EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo};
-use rpodder_core::types::{Chapter, EpisodeSegment, SegmentKind};
+use rpodder_core::types::{Chapter, Episode, EpisodeSegment, Podcast, SegmentKind};
+use rpodder_core::url::{normalize_url, podcast_key};
 
 use crate::middleware::auth::AuthUser;
+use crate::routes::helpers::{UploadGate, podcast_provider, require_podcast_access};
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -95,16 +98,27 @@ pub async fn get_chapters(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let podcast = with_repo!(state, |repo| {
-        PodcastRepo::find_by_url(&repo, &params.podcast).await
-    })
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .ok_or(StatusCode::NOT_FOUND)?;
+    let key = podcast_key(&params.podcast);
+    let podcast = with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, &key).await)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    require_podcast_access(&state, auth_user.0.id, podcast.id).await?;
 
-    let (episode, _) = with_repo!(state, |repo| {
-        EpisodeRepo::get_or_create_for_url(&repo, podcast.id, &params.episode).await
-    })
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Under a provider podcast only an existing episode is read; elsewhere
+    // the episode is created as before, and must not belong to a provider
+    // podcast the user cannot access.
+    let episode = if podcast_provider(&state, podcast.id).await?.is_some() {
+        existing_episode(&state, podcast.id, &params.episode)
+            .await?
+            .ok_or(StatusCode::NOT_FOUND)?
+    } else {
+        let (episode, _) = with_repo!(state, |repo| {
+            EpisodeRepo::get_or_create_for_url(&repo, podcast.id, &params.episode).await
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        require_podcast_access(&state, auth_user.0.id, episode.podcast_id).await?;
+        episode
+    };
 
     let since = params
         .since
@@ -163,18 +177,21 @@ pub async fn update_chapters(
     // Add chapters
     let mirror = crate::analysis::enabled(&state.config);
     let mut echo_cache = HashMap::new();
+    let mut gate = UploadGate::new(auth_user.0.id);
     if let Some(adds) = &body.add {
         for input in adds {
-            let podcast = with_repo!(state, |repo| {
-                PodcastRepo::find_by_url(&repo, &input.podcast).await
-            })
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .ok_or(StatusCode::NOT_FOUND)?;
+            let Some(key) = gate.accept(&state, &input.podcast).await? else {
+                continue;
+            };
+            let podcast = with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, &key).await)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .ok_or(StatusCode::NOT_FOUND)?;
 
-            let (episode, _) = with_repo!(state, |repo| {
-                EpisodeRepo::get_or_create_for_url(&repo, podcast.id, &input.episode).await
-            })
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let Some(episode) =
+                upload_episode(&state, &mut gate, &key, &podcast, &input.episode).await?
+            else {
+                continue;
+            };
 
             // A client writing back what it read creates no user chapter.
             if mirror
@@ -210,16 +227,18 @@ pub async fn update_chapters(
     // Remove chapters
     if let Some(removes) = &body.remove {
         for input in removes {
-            let podcast = with_repo!(state, |repo| {
-                PodcastRepo::find_by_url(&repo, &input.podcast).await
-            })
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let Some(key) = gate.accept(&state, &input.podcast).await? else {
+                continue;
+            };
+            let podcast = with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, &key).await)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
             if let Some(podcast) = podcast {
-                let (episode, _) = with_repo!(state, |repo| {
-                    EpisodeRepo::get_or_create_for_url(&repo, podcast.id, &input.episode).await
-                })
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let Some(episode) =
+                    upload_episode(&state, &mut gate, &key, &podcast, &input.episode).await?
+                else {
+                    continue;
+                };
 
                 with_repo!(state, |repo| {
                     ChapterRepo::delete(&repo, auth_user.0.id, episode.id, input.start, input.end)
@@ -233,6 +252,49 @@ pub async fn update_chapters(
     Ok(Json(
         serde_json::json!({ "timestamp": Utc::now().timestamp() }),
     ))
+}
+
+/// The episode of `podcast_id` with this URL, as given or normalized; never
+/// creates one.
+async fn existing_episode(
+    state: &AppState,
+    podcast_id: Uuid,
+    url: &str,
+) -> Result<Option<Episode>, StatusCode> {
+    let normalized = normalize_url(url);
+    with_repo!(state, |repo| EpisodeRepo::find_by_url(
+        &repo,
+        podcast_id,
+        &normalized
+    )
+    .await)
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// The episode a chapter upload names, under the podcast `UploadGate`
+/// accepted; None drops the item. Under an own feed URL (a provider podcast)
+/// only an existing episode takes it; elsewhere the episode is created as
+/// before, and the item is dropped when it belongs to a provider podcast the
+/// user cannot access.
+async fn upload_episode(
+    state: &AppState,
+    gate: &mut UploadGate,
+    key: &str,
+    podcast: &Podcast,
+    url: &str,
+) -> Result<Option<Episode>, StatusCode> {
+    if parse_own_feed(key).is_some() {
+        return existing_episode(state, podcast.id, url).await;
+    }
+    let (episode, _) = with_repo!(state, |repo| {
+        EpisodeRepo::get_or_create_for_url(&repo, podcast.id, url).await
+    })
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if gate.accept_episode(state, episode.podcast_id).await? {
+        Ok(Some(episode))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Mirrored segments of each (podcast URL, episode URL) seen in one request.

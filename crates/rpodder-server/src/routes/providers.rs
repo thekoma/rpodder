@@ -1,0 +1,846 @@
+//! Provider routes of the HTTP API (docs/specs/provider-plugins.md, "HTTP
+//! API"): the user's (the provider podcasts they can read, and their feed
+//! token) and the admin's (settings, Sync now, install, update, remove, and
+//! the GitHub token).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use rpodder_core::error::AppError;
+use rpodder_core::repo::{
+    InstanceSettingsRepo, PodcastRepo, ProviderRepo, SubscriptionRepo, UserRepo,
+};
+use rpodder_core::types::{ProviderAccess, ProviderRow, ProviderSettings};
+use rpodder_provider_sdk::{ConfigField, FieldKind, ProcessStatus, validate_value};
+
+use crate::middleware::auth::AuthUser;
+use crate::providers::config::{effective_config, missing_required, parse_stored};
+use crate::providers::install::{self, GITHUB_TOKEN_KEY, InstallError};
+use crate::providers::{Entry, Origin, RegisterError, file_name, sync};
+use crate::routes::auth::generate_token;
+use crate::state::AppState;
+use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
+
+macro_rules! with_repo {
+    ($state:expr, |$repo:ident| $body:expr) => {
+        match &*$state.db {
+            Db::Postgres(pool) => {
+                let $repo = PgRepo::new(pool.clone());
+                $body
+            }
+            Db::Sqlite(pool) => {
+                let $repo = SqliteRepo::new(pool.clone());
+                $body
+            }
+        }
+    };
+}
+
+fn internal(e: AppError) -> StatusCode {
+    tracing::error!(error = %e, "providers: database error");
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+
+#[derive(Debug, Serialize)]
+pub struct MyProvider {
+    pub id: String,
+    pub name: String,
+    pub podcasts: Vec<MyProviderPodcast>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MyProviderPodcast {
+    /// The canonical feed URL, as the web UI subscribes with it.
+    pub url: String,
+    /// `url` with the user's token, for podcast apps.
+    pub feed_url: String,
+    pub title: String,
+    pub description: String,
+    pub logo_url: Option<String>,
+    /// The user subscribes to this podcast on some device, whatever URL the
+    /// subscription was made with.
+    pub subscribed: bool,
+}
+
+/// GET /api/2/me/providers — the provider podcasts the user can read, by
+/// provider, each sorted by title. Empty while provider feeds are off (no
+/// `RPODDER_BASE_URL`).
+pub async fn my_providers(
+    State(state): State<AppState>,
+    Extension(auth_user): Extension<AuthUser>,
+) -> Result<Json<Vec<MyProvider>>, StatusCode> {
+    let user_id = auth_user.0.id;
+    let Some(feed_base) = state.feed_base.as_ref() else {
+        return Ok(Json(Vec::new()));
+    };
+    let ids = with_repo!(state, |repo| ProviderRepo::accessible_providers(
+        &repo, user_id
+    )
+    .await)
+    .map_err(internal)?;
+    if ids.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let token = user_feed_token(&state, user_id).await?;
+    let subscribed: HashSet<Uuid> = with_repo!(state, |repo| SubscriptionRepo::list_for_user(
+        &repo, user_id
+    )
+    .await)
+    .map_err(internal)?
+    .into_iter()
+    .map(|s| s.podcast_id)
+    .collect();
+
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let name = match state.providers.entry(&id).await {
+            Some(entry) => entry.describe.name.clone(),
+            None => id.clone(),
+        };
+        let rows = with_repo!(state, |repo| ProviderRepo::provider_podcasts(&repo, &id)
+            .await)
+        .map_err(internal)?;
+        let podcast_ids: Vec<Uuid> = rows.iter().map(|r| r.podcast_id).collect();
+        let mut podcasts: HashMap<Uuid, _> =
+            with_repo!(state, |repo| PodcastRepo::find_by_ids(&repo, &podcast_ids)
+                .await)
+            .map_err(internal)?
+            .into_iter()
+            .map(|p| (p.id, p))
+            .collect();
+        let mut list: Vec<MyProviderPodcast> = rows
+            .iter()
+            .filter_map(|row| {
+                let podcast = podcasts.remove(&row.podcast_id)?;
+                let url = feed_base.feed_url(&id, &row.external_id);
+                Some(MyProviderPodcast {
+                    feed_url: format!("{url}?token={token}"),
+                    url,
+                    title: podcast.title,
+                    description: podcast.description,
+                    logo_url: podcast.logo_url,
+                    subscribed: subscribed.contains(&podcast.id),
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        out.push(MyProvider {
+            id,
+            name,
+            podcasts: list,
+        });
+    }
+    Ok(Json(out))
+}
+
+#[derive(Debug, Serialize)]
+pub struct FeedTokenResponse {
+    pub token: String,
+}
+
+/// POST /api/2/me/feed-token — a new feed token for the user. Every link
+/// with the old one stops working (401).
+pub async fn rotate_feed_token(
+    State(state): State<AppState>,
+    Extension(auth_user): Extension<AuthUser>,
+) -> Result<Json<FeedTokenResponse>, StatusCode> {
+    let user_id = auth_user.0.id;
+    let token = generate_token();
+    with_repo!(state, |repo| {
+        ProviderRepo::rotate_feed_token(&repo, user_id, &token, Utc::now()).await
+    })
+    .map_err(internal)?;
+    Ok(Json(FeedTokenResponse { token }))
+}
+
+/// The user's feed token, created on first use.
+async fn user_feed_token(state: &AppState, user_id: Uuid) -> Result<String, StatusCode> {
+    let candidate = generate_token();
+    with_repo!(state, |repo| {
+        ProviderRepo::feed_token(&repo, user_id, &candidate, Utc::now()).await
+    })
+    .map_err(internal)
+}
+
+/// Whether the user can read at least one provider that has podcasts (the
+/// `providers` flag of `GET /api/2/me`). False on a database error, which is
+/// logged.
+pub async fn has_providers(state: &AppState, user_id: Uuid) -> bool {
+    match with_repo!(state, |repo| ProviderRepo::accessible_providers(
+        &repo, user_id
+    )
+    .await)
+    {
+        Ok(ids) => !ids.is_empty(),
+        Err(e) => {
+            tracing::warn!(error = %e, "providers: accessible providers not read");
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Admin
+// ---------------------------------------------------------------------------
+
+/// An error of the admin provider routes: `{"error": code, "message": text}`,
+/// plus `fields` for the 422 codes about config keys.
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+    fields: Option<Vec<String>>,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            fields: None,
+        }
+    }
+
+    fn with_fields(mut self, fields: Vec<String>) -> Self {
+        self.fields = Some(fields);
+        self
+    }
+
+    fn not_found() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no provider has this id",
+        )
+    }
+
+    fn not_loaded() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "not_loaded",
+            "the plugin of this provider is not loaded",
+        )
+    }
+
+    fn busy() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "busy",
+            "the provider is syncing, or another install, update or removal is running; try again shortly",
+        )
+    }
+}
+
+impl From<AppError> for ApiError {
+    fn from(e: AppError) -> Self {
+        tracing::error!(error = %e, "providers: database error");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+        )
+    }
+}
+
+impl From<InstallError> for ApiError {
+    fn from(e: InstallError) -> Self {
+        if let InstallError::Internal(inner) = e {
+            return inner.into();
+        }
+        Self::new(e.status(), e.code(), e.to_string())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut body = serde_json::json!({ "error": self.code, "message": self.message });
+        if let Some(fields) = self.fields {
+            body["fields"] = Value::from(fields);
+        }
+        (self.status, Json(body)).into_response()
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminProviders {
+    pub feeds_enabled: bool,
+    pub dir: String,
+    pub github_token_set: bool,
+    pub providers: Vec<AdminProvider>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Attention {
+    pub reason: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Health {
+    pub status: String,
+    pub message: Option<String>,
+    pub checked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminProvider {
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub origin: &'static str,
+    pub repo: Option<String>,
+    pub installed_tag: Option<String>,
+    pub latest_tag: Option<String>,
+    pub update_available: bool,
+    pub process: Option<&'static str>,
+    pub process_message: Option<String>,
+    pub config_version: Option<u32>,
+    pub enabled: bool,
+    pub access: ProviderAccess,
+    pub users: Vec<String>,
+    pub attention: Option<Attention>,
+    pub config_fields: Vec<ConfigField>,
+    /// One key per schema field; a secret is always null.
+    pub config: Map<String, Value>,
+    pub secrets_set: Vec<String>,
+    pub health: Option<Health>,
+    pub syncing: bool,
+    pub last_sync_at: Option<DateTime<Utc>>,
+    pub last_sync_error: Option<String>,
+    pub last_sync_report: Option<Value>,
+    pub podcasts: usize,
+}
+
+/// User id → username, from one `UserRepo::list_all` per request.
+type Usernames = HashMap<Uuid, String>;
+
+async fn usernames(state: &AppState) -> Result<Usernames, ApiError> {
+    let users = with_repo!(state, |repo| UserRepo::list_all(&repo).await)?;
+    Ok(users.into_iter().map(|u| (u.id, u.username)).collect())
+}
+
+async fn provider_row(state: &AppState, id: &str) -> Result<ProviderRow, ApiError> {
+    with_repo!(state, |repo| ProviderRepo::get_provider(&repo, id).await)?
+        .ok_or_else(ApiError::not_found)
+}
+
+/// The admin card of one provider row, with its entry when the plugin is
+/// loaded.
+async fn admin_provider(
+    state: &AppState,
+    row: ProviderRow,
+    entry: Option<&Entry>,
+    names: &Usernames,
+) -> Result<AdminProvider, ApiError> {
+    let ids = with_repo!(state, |repo| ProviderRepo::provider_users(&repo, &row.id)
+        .await)?;
+    let mut users: Vec<String> = ids.iter().filter_map(|id| names.get(id).cloned()).collect();
+    users.sort_by_key(|name| name.to_lowercase());
+    let podcasts = with_repo!(state, |repo| ProviderRepo::provider_podcasts(
+        &repo, &row.id
+    )
+    .await)?
+    .len();
+
+    let stored = parse_stored(&row.config).unwrap_or_default();
+    let (config_fields, config, secrets_set) = match entry {
+        Some(entry) => {
+            let fields = entry.describe.config.clone();
+            let effective = effective_config(&stored, &fields);
+            let mut config = Map::new();
+            let mut secrets_set = Vec::new();
+            for field in &fields {
+                let value = effective.get(&field.key);
+                if field.kind == FieldKind::Secret {
+                    if value.is_some() {
+                        secrets_set.push(field.key.clone());
+                    }
+                    config.insert(field.key.clone(), Value::Null);
+                } else {
+                    config.insert(field.key.clone(), value.cloned().unwrap_or(Value::Null));
+                }
+            }
+            (fields, config, secrets_set)
+        }
+        None => (Vec::new(), Map::new(), Vec::new()),
+    };
+    let (origin, process, process_message) = match entry.map(|e| &e.origin) {
+        None => ("missing", None, None),
+        Some(Origin::BuiltIn) => ("builtin", None, None),
+        Some(Origin::External { process, .. }) => {
+            let origin = if row.install_repo.is_some() {
+                "github"
+            } else {
+                "file"
+            };
+            match process.status() {
+                ProcessStatus::Running => (origin, Some("running"), None),
+                ProcessStatus::Down { last_error } => (origin, Some("down"), Some(last_error)),
+            }
+        }
+    };
+    let update_available = matches!(
+        (&row.latest_tag, &row.install_tag),
+        (Some(latest), Some(installed)) if latest != installed
+    );
+    Ok(AdminProvider {
+        name: entry.map_or_else(|| row.id.clone(), |e| e.describe.name.clone()),
+        version: entry.map(|e| e.describe.version.clone()),
+        origin,
+        repo: row.install_repo,
+        installed_tag: row.install_tag,
+        latest_tag: row.latest_tag,
+        update_available,
+        process,
+        process_message,
+        config_version: entry.map(|e| e.describe.config_version),
+        enabled: row.enabled,
+        access: row.access,
+        users,
+        attention: row.disabled_reason.map(|reason| Attention {
+            reason,
+            detail: row.disabled_detail,
+        }),
+        config_fields,
+        config,
+        secrets_set,
+        health: row.health.map(|status| Health {
+            status,
+            message: row.health_message,
+            checked_at: row.health_checked_at,
+        }),
+        syncing: entry.is_some_and(|e| e.sync_lock.try_lock().is_err()),
+        last_sync_at: row.last_sync_at,
+        last_sync_error: row.last_sync_error,
+        last_sync_report: row
+            .last_sync_report
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok()),
+        podcasts,
+        id: row.id,
+    })
+}
+
+/// The card of provider `id`, read again.
+async fn card(state: &AppState, id: &str) -> Result<AdminProvider, ApiError> {
+    let row = provider_row(state, id).await?;
+    let entry = state.providers.entry(id).await;
+    let names = usernames(state).await?;
+    admin_provider(state, row, entry.as_deref(), &names).await
+}
+
+/// GET /api/admin/providers
+pub async fn admin_providers(
+    State(state): State<AppState>,
+) -> Result<Json<AdminProviders>, ApiError> {
+    let mut rows = with_repo!(state, |repo| ProviderRepo::list_providers(&repo).await)?;
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    let names = usernames(&state).await?;
+    let mut providers = Vec::with_capacity(rows.len());
+    for row in rows {
+        let entry = state.providers.entry(&row.id).await;
+        providers.push(admin_provider(&state, row, entry.as_deref(), &names).await?);
+    }
+    let github_token_set = install::github_token(&state).await?.is_some();
+    Ok(Json(AdminProviders {
+        feeds_enabled: state.feed_base.is_some(),
+        dir: state.providers.dir().display().to_string(),
+        github_token_set,
+        providers,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SettingsPatch {
+    pub enabled: Option<bool>,
+    pub access: Option<ProviderAccess>,
+    pub users: Option<Vec<String>>,
+    pub config: Option<Map<String, Value>>,
+}
+
+/// `stored` with the PUT's `config` applied: for a secret, null keeps it,
+/// `""` clears it and any other string sets it; for the other kinds null
+/// unsets it and any other value must pass `validate_value`.
+fn patch_config(
+    stored: &Map<String, Value>,
+    patch: &Map<String, Value>,
+    fields: &[ConfigField],
+) -> Result<Map<String, Value>, ApiError> {
+    let unknown: Vec<String> = patch
+        .keys()
+        .filter(|key| !fields.iter().any(|f| &f.key == *key))
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unknown_field",
+            format!("not in this plugin's settings: {}", unknown.join(", ")),
+        )
+        .with_fields(unknown));
+    }
+    let mut out = stored.clone();
+    let mut invalid = Vec::new();
+    let mut problems = Vec::new();
+    for field in fields {
+        let Some(value) = patch.get(&field.key) else {
+            continue;
+        };
+        let secret = field.kind == FieldKind::Secret;
+        match value {
+            Value::Null if secret => {}
+            Value::Null => {
+                out.remove(&field.key);
+            }
+            Value::String(text) if secret && text.is_empty() => {
+                out.remove(&field.key);
+            }
+            value => match validate_value(field, value) {
+                Ok(()) => {
+                    out.insert(field.key.clone(), value.clone());
+                }
+                Err(problem) => {
+                    invalid.push(field.key.clone());
+                    problems.push(problem);
+                }
+            },
+        }
+    }
+    if !invalid.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_value",
+            problems.join("; "),
+        )
+        .with_fields(invalid));
+    }
+    Ok(out)
+}
+
+/// The ids of `names`, compared case-insensitively with the usernames.
+fn user_ids(names: &[String], users: &Usernames) -> Result<Vec<Uuid>, ApiError> {
+    let by_name: HashMap<String, Uuid> = users
+        .iter()
+        .map(|(id, name)| (name.to_lowercase(), *id))
+        .collect();
+    let mut ids = Vec::new();
+    let mut unknown = Vec::new();
+    for name in names {
+        match by_name.get(&name.to_lowercase()) {
+            Some(id) if !ids.contains(id) => ids.push(*id),
+            Some(_) => {}
+            None => unknown.push(name.clone()),
+        }
+    }
+    if unknown.is_empty() {
+        Ok(ids)
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unknown_user",
+            format!("no such user: {}", unknown.join(", ")),
+        ))
+    }
+}
+
+/// Spawns `sync_provider` with a guard already taken, and logs how it ended.
+fn spawn_sync(
+    state: &AppState,
+    entry: Arc<Entry>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    all_due: bool,
+) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let id = entry.describe.id.clone();
+        let result = sync::sync_provider(&state, entry, guard, all_due).await;
+        sync::log_result(&id, &result);
+    });
+}
+
+/// PUT /api/admin/providers/{id}
+pub async fn update_provider_settings(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(patch): Json<SettingsPatch>,
+) -> Result<Json<AdminProvider>, ApiError> {
+    let row = provider_row(&state, &id).await?;
+    let entry = state.providers.entry(&id).await;
+    if entry.is_none() && (patch.config.is_some() || patch.enabled == Some(true)) {
+        return Err(ApiError::not_loaded());
+    }
+    let names = usernames(&state).await?;
+    let fields = entry
+        .as_ref()
+        .map(|e| e.describe.config.clone())
+        .unwrap_or_default();
+
+    let stored = parse_stored(&row.config).unwrap_or_default();
+    let (config, config_text) = match &patch.config {
+        Some(changes) => {
+            let config = patch_config(&stored, changes, &fields)?;
+            let text =
+                serde_json::to_string(&config).map_err(|e| AppError::Internal(e.to_string()))?;
+            (config, text)
+        }
+        None => (stored, row.config.clone()),
+    };
+    let users = match &patch.users {
+        Some(list) => user_ids(list, &names)?,
+        None => with_repo!(state, |repo| ProviderRepo::provider_users(&repo, &id).await)?,
+    };
+    let enabled = patch.enabled.unwrap_or(row.enabled);
+    if enabled && entry.is_some() {
+        let missing = missing_required(&fields, &effective_config(&config, &fields));
+        if !missing.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "missing_config",
+                format!("needs a value: {}", missing.join(", ")),
+            )
+            .with_fields(missing));
+        }
+    }
+    let turned_on = enabled && !row.enabled;
+    let retry = turned_on || patch.config.as_ref().is_some_and(|c| !c.is_empty());
+    let settings = ProviderSettings {
+        enabled,
+        access: patch.access.unwrap_or(row.access),
+        config: config_text,
+        users,
+    };
+    with_repo!(state, |repo| ProviderRepo::update_provider_settings(
+        &repo,
+        &id,
+        &settings,
+        retry,
+        Utc::now()
+    )
+    .await)?;
+    tracing::info!(provider = %id, enabled, "provider settings saved");
+
+    // Taken before the card is built, so it already shows the sync.
+    let mut started = None;
+    if let Some(entry) = entry.filter(|_| retry && enabled && state.feed_base.is_some())
+        && let Some(guard) = state.providers.lock_current(&entry).await
+    {
+        started = Some((entry, guard));
+    }
+    let response = card(&state, &id).await;
+    if let Some((entry, guard)) = started {
+        spawn_sync(&state, entry, guard, turned_on);
+    }
+    Ok(Json(response?))
+}
+
+/// POST /api/admin/providers/{id}/sync
+pub async fn sync_provider_now(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<AdminProvider>), ApiError> {
+    if state.feed_base.is_none() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_base_url",
+            "provider feeds are off: RPODDER_BASE_URL is not set",
+        ));
+    }
+    let row = provider_row(&state, &id).await?;
+    let entry = state
+        .providers
+        .entry(&id)
+        .await
+        .ok_or_else(ApiError::not_loaded)?;
+    if !row.enabled {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "disabled",
+            "the provider is not enabled",
+        ));
+    }
+    let guard = state
+        .providers
+        .lock_current(&entry)
+        .await
+        .ok_or_else(ApiError::busy)?;
+    let response = card(&state, &id).await;
+    spawn_sync(&state, entry, guard, true);
+    Ok((StatusCode::ACCEPTED, Json(response?)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InstallRequest {
+    pub repo: String,
+    #[serde(default)]
+    pub accept: bool,
+    #[serde(default)]
+    pub replace_builtin: bool,
+}
+
+/// POST /api/admin/providers/install
+pub async fn install_provider(
+    State(state): State<AppState>,
+    Json(body): Json<InstallRequest>,
+) -> Result<Json<AdminProvider>, ApiError> {
+    if !body.accept {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "accept_required",
+            "confirm that the plugin runs with rpodder's permissions",
+        ));
+    }
+    let entry = install::install(&state, &body.repo, None, body.replace_builtin).await?;
+    Ok(Json(card(&state, &entry.describe.id).await?))
+}
+
+/// POST /api/admin/providers/{id}/update
+pub async fn update_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<AdminProvider>, ApiError> {
+    provider_row(&state, &id).await?;
+    let entry = install::update(&state, &id).await?;
+    Ok(Json(card(&state, &entry.describe.id).await?))
+}
+
+/// DELETE /api/admin/providers/{id}: stops and deletes an external plugin,
+/// keeps its row and mappings, and registers the built-in with the same id
+/// again if there is one.
+pub async fn remove_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    provider_row(&state, &id).await?;
+    let providers = &state.providers;
+    let _install = providers
+        .install_lock()
+        .try_lock()
+        .map_err(|_| ApiError::busy())?;
+    let entry = providers
+        .entry(&id)
+        .await
+        .ok_or_else(ApiError::not_loaded)?;
+    let Origin::External { path, .. } = &entry.origin else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "builtin",
+            "a built-in provider cannot be removed",
+        ));
+    };
+    let _guard = entry
+        .sync_lock
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| ApiError::busy())?;
+    // The install metadata goes first: if that write fails, nothing has
+    // changed and DELETE can simply be retried.
+    with_repo!(state, |repo| ProviderRepo::set_install(
+        &repo,
+        &id,
+        None,
+        None,
+        Utc::now()
+    )
+    .await)?;
+    // Then the file: if it can't be deleted, the plugin stays registered and
+    // running (its card shows it as a file, not a GitHub install), and DELETE
+    // can be retried. A running process keeps its deleted executable.
+    let name = file_name(path);
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "download_failed",
+                format!("cannot delete the file {name}: {e}"),
+            ));
+        }
+        _ => {}
+    }
+    providers.unregister(&id).await;
+    // A leftover state directory doesn't block the removal.
+    match std::fs::remove_dir_all(providers.state_dir(&name)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(provider = %id, error = %e, "cannot delete the plugin's state directory");
+        }
+        _ => {}
+    }
+    tracing::info!(provider = %id, "provider removed");
+    if let Some(builtin) = providers.builtin(&id) {
+        match providers
+            .register(&state.db, builtin, Origin::BuiltIn)
+            .await
+        {
+            Ok(_) => {}
+            Err(RegisterError::Invalid(problem)) => {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "incompatible",
+                    problem,
+                ));
+            }
+            Err(RegisterError::Db(e)) => return Err(e.into()),
+            Err(RegisterError::Shadowed) => {
+                return Err(AppError::Internal("built-in shadowed".into()).into());
+            }
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GithubTokenRequest {
+    pub token: Option<String>,
+}
+
+/// PUT /api/admin/providers/github-token: stored in `instance_settings`
+/// under `state.github_token`; null (or an empty string) removes it. Never
+/// returned by any route.
+pub async fn set_github_token(
+    State(state): State<AppState>,
+    Extension(auth_user): Extension<AuthUser>,
+    Json(body): Json<GithubTokenRequest>,
+) -> Result<StatusCode, ApiError> {
+    let token = body
+        .token
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+    let (sets, removes) = match &token {
+        Some(token) => (
+            vec![(
+                GITHUB_TOKEN_KEY.to_owned(),
+                serde_json::to_string(token).map_err(|e| AppError::Internal(e.to_string()))?,
+            )],
+            Vec::new(),
+        ),
+        None => (Vec::new(), vec![GITHUB_TOKEN_KEY.to_owned()]),
+    };
+    let by = auth_user.0.id;
+    with_repo!(state, |repo| InstanceSettingsRepo::apply_settings(
+        &repo,
+        &sets,
+        &removes,
+        Some(by),
+        Utc::now()
+    )
+    .await)?;
+    tracing::info!(%by, set = token.is_some(), "providers: GitHub token saved");
+    Ok(StatusCode::NO_CONTENT)
+}

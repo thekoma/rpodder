@@ -35,6 +35,9 @@ ENV RPODDER_BUILD_SHA=${RPODDER_BUILD_SHA}
 # Copy everything needed for the build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
+# Local clones of the provider repos (path dependencies until they are on
+# GitHub; docs/specs/provider-plugins.md). Removed before merge.
+COPY providers/ providers/
 COPY migrations/ migrations/
 COPY deploy/ deploy/
 COPY --from=frontend /web/dist/ web/dist/
@@ -63,7 +66,7 @@ LABEL org.opencontainers.image.vendor="thekoma"
 LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates libssl3 curl \
+    ca-certificates libssl3 curl tini \
  && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user for runtime
@@ -72,9 +75,10 @@ RUN groupadd --gid 1000 rpodder && \
 
 COPY --from=builder /usr/local/bin/rpodder /usr/local/bin/rpodder
 
-# Create the data and episode cache directories (volume mount targets). A fresh
-# named volume at /app/data/cache copies this ownership, so the cache can write.
-RUN mkdir -p /app/data/cache && chown -R rpodder:rpodder /app/data
+# Create the data, episode cache and providers directories (volume mount
+# targets). A fresh named volume at /app/data, /app/data/cache or
+# /app/data/providers copies this ownership, so the app can write to it.
+RUN mkdir -p /app/data/cache /app/data/providers && chown -R rpodder:rpodder /app/data
 
 # Logo for container management UIs (Portainer, Dockge, etc.)
 COPY --chown=rpodder:rpodder web/static/logo.svg /app/logo.svg
@@ -90,5 +94,7 @@ USER rpodder
 EXPOSE 3005
 EXPOSE 9091
 
-ENTRYPOINT ["rpodder"]
+# tini as PID 1 reaps the orphans of provider plugins whose process group
+# rpodder kills (a shell plugin's children, say).
+ENTRYPOINT ["/usr/bin/tini", "--", "rpodder"]
 CMD ["serve"]

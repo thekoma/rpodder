@@ -113,8 +113,11 @@ migrations/
   sqlite/           Idempotent SQL migrations (IF NOT EXISTS)
 tests/docker/        Integration test harness (Dockerfile + shell test scripts)
 config/             Example config, systemd service
+providers/          Local clones of the provider SDK and Il Post repos (gitignored, not workspace members; see below)
 .github/workflows/  CI (test/clippy/fmt/integration) + Release (build+push to ghcr.io)
 ```
+
+**`providers/`** holds clones of `~/src/rpodder-provider-sdk` and `~/src/rpodder-provider-ilpost`, which `crates/rpodder-server` uses as path dependencies until both repos are on GitHub (see `docs/specs/provider-plugins.md`). `exclude = ["providers"]` in the root `Cargo.toml` keeps them out of `cargo test/clippy/fmt --workspace`, and the `Dockerfile` copies them into the build. The `~/src` repos are the source of truth: change, test and commit there, then `git -C providers/<repo> pull`. Never edit inside `providers/`. Before merge the path dependencies become git tags and the directory goes away.
 
 ## Key Design Decisions
 
@@ -147,7 +150,7 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_OAUTH_CLIENT_ID` | | OAuth2 client ID |
 | `RPODDER_OAUTH_CLIENT_SECRET` | | OAuth2 client secret |
 | `RPODDER_OAUTH_ADMIN_GROUP` | | OIDC group name for admin role (e.g. `admins`) |
-| `RPODDER_BASE_URL` | | Public URL for callbacks |
+| `RPODDER_BASE_URL` | | Public URL for callbacks and provider feed links; needed for provider feeds. Once provider podcasts exist, `serve` refuses to start if it changes (`rpodder providers rebase` moves them) |
 | `RPODDER_PODCASTINDEX_KEY` | | Podcast Index API key (free, from podcastindex.org) |
 | `RPODDER_PODCASTINDEX_SECRET` | | Podcast Index API secret |
 | `RPODDER_METRICS_ENABLED` | `false` | Enable dedicated metrics server |
@@ -172,6 +175,9 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_CACHE_RETENTION_DAYS` | `30` | Delete an entry unused for this many days (1-365); editable in Server settings |
 | `RPODDER_CACHE_MAX_GB` | `20` | Cache size cap in GiB (1-100000); editable in Server settings |
 | `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend: keep this much free space in GiB, `0` = off; editable in Server settings |
+| `RPODDER_PROVIDERS_DIR` | `./data/providers` | External provider plugin files and their `.state/`; `/app/data/providers` in the image and the Helm chart (on `sqlite-data` or `providers-data`) |
+| `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` | `12` | Check GitHub for new releases of installed plugins every N hours (1-168); env or config file only |
+| `RPODDER_PROVIDERS_GITHUB_API` | `https://api.github.com` | GitHub API for the plugin installer; tests point it at a mock |
 
 The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`), the three cache limits and the cache switch can be overridden in Server settings (the gear in the bar, admins only; /status links there); the env var is the default and a row in `instance_settings` overrides it.
 

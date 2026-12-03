@@ -1,7 +1,8 @@
 controllers:
   rpodder:
-    # One pod. SQLite and the disk cache live on ReadWriteOnce volumes, so the
-    # old pod stops before the new one starts.
+    # One pod. SQLite and the disk cache live on ReadWriteOnce volumes, and
+    # two pods would run two provider sync loops (and log in to each provider
+    # twice), so the old pod stops before the new one starts.
     replicas: 1
     strategy: Recreate
     containers:
@@ -18,6 +19,9 @@ controllers:
           #     valueFrom:
           #       secretKeyRef: { name: rpodder-db, key: url }
           RPODDER_DATABASE_URL: sqlite:///app/data/rpodder.db
+          # Installed provider plugins, on persistence.data so they survive a
+          # restart.
+          RPODDER_PROVIDERS_DIR: /app/data/providers
           # Auto-run DB migrations on startup (default: true)
           # RPODDER_RUN_MIGRATIONS: "true"
 
@@ -170,7 +174,8 @@ ingress:
     #       - podcasts.example.com
 
 persistence:
-  # The SQLite database. With PostgreSQL you can turn it off.
+  # The SQLite database and the installed provider plugins. With PostgreSQL
+  # and no plugins you can turn it off.
   data:
     enabled: true
     type: persistentVolumeClaim

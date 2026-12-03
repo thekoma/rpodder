@@ -38,3 +38,6 @@ deploy/**/Chart.lock
 /.impeccable/build/
 /.impeccable/config.local.json
 /.impeccable/hook.cache.json
+
+# Local clones of the provider repos (docs/specs/provider-plugins.md); removed before merge
+/providers/
