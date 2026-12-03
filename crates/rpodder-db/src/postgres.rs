@@ -826,7 +826,7 @@ impl repo::SubscriptionRepo for PgRepo {
 // ---------------------------------------------------------------------------
 
 #[derive(sqlx::FromRow)]
-struct EpisodeRow {
+pub(crate) struct EpisodeRow {
     id: Uuid,
     podcast_id: Uuid,
     guid: Option<String>,

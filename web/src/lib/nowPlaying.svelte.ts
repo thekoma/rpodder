@@ -9,8 +9,10 @@ function readOpen(): boolean {
   }
 }
 
-/** `open` persists whether or not an episode is playing. */
-export const nowPlaying = $state({ open: readOpen() });
+export type NowPlayingTab = 'episode' | 'upnext';
+
+/** `open` persists whether or not an episode is playing; `tab` (panel and sheet) is in memory only. */
+export const nowPlaying = $state({ open: readOpen(), tab: 'episode' as NowPlayingTab });
 
 export function setNowPlayingOpen(v: boolean): void {
   nowPlaying.open = v;

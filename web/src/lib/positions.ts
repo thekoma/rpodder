@@ -16,7 +16,8 @@ function storageKey(username: string): string {
   return `rpodder_positions_${username.toLowerCase()}`;
 }
 
-function readAll(username: string): Record<string, LocalEntry> {
+/** Every local position of the user, keyed by the normalised episode URL. */
+export function readAll(username: string): Record<string, LocalEntry> {
   try {
     const raw = localStorage.getItem(storageKey(username));
     if (!raw) return {};

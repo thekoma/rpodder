@@ -1,9 +1,12 @@
 <script lang="ts">
   import { X } from '@lucide/svelte';
+  import { auth } from '#lib/auth.svelte.js';
   import { player } from '#lib/player.svelte.js';
   import { nowPlaying, setNowPlayingOpen } from '#lib/nowPlaying.svelte.js';
   import EpisodeDetails from './EpisodeDetails.svelte';
   import CutsList from './CutsList.svelte';
+  import UpNextTabs from './UpNextTabs.svelte';
+  import UpNextList from './UpNextList.svelte';
 </script>
 
 {#if nowPlaying.open && player.episode}
@@ -15,10 +18,21 @@
       <button onclick={() => setNowPlayingOpen(false)} aria-label="Close panel" title="Close panel"
         class="btn btn-quiet btn-sm btn-icon"><X class="w-4 h-4" /></button>
     </header>
-    <div class="flex-1 overflow-y-auto p-5 pb-4 space-y-6">
-      <EpisodeDetails>
-        <CutsList />
-      </EpisodeDetails>
+    <UpNextTabs idPrefix="np" />
+    <div class="flex-1 overflow-y-auto">
+      <div id="np-episode" role="tabpanel" aria-labelledby="np-tab-episode" hidden={nowPlaying.tab !== 'episode'}
+        class="p-5 pb-4 space-y-6">
+        {#if nowPlaying.tab === 'episode'}
+          <EpisodeDetails>
+            <CutsList />
+          </EpisodeDetails>
+        {/if}
+      </div>
+      <div id="np-upnext" role="tabpanel" aria-labelledby="np-tab-upnext" hidden={nowPlaying.tab !== 'upnext'}>
+        {#if nowPlaying.tab === 'upnext' && auth.username}
+          <UpNextList username={auth.username} idPrefix="np" />
+        {/if}
+      </div>
     </div>
   </aside>
 {/if}

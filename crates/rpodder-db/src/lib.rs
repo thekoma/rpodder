@@ -8,10 +8,12 @@ pub mod postgres;
 mod postgres_analysis;
 mod postgres_cache;
 mod postgres_copies;
+mod postgres_upnext;
 pub mod sqlite;
 mod sqlite_analysis;
 mod sqlite_cache;
 mod sqlite_copies;
+mod sqlite_upnext;
 
 /// Rows per bulk insert and keys per postings lookup in the analysis repos.
 pub(crate) const ANALYSIS_BATCH: usize = 500;
@@ -429,6 +431,7 @@ const MIGRATIONS: &[Migration] = migrations![
     "013_listening_skips",
     "014_instance_settings",
     "015_cache_entries",
+    "016_up_next",
 ];
 
 /// Database backend, determined from the connection URL.
@@ -729,6 +732,7 @@ mod tests {
         assert_eq!(sqlite_jobs(&pool, &episodes).await, shifted());
 
         for down in [
+            include_str!("../../../migrations/sqlite/016_up_next.down.sql"),
             include_str!("../../../migrations/sqlite/015_cache_entries.down.sql"),
             include_str!("../../../migrations/sqlite/014_instance_settings.down.sql"),
             include_str!("../../../migrations/sqlite/013_listening_skips.down.sql"),

@@ -921,3 +921,46 @@ pub trait EpisodeCacheRepo: Send + Sync {
     ) -> impl std::future::Future<Output = Result<u64>> + Send;
     fn cache_usage(&self) -> impl std::future::Future<Output = Result<CacheUsage>> + Send;
 }
+
+// ---------------------------------------------------------------------------
+// Up next (docs/specs/player-phase-c.md)
+// ---------------------------------------------------------------------------
+
+/// One ordered list per user. "List order" is always `position, added_at, episode_id`.
+pub trait UpNextRepo: Send + Sync {
+    /// The stored items whose podcast the user follows on some device and that have an episode URL,
+    /// in list order.
+    fn up_next(
+        &self,
+        user_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Vec<UpNextEntry>>> + Send;
+    /// Add or move one episode, on all stored rows of the user:
+    /// present and `End` → `Unchanged`; present and `Next` → `Unchanged` when it is the first row,
+    /// else moved below the minimum position (`Moved`); absent → at `max` rows or more, first
+    /// delete the rows of podcasts the user no longer follows, then insert while fewer than `max`
+    /// rows remain (`Added`), ignoring a concurrent insert of the same row; nothing inserted and
+    /// still absent → `Full`.
+    fn up_next_add(
+        &self,
+        user_id: Uuid,
+        episode_id: Uuid,
+        at: UpNextAt,
+        max: usize,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<UpNextAdd>> + Send;
+    /// Delete one item; false when it was not in the list.
+    fn up_next_remove(
+        &self,
+        user_id: Uuid,
+        episode_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    /// Delete every item of the user.
+    fn up_next_clear(&self, user_id: Uuid) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// R12, in one transaction: read every stored id of the user in list order, apply
+    /// `up_next_order(current, wanted)`, write positions 0..n-1.
+    fn up_next_reorder(
+        &self,
+        user_id: Uuid,
+        wanted: &[Uuid],
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+}

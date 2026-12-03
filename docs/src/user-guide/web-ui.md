@@ -83,6 +83,19 @@ The **Cuts** list shows every segment of the episode with its start time, kind a
 
 From 1024 px wide, the **Now playing** button in the player bar opens a panel on the right with the episode's cover, title, podcast, date and length, the Cuts list, and the description. The page content moves aside. The panel stays open (or closed) as you left it in this browser, and it doesn't take the keyboard focus or close with Esc: use its close button. On narrower windows the same button, or a tap on the bar on a phone, opens the full screen sheet with the controls, the cuts and the description.
 
+#### Up next
+
+**Up next** is your listening queue, kept on the server, so it is the same in every browser you sign in to. Add episodes from the **⋯** menu of an episode on its podcast page: **Play next** puts it first, **Add to Up next** puts it last. An episode that is already listed moves to the front with **Play next** and stays where it is with **Add to Up next**. The list holds up to 500 episodes.
+
+- When an episode ends (an outro skipped to the end counts too), the first episode of the list starts and leaves the list. At the end of the list the player stops.
+- Starting any episode takes it out of the list, whichever page you start it from.
+- With nothing else in the player, the first episode of the list waits in the bar, paused, labelled **in the player** in the list. It leaves the list when you press **Play**. After a reload the episode you were listening to comes back instead, and Up next stays as it was. Closing the player keeps the bar closed until you reload the page.
+- Episodes of podcasts you unsubscribed from are left out of the list and its count; they come back if you subscribe again.
+
+The **Up next** tab of the Now playing panel (or screen) lists the episodes with their length, where you stopped ("resume 41:12"), and what the analysis found ("2 cuts", "analysing"). The **Up next** button in the player bar shows the count and opens the tab. Reorder by dragging the handle on the left, or with the keyboard: focus the handle, press **Space** to lift, the arrow keys to move, **Space** to drop, **Esc** to cancel. Each episode's **⋯** menu also has **Play now**, **Play next**, **Move up**, **Move down** and **Remove**; **Clear** empties the list after asking.
+
+When audio analysis is on, the first three episodes of the list are analysed ahead, so their cuts are ready when they start (see [Audio analysis](../admin-guide/audio-analysis.md#up-next)).
+
 #### After a reload
 
 If you reload the page or close and reopen the tab while an episode is open, the player bar comes back paused with the same episode, 5 seconds before where you were, so you can pick up the thread. Press **Play**, or **Space**, to continue; it never starts by itself. The bar is disabled for a moment while the episode loads. Closing the player, or signing out, forgets the episode. The position is kept in this browser; with position sync on it also comes from your other devices as before.

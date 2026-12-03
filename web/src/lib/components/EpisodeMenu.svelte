@@ -5,7 +5,8 @@
   interface Item { label: string; disabled?: boolean; onSelect: () => void }
 
   // A disclosure, not an ARIA menu: the panel is a group of ordinary buttons reached with Tab.
-  let { label, items }: { label: string; items: Item[] } = $props();
+  // `up` opens the panel above the trigger, for rows near the bottom of a scrolling list.
+  let { label, items, up = false }: { label: string; items: Item[]; up?: boolean } = $props();
 
   // Unique per instance: the page shows one menu per episode row.
   const uid = $props.id();
@@ -65,7 +66,7 @@
   </button>
   <!-- Always in the DOM, so aria-controls has a target. -->
   <div {id} role="group" aria-label={label} hidden={!open} bind:this={panel}
-    class="absolute right-0 top-full mt-1 z-20 min-w-56 max-w-[calc(100vw-2rem)] p-1 flex flex-col rounded-[6px] border border-rule bg-panel text-ink shadow-[var(--shadow-lift)]">
+    class="absolute right-0 {up ? 'bottom-full mb-1' : 'top-full mt-1'} z-20 min-w-56 max-w-[calc(100vw-2rem)] p-1 flex flex-col rounded-[6px] border border-rule bg-panel text-ink shadow-[var(--shadow-lift)]">
     {#each items as item (item.label)}
       <button type="button" onclick={() => select(item)} aria-disabled={item.disabled ? 'true' : undefined}
         class="text-left text-sm px-2.5 min-h-8 rounded-[4px] hover:bg-panel-2 focus-visible:bg-panel-2 {item.disabled ? 'text-ink-3 cursor-default' : 'cursor-pointer'}">

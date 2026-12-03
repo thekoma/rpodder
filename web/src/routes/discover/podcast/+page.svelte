@@ -21,6 +21,7 @@
   import { shownProgress } from '#lib/progress.svelte.js';
   import { formatDate, formatDuration, minutesLeft, plainText, plural } from '#lib/format.js';
   import { notify, notifyError } from '#lib/toast.svelte.js';
+  import { addUpNext, reloadUpNext, upNext } from '#lib/upNext.svelte.js';
   import {
     fetchHoldings, getWebSettingsCached, groupIndex, subscribe, unsubscribe, type Holdings as HoldingsData,
   } from '#lib/webDevice.js';
@@ -138,6 +139,36 @@
     scheduleRefresh();
   }
 
+  async function queueEpisode(episodeUrl: string, at: 'next' | 'end') {
+    const outcome = await addUpNext(dataUrl, episodeUrl, at);
+    if (outcome === 'added') notify(at === 'next' ? 'Plays next' : 'Added to Up next');
+    else if (outcome === 'moved') notify('Plays next');
+    else if (outcome === 'unchanged') notify('Already in Up next');
+    else if (outcome === 'full') notifyError(`Up next is full (${upNext.max} episodes)`);
+    else notifyError("Couldn't add to Up next");
+  }
+
+  // The episode menu: Up next for a playable episode of a followed podcast that is not in the player,
+  // then the analysis requests.
+  function episodeMenu(ep: EpisodeListItem, n: number, loaded: boolean) {
+    const items: { label: string; disabled?: boolean; onSelect: () => void }[] = [];
+    const url = ep.url;
+    if (!url) return items;
+    if (auth.loggedIn && isSubscribed && isPlayable(ep) && !loaded) {
+      items.push(
+        { label: 'Play next', onSelect: () => void queueEpisode(url, 'next') },
+        { label: 'Add to Up next', onSelect: () => void queueEpisode(url, 'end') },
+      );
+    }
+    if (ep.analysis) {
+      const mi = menuItems(ep.analysis, n > 1, !!ep.released);
+      const busy = pending.has(url);
+      items.push({ label: mi.analyse.label, disabled: !mi.analyse.enabled || busy, onSelect: () => analyse(ep, 0) });
+      if (mi.analyseNext) items.push({ label: mi.analyseNext.label, disabled: busy, onSelect: () => analyse(ep, 5) });
+    }
+    return items;
+  }
+
   async function analyse(ep: EpisodeListItem, following: 0 | 5) {
     const episodeUrl = ep.url;
     if (!episodeUrl || pending.has(episodeUrl)) return;
@@ -229,6 +260,8 @@
           if (confirm(`Unsubscribe from ${title} on: ${names}?`)) {
             await unsubscribe(username, owners, url);
             notify(`Removed ${title}`);
+            // Its episodes leave Up next and the count.
+            void reloadUpNext();
           }
         }
       } else {
@@ -432,6 +465,7 @@
         <ol class="panel divide-y divide-card-rule">
           {#each rows as r (r.episode.url ?? r.n)}
             {@const ep = r.episode}
+            {@const menu = episodeMenu(ep, r.n, r.loaded)}
             <li class="flex gap-3 sm:gap-4 px-3 sm:px-4 py-3.5 {r.loaded ? 'bg-red-soft/40' : ''}">
               <PlayButton
                 episode={{ url: ep.url ?? '', title: ep.title, podcastUrl: dataUrl, podcastTitle: podcast.title, imageUrl: podcast.logo_url, duration: ep.duration }}
@@ -440,13 +474,8 @@
                 <div class="flex items-start justify-between gap-3">
                   <h3 class="font-semibold leading-snug {r.played ? 'text-ink-2' : ''}">{ep.title}</h3>
                   <div class="flex items-center shrink-0 -mt-1 -mr-1">
-                    {#if ep.analysis && ep.url}
-                      {@const mi = menuItems(ep.analysis, r.n > 1, !!ep.released)}
-                      {@const busy = pending.has(ep.url)}
-                      <EpisodeMenu label="More actions for {ep.title}" items={[
-                        { label: mi.analyse.label, disabled: !mi.analyse.enabled || busy, onSelect: () => analyse(ep, 0) },
-                        ...(mi.analyseNext ? [{ label: mi.analyseNext.label, disabled: busy, onSelect: () => analyse(ep, 5) }] : []),
-                      ]} />
+                    {#if menu.length}
+                      <EpisodeMenu label="More actions for {ep.title}" items={menu} />
                     {/if}
                     {#if ep.url && isSafeMediaUrl(ep.url)}
                       {#if ep.media}

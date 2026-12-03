@@ -5,7 +5,7 @@
   let { src = null, title = '', size = 'md', class: extra = '' }: {
     src?: string | null;
     title?: string;
-    size?: 'xs' | 'sm' | 'md' | 'panel' | 'lg' | 'fill';
+    size?: 'xs' | 'list' | 'sm' | 'md' | 'panel' | 'lg' | 'fill';
     class?: string;
   } = $props();
 
@@ -17,6 +17,7 @@
 
   const sizes = {
     xs: 'w-9 h-9 text-sm',
+    list: 'w-10 h-10 text-sm',
     sm: 'w-12 h-12 text-base',
     md: 'w-14 h-14 text-lg',
     panel: 'w-24 h-24 text-2xl',

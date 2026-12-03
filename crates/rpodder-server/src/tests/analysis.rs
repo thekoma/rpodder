@@ -11,6 +11,7 @@ mod copies;
 mod podcast_cuts;
 mod reports;
 mod requests;
+mod up_next;
 #[cfg(feature = "audio-analysis")]
 mod worker;
 

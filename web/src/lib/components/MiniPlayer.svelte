@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { browser } from '$app/env';
   import {
     Play, Pause, RotateCcw, RotateCw, X, ChevronDown, Download, CircleAlert, Volume1, Volume2, VolumeX, PanelRight,
+    ListOrdered,
   } from '@lucide/svelte';
   import { auth } from '#lib/auth.svelte.js';
   import { player } from '#lib/player.svelte.js';
@@ -16,6 +18,10 @@
   import CutsList from './CutsList.svelte';
   import EpisodeDetails from './EpisodeDetails.svelte';
   import SkipPopover from './SkipPopover.svelte';
+  import UpNextTabs from './UpNextTabs.svelte';
+  import UpNextList from './UpNextList.svelte';
+  import { upNext } from '#lib/upNext.svelte.js';
+  import { sameUser } from '#lib/playerLogic.js';
   import { effectivePrefs } from '#lib/skipPrefs.svelte.js';
   import { eligible } from '#lib/skipScheduler.js';
 
@@ -61,6 +67,26 @@
     if (large) setNowPlayingOpen(!nowPlaying.open);
     else expanded = true;
   }
+
+  // The Up next button: the panel (wide) or the sheet (narrow) on the Up next tab, or closed again.
+  let sheetTabs = $state<HTMLElement | null>(null);
+  async function showUpNext() {
+    const onTab = nowPlaying.tab === 'upnext';
+    nowPlaying.tab = 'upnext';
+    if (large) {
+      setNowPlayingOpen(!(nowPlaying.open && onTab));
+      return;
+    }
+    expanded = !(expanded && onTab);
+    // The sheet's tabs sit below the controls: bring the list into view.
+    if (expanded) {
+      await tick();
+      sheetTabs?.scrollIntoView({ block: 'start' });
+    }
+  }
+  let upNextShown = $derived(upNext.state === 'ready' && sameUser(upNext.owner, auth.username));
+  let upNextOpen = $derived(nowPlaying.tab === 'upnext' && (large ? nowPlaying.open : expanded));
+  let upNextCount = $derived(upNext.items.length);
 
   let silent = $derived(player.muted || player.volume === 0);
   let volumeLabel = $derived(silent ? 'Unmute' : 'Mute');
@@ -227,6 +253,13 @@
         </div>
       {/if}
 
+      {#if upNextShown}
+        <button onclick={showUpNext} title="Up next" aria-expanded={upNextOpen}
+          aria-label={upNextCount ? `Up next, ${upNextCount} ${upNextCount === 1 ? 'episode' : 'episodes'}` : 'Up next, empty'}
+          class="hidden md:inline-flex btn btn-quiet gap-1.5 px-2.5 {upNextOpen ? 'bg-panel-2 text-ink' : ''}">
+          <ListOrdered class="w-5 h-5" /><span class="data text-sm">{upNextCount}</span>
+        </button>
+      {/if}
       <button onclick={togglePanel} aria-label="Now playing" title="Now playing" aria-controls="now-playing-panel"
         aria-expanded={large ? nowPlaying.open : expanded}
         class="hidden md:inline-flex btn btn-quiet btn-icon {large && nowPlaying.open ? 'bg-panel-2 text-ink' : ''}">
@@ -253,7 +286,8 @@
         <button onclick={() => { expanded = false; player.close(); }} class="btn btn-quiet btn-sm">Stop</button>
       </div>
 
-      <div class="flex-1 overflow-y-auto px-6 py-6 flex flex-col items-center gap-6">
+      <div class="flex-1 overflow-y-auto">
+      <div class="px-6 py-6 flex flex-col items-center gap-6">
         <Cover src={ep.imageUrl} title={ep.podcastTitle} size="fill" class="max-w-[18rem] shadow-[var(--shadow-lift)]" />
         <div class="w-full text-center">
           <h2 class="text-lg font-bold leading-snug">{ep.title}</h2>
@@ -343,8 +377,21 @@
           </div>
         {/if}
 
-        <div class="w-full"><CutsList /></div>
-        <div class="w-full"><EpisodeDetails compact /></div>
+      </div>
+
+      <div bind:this={sheetTabs}><UpNextTabs idPrefix="sheet" /></div>
+      <div id="sheet-episode" role="tabpanel" aria-labelledby="sheet-tab-episode" hidden={nowPlaying.tab !== 'episode'}
+        class="px-6 py-6 space-y-6">
+        {#if nowPlaying.tab === 'episode'}
+          <CutsList />
+          <EpisodeDetails compact />
+        {/if}
+      </div>
+      <div id="sheet-upnext" role="tabpanel" aria-labelledby="sheet-tab-upnext" hidden={nowPlaying.tab !== 'upnext'}>
+        {#if nowPlaying.tab === 'upnext' && auth.username}
+          <UpNextList username={auth.username} idPrefix="sheet" />
+        {/if}
+      </div>
       </div>
     </div>
   {/if}

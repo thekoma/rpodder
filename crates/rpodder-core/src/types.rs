@@ -465,15 +465,18 @@ pub enum JobOrigin {
     Backfill,
     /// Queued again by an admin or an algorithm change.
     Requeue,
+    /// One of the first items of a user's Up next (docs/specs/player-phase-c.md).
+    Queue,
 }
 
 impl JobOrigin {
-    pub const ALL: [JobOrigin; 5] = [
+    pub const ALL: [JobOrigin; 6] = [
         JobOrigin::Playing,
         JobOrigin::Request,
         JobOrigin::New,
         JobOrigin::Backfill,
         JobOrigin::Requeue,
+        JobOrigin::Queue,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -483,6 +486,7 @@ impl JobOrigin {
             JobOrigin::New => "new",
             JobOrigin::Backfill => "backfill",
             JobOrigin::Requeue => "requeue",
+            JobOrigin::Queue => "queue",
         }
     }
 
@@ -493,13 +497,14 @@ impl JobOrigin {
             "new" => Some(JobOrigin::New),
             "backfill" => Some(JobOrigin::Backfill),
             "requeue" => Some(JobOrigin::Requeue),
+            "queue" => Some(JobOrigin::Queue),
             _ => None,
         }
     }
 
     /// Whether the downloaded bytes count against the requester's daily cap.
     pub fn charged(self) -> bool {
-        matches!(self, JobOrigin::Request)
+        matches!(self, JobOrigin::Request | JobOrigin::Queue)
     }
 
     /// Position in [`JobOrigin::ALL`], for per-origin counters.
@@ -510,6 +515,7 @@ impl JobOrigin {
             JobOrigin::New => 2,
             JobOrigin::Backfill => 3,
             JobOrigin::Requeue => 4,
+            JobOrigin::Queue => 5,
         }
     }
 }
@@ -759,9 +765,9 @@ mod analysis_tests {
     }
 
     #[test]
-    fn only_request_is_charged() {
+    fn request_and_queue_are_charged() {
         let charged: Vec<_> = JobOrigin::ALL.into_iter().filter(|o| o.charged()).collect();
-        assert_eq!(charged, vec![JobOrigin::Request]);
+        assert_eq!(charged, vec![JobOrigin::Request, JobOrigin::Queue]);
     }
 
     #[test]
@@ -1144,5 +1150,101 @@ mod cache_tests {
         };
         let json = serde_json::to_string(&a).unwrap();
         assert_eq!(serde_json::from_str::<CacheAlignment>(&json).unwrap(), a);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Up next (docs/specs/player-phase-c.md)
+// ---------------------------------------------------------------------------
+
+/// The most items a user's Up next stores.
+pub const UP_NEXT_MAX: usize = 500;
+/// How many items at the head of Up next are queued for analysis.
+pub const UP_NEXT_ANALYSED: usize = 3;
+
+/// Where an added episode goes (`"next"` or `"end"` in the API).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpNextAt {
+    /// Before the first item.
+    Next,
+    /// After the last item.
+    End,
+}
+
+/// What an add did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpNextAdd {
+    Added,
+    /// It was in the list and moved to the top.
+    Moved,
+    Unchanged,
+    /// The list holds `max` items already.
+    Full,
+}
+
+/// One stored item of a user's Up next whose podcast the user follows, in list order.
+#[derive(Debug, Clone)]
+pub struct UpNextEntry {
+    /// Every field but `description`, which the list never shows and is not read (empty string).
+    pub episode: Episode,
+    /// The URL the user subscribed with (their earliest subscription row for the podcast).
+    pub podcast_url: String,
+    /// The episode's primary URL (`episode_urls` with the lowest "order").
+    pub episode_url: String,
+}
+
+/// R12: the ids of `wanted` that are in `current`, in `wanted` order and without repeats, then the
+/// rest of `current` in its order. Unknown ids are dropped.
+pub fn up_next_order(current: &[Uuid], wanted: &[Uuid]) -> Vec<Uuid> {
+    let known: std::collections::HashSet<Uuid> = current.iter().copied().collect();
+    let mut seen = std::collections::HashSet::with_capacity(current.len());
+    let first = wanted
+        .iter()
+        .copied()
+        .filter(|id| known.contains(id) && seen.insert(*id));
+    let ordered: Vec<Uuid> = first.collect();
+    let rest = current.iter().copied().filter(|id| !seen.contains(id));
+    ordered.into_iter().chain(rest).collect()
+}
+
+#[cfg(test)]
+mod up_next_tests {
+    use super::*;
+
+    fn ids(n: usize) -> Vec<Uuid> {
+        (0..n).map(|_| Uuid::now_v7()).collect()
+    }
+
+    #[test]
+    fn reorder_applies_the_wanted_order() {
+        let c = ids(3);
+        assert_eq!(
+            up_next_order(&c, &[c[2], c[0], c[1]]),
+            vec![c[2], c[0], c[1]]
+        );
+    }
+
+    #[test]
+    fn unknown_and_repeated_ids_are_dropped() {
+        let c = ids(3);
+        let stranger = Uuid::now_v7();
+        assert_eq!(
+            up_next_order(&c, &[c[1], stranger, c[1], c[0]]),
+            vec![c[1], c[0], c[2]]
+        );
+    }
+
+    #[test]
+    fn missing_ids_keep_their_order_at_the_end() {
+        let c = ids(4);
+        assert_eq!(up_next_order(&c, &[c[3]]), vec![c[3], c[0], c[1], c[2]]);
+    }
+
+    #[test]
+    fn empty_inputs() {
+        let c = ids(2);
+        assert_eq!(up_next_order(&c, &[]), c);
+        assert!(up_next_order(&[], &c).is_empty());
     }
 }

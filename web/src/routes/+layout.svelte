@@ -13,8 +13,11 @@
   import NowPlayingPanel from '#lib/components/NowPlayingPanel.svelte';
   import Toasts from '#lib/components/Toasts.svelte';
   import ThemeSwitch from '#lib/components/ThemeSwitch.svelte';
+  import { untrack } from 'svelte';
   import { player } from '#lib/player.svelte.js';
   import { nowPlaying } from '#lib/nowPlaying.svelte.js';
+  import { adoptUpNext, upNext } from '#lib/upNext.svelte.js';
+  import { cueTarget } from '#lib/upNextLogic.js';
   import { localClear } from '#lib/positions.js';
   import { getWebSettings, peekWebSettings } from '#lib/webDevice.js';
 
@@ -38,6 +41,26 @@
   // Bring back the episode of the last session after a page reload (paused; once per page load).
   $effect(() => {
     if (browser && auth.loggedIn && auth.username) player.restore(auth.username);
+  });
+
+  // Up next follows the logged-in account.
+  $effect(() => {
+    if (browser) adoptUpNext(auth.loggedIn ? auth.username : null);
+  });
+
+  // With nothing to restore, the head of Up next waits in the bar, paused. The restore above sets
+  // player.episode first, so a restored episode wins. Each head is cued at most once per page and user.
+  let cued: string | null = null; // plain: writing it must not re-run the effect
+  $effect(() => {
+    if (!browser) return;
+    const username = auth.loggedIn ? auth.username : null;
+    const target = cueTarget({
+      username, list: upNext, playerBusy: !!player.episode || player.loading,
+      closed: player.closedThisPage, cued,
+    });
+    if (!username || !target) return;
+    cued = target.key;
+    untrack(() => player.cue(username, target.item));
   });
 
   // Close the account menu on navigation.

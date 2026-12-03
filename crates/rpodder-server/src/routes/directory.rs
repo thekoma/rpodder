@@ -328,6 +328,14 @@ pub struct CutView {
     pub suppressed: bool,
 }
 
+/// Whether the episode's primary URL (normalised) is its media, not the item's
+/// web page: the feed parser sets `mimetype` only from an enclosure, and an
+/// item without one is stored under its `<link>`.
+pub(crate) fn primary_is_media(episode: &rpodder_core::types::Episode, primary: &str) -> bool {
+    episode.mimetype.is_some()
+        || episode.link.as_deref().map(normalize_url).as_deref() != Some(primary)
+}
+
 /// Groups `cut_rows` by episode, keeping each episode's rows in order; one
 /// job per episode, so the first row's duration is the episode's.
 fn cut_maps(rows: Vec<CutRow>) -> std::collections::HashMap<uuid::Uuid, CutMap> {
@@ -469,11 +477,7 @@ pub async fn podcast_episodes(
         .into_iter()
         .map(|e| {
             let url = urls.remove(&e.id);
-            // The feed parser sets `mimetype` only from an enclosure; an item
-            // without one is stored under its `<link>`.
-            let media = url.as_ref().map(|u| {
-                e.mimetype.is_some() || e.link.as_deref().map(normalize_url).as_ref() != Some(u)
-            });
+            let media = url.as_deref().map(|u| primary_is_media(&e, u));
             EpisodeListItem {
                 title: e.title,
                 description: if e.description.is_empty() {
@@ -1018,4 +1022,48 @@ async fn lookup_podcast_url(state: &AppState, podcast_id: uuid::Uuid) -> Option<
         }
     };
     result.map(|(url,)| url)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use rpodder_core::types::Episode;
+    use uuid::Uuid;
+
+    use super::primary_is_media;
+
+    fn episode(mimetype: Option<&str>, link: Option<&str>) -> Episode {
+        Episode {
+            id: Uuid::now_v7(),
+            podcast_id: Uuid::now_v7(),
+            guid: None,
+            title: String::new(),
+            description: String::new(),
+            link: link.map(str::to_string),
+            released: None,
+            duration: None,
+            filesize: None,
+            mimetype: mimetype.map(str::to_string),
+            content_hash: 0,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn primary_is_media_cases() {
+        let page = "https://example.com/ep1";
+        // An enclosure: media whatever the link says.
+        assert!(primary_is_media(
+            &episode(Some("audio/mpeg"), Some(page)),
+            page
+        ));
+        // Link-only item: stored under its link, a web page.
+        assert!(!primary_is_media(&episode(None, Some(page)), page));
+        // No link: the URL came from somewhere else (an action upload).
+        assert!(primary_is_media(
+            &episode(None, None),
+            "https://cdn.example.com/a.mp3"
+        ));
+    }
 }

@@ -882,6 +882,49 @@ export async function requestAnalysis(podcast: string, episode: string, followin
   }
 }
 
+// --- Up next (docs/specs/player-phase-c.md): one list per user, in the server's order ---
+
+export interface UpNextItem {
+  episode_id: string;
+  podcast_id: string;
+  podcast_url: string;
+  podcast_title: string;
+  podcast_logo_url: string | null;
+  episode_url: string;
+  title: string;
+  duration: number | null;
+  released: string | null;
+  analysis?: EpisodeAnalysis;
+}
+export type UpNextResult = 'added' | 'moved' | 'unchanged';
+export interface UpNextList {
+  items: UpNextItem[];
+  max: number;
+  result?: UpNextResult;
+}
+
+const UP_NEXT = '/api/2/me/up-next';
+
+export async function getUpNext(): Promise<UpNextList> {
+  return strictJson<UpNextList>(UP_NEXT);
+}
+
+export async function addToUpNext(podcast: string, episode: string, at: 'next' | 'end'): Promise<UpNextList> {
+  return strictJson<UpNextList>(UP_NEXT, { method: 'POST', body: JSON.stringify({ podcast, episode, at }) });
+}
+
+export async function reorderUpNext(episodeIds: string[]): Promise<UpNextList> {
+  return strictJson<UpNextList>(UP_NEXT, { method: 'PUT', body: JSON.stringify({ episode_ids: episodeIds }) });
+}
+
+export async function removeFromUpNext(episodeId: string): Promise<UpNextList> {
+  return strictJson<UpNextList>(`${UP_NEXT}/${enc(episodeId)}`, { method: 'DELETE' });
+}
+
+export async function clearUpNext(): Promise<UpNextList> {
+  return strictJson<UpNextList>(UP_NEXT, { method: 'DELETE' });
+}
+
 // --- Player: skip counters and episode details ---
 
 /**

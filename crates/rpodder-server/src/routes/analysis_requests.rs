@@ -200,7 +200,15 @@ async fn enqueue_requested(
     let mut queued = 0;
     if !clicked_has_job && clicked_analysable {
         let rank = (PRIORITY_SOON, REQUEST_RANK);
-        queued += enqueue(state, podcast.id, episode.id, rank, user_id).await?;
+        queued += enqueue(
+            state,
+            podcast.id,
+            episode.id,
+            rank,
+            user_id,
+            JobOrigin::Request,
+        )
+        .await?;
     }
     for (i, c) in next.iter().enumerate() {
         let analysable = c.url.is_some() && is_analysable(c.mimetype.as_deref(), c.url.as_deref());
@@ -208,7 +216,8 @@ async fn enqueue_requested(
             continue;
         }
         let rank = REQUEST_RANK - 1 - i64::try_from(i).unwrap_or(0);
-        queued += enqueue(state, podcast.id, c.id, (PRIORITY_BACKFILL, rank), user_id).await?;
+        let rank = (PRIORITY_BACKFILL, rank);
+        queued += enqueue(state, podcast.id, c.id, rank, user_id, JobOrigin::Request).await?;
     }
     Ok(Enqueued {
         queued,
@@ -217,13 +226,15 @@ async fn enqueue_requested(
     })
 }
 
-/// Enqueue one requested job; 1 if inserted.
-async fn enqueue(
+/// Enqueue one job charged to `user_id` (a request, or an Up next item); 1 if
+/// inserted.
+pub(crate) async fn enqueue(
     state: &AppState,
     podcast_id: Uuid,
     episode_id: Uuid,
     (priority, sort_rank): (i16, i64),
     user_id: Uuid,
+    origin: JobOrigin,
 ) -> Result<u64, StatusCode> {
     let inserted = with_repo!(state, |repo| {
         AnalysisRepo::enqueue(
@@ -232,7 +243,7 @@ async fn enqueue(
             podcast_id,
             priority,
             sort_rank,
-            JobOrigin::Request,
+            origin,
             Some(user_id),
             Utc::now(),
         )

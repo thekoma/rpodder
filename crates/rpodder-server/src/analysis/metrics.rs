@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use rpodder_core::types::{AnalysisStats, JobOrigin, JobStatus};
 
+const ORIGINS: usize = JobOrigin::ALL.len();
 /// Bytes downloaded, by job origin ([`JobOrigin::ALL`] order), then copies.
-static BYTES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-const COPY_BYTES: usize = 5;
+static BYTES: [AtomicU64; ORIGINS + 1] = [const { AtomicU64::new(0) }; ORIGINS + 1];
+const COPY_BYTES: usize = ORIGINS;
 static CPU_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Ended jobs by result (done, failed, unsupported) and origin.
-static EPISODES: [[AtomicU64; 5]; 3] = [const { [const { AtomicU64::new(0) }; 5] }; 3];
+static EPISODES: [[AtomicU64; ORIGINS]; 3] = [const { [const { AtomicU64::new(0) }; ORIGINS] }; 3];
 const RESULTS: [&str; 3] = ["done", "failed", "unsupported"];
 /// Analysis requests from the podcast page, by result.
 static REQUESTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -294,6 +295,30 @@ mod tests {
         );
         assert!(
             out.contains("rpodder_analysis_duration_seconds_count "),
+            "{out}"
+        );
+    }
+
+    /// Up next jobs (origin `queue`) get their own series; copies keep theirs.
+    #[test]
+    fn queue_origin_has_its_own_series() {
+        assert_ne!(COPY_BYTES, JobOrigin::Queue.index());
+        add_bytes(7, Some(JobOrigin::Queue));
+        record_result(JobStatus::Done, JobOrigin::Queue);
+        assert!(BYTES[JobOrigin::Queue.index()].load(Ordering::Relaxed) >= 7);
+        assert!(EPISODES[0][JobOrigin::Queue.index()].load(Ordering::Relaxed) >= 1);
+        let mut out = String::new();
+        render(&mut out, &AnalysisStats::default(), 0);
+        assert!(
+            out.contains("rpodder_analysis_bytes_total{origin=\"queue\"} "),
+            "{out}"
+        );
+        assert!(
+            out.contains("rpodder_analysis_episodes_total{result=\"done\",origin=\"queue\"} "),
+            "{out}"
+        );
+        assert!(
+            out.contains("rpodder_analysis_bytes_total{origin=\"copy\"} "),
             "{out}"
         );
     }

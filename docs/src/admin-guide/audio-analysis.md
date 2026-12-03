@@ -43,6 +43,15 @@ Any user subscribed to a podcast can open the **⋯** menu of an episode on its 
 - The per-user count is kept in memory, so a restart resets it. The instance cap still holds, and it is the real defence.
 - Unsubscribing from a podcast that nobody else follows removes its queued jobs, requested ones included.
 
+### Up next
+
+The first three episodes of a user's [Up next](../user-guide/web-ui.md#up-next) list are analysed ahead, so their cuts are ready when they start. Whenever the list is read or changed:
+
+- An episode with no job is queued at priority 2 ("soon") with origin `queue`, the first item ranked highest. These jobs are charged to the user like requests: they count toward the 20 waiting jobs and the per-user daily cap. At 20, nothing new is queued and the list itself still works.
+- An episode whose job is still queued (from any origin and any user) is moved up to priority 2; it keeps its origin, rank and requester. A job that is running, done or failed is left alone.
+- The first time an episode of a podcast reaches the head, the podcast enters analysis as on a subscription (its backfill starts).
+- Removing an episode from Up next, or clearing the list, doesn't cancel its job.
+
 Fairness: one user can put up to 20 jobs ahead of new episodes, and several users can use up the instance cap before new-episode analysis gets a turn; that analysis then waits for the next UTC day. Both daily caps are off by default, which suits a household or a small group of friends. On a larger or shared instance, set `RPODDER_ANALYSIS_USER_DAILY_MB` and `RPODDER_ANALYSIS_DAILY_MB` (for example 512 and 2048).
 
 ### Priorities and origins
@@ -52,12 +61,12 @@ Each job records why it exists (its origin). Workers claim the lowest priority n
 | Priority | Name | Origin | Created when |
 |----------|------|--------|--------------|
 | 1 | playing | `playing` | A listener opens the episode in the web player |
-| 2 | soon | `request` | A user clicked **Analyse** or **Analyse this and the next 5** (the clicked episode) |
+| 2 | soon | `request`, `queue` | A user clicked **Analyse** or **Analyse this and the next 5** (the clicked episode); one of the first three episodes of a user's Up next |
 | 3 | new | `new` | The feed updater finds a new episode |
 | 4 | backfill | `backfill`, `request`, `requeue` | A podcast enters analysis or is topped up; the "next 5" of a request; an admin re-analysis |
 | 5 | low | `requeue`, `playing` | Re-analysis after the analysis method changes; opening an episode beyond the hourly limit of 10 |
 
-Only requested jobs count against the per-user cap. Before the start delay after a boot has passed, only priorities 1 and 2 run. When the instance cap is reached, only priority 1 runs.
+Only requested and Up next jobs count against the per-user cap. Before the start delay after a boot has passed, only priorities 1 and 2 run. When the instance cap is reached, only priority 1 runs.
 
 ## Fingerprints of old episodes
 
@@ -169,8 +178,8 @@ It can run while the server is running, but run it while analysis is idle, or ru
 
 With the metrics server on, these series describe analysis (see [Configuration](../getting-started/configuration.md#metrics)):
 
-- `rpodder_analysis_episodes_total{result,origin}`: finished jobs. `result` is `done`, `failed` or `unsupported`; `origin` is `playing`, `request`, `new`, `backfill` or `requeue`.
-- `rpodder_analysis_bytes_total{origin}`: bytes downloaded. `origin` is one of the five above, or `copy` for copy requests.
+- `rpodder_analysis_episodes_total{result,origin}`: finished jobs. `result` is `done`, `failed` or `unsupported`; `origin` is `playing`, `request`, `queue`, `new`, `backfill` or `requeue`.
+- `rpodder_analysis_bytes_total{origin}`: bytes downloaded. `origin` is one of the six above, or `copy` for copy requests.
 - `rpodder_analysis_requests_total{result}`: calls to the request endpoint. `result` is `queued`, `deferred` (queued, but held by a cap), `already`, `unsupported` or `limited` (refused because 20 requested jobs were waiting). A `deferred` share above a few percent says a cap is too low.
 - `rpodder_analysis_jobs{status}` and `rpodder_segments{kind}` are unchanged.
 

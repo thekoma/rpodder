@@ -891,7 +891,7 @@ impl repo::SubscriptionRepo for SqliteRepo {
 // ---------------------------------------------------------------------------
 
 #[derive(sqlx::FromRow)]
-struct SqliteEpisodeRow {
+pub(crate) struct SqliteEpisodeRow {
     id: String,
     podcast_id: String,
     guid: Option<String>,

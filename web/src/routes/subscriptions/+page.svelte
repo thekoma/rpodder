@@ -11,6 +11,7 @@
   import { normalizeUrl } from '#lib/playerLogic.js';
   import { feedFallbackTitle, formatDate, groupByLetter, plural } from '#lib/format.js';
   import { notify, notifyError } from '#lib/toast.svelte.js';
+  import { reloadUpNext } from '#lib/upNext.svelte.js';
   import {
     fetchHoldings, groupIndex, replaceSubscriptions, unsubscribe as unsubscribeFrom, type Holdings as HoldingsData,
   } from '#lib/webDevice.js';
@@ -122,6 +123,8 @@
         if (confirm(`Unsubscribe from ${sub.title} on: ${names}?`)) {
           await unsubscribeFrom(username, owners, sub.url);
           notify(`Removed ${sub.title}`);
+          // Its episodes leave Up next and the count.
+          void reloadUpNext();
         }
       }
       await reload(username);

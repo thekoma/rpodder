@@ -33,6 +33,9 @@ import { END_SLACK_S, chain as skipChain, decide, eligible as eligibleSeg } from
 import { effectivePrefs, loadSkipPrefs } from './skipPrefs.svelte';
 import { reportOnToastChange, secondsByKind, takeReport, type SkipReport } from './skipReport';
 import { WEB_DEVICE_ID, clearWebSettingsCache, ensureWebDevice, getWebSettingsCached } from './webDevice';
+import { takeStarted, upNext } from './upNext.svelte';
+import { advanceTarget, toPlayerEpisode } from './upNextLogic';
+import type { UpNextItem } from './api';
 
 export interface PlayerEpisode {
   url: string;
@@ -120,6 +123,8 @@ class Player {
   restoredAt = $state<number | null>(null);
   /** From the start of a load until its start position is known (at most POSITIONING_TIMEOUT_MS). */
   loading = $state(false);
+  /** The listener closed the bar on this page: Up next does not cue its head again until a reload. */
+  closedThisPage = $state(false);
   rate = $state(1);
   volume = $state(initialVolume.volume);
   muted = $state(initialVolume.muted);
@@ -182,6 +187,8 @@ class Player {
   #toastId = 0;
   // A restored episode waits paused: its stored position stays as it is until the first real play.
   #restoredIdle = false;
+  // The first `playing` of a load took the episode out of Up next (the R5 rule).
+  #taken = false;
   #restoreTried = false;
   #src: string | null = null;
   #upgraded = false;
@@ -235,6 +242,10 @@ class Player {
     a.addEventListener('playing', () => {
       if (!current()) return;
       this.#restoredIdle = false;
+      if (!this.#taken && this.#username && this.episode) {
+        this.#taken = true;
+        takeStarted(this.#username, this.episode.url);
+      }
       this.playing = true;
       this.#channel?.postMessage({ type: 'playing', tab: TAB_ID });
       if (!this.#ready || this.#positioning) return;
@@ -251,7 +262,7 @@ class Player {
     });
     a.addEventListener('ended', () => {
       if (!current()) return;
-      this.#handleEnded(Math.floor(Number.isFinite(a.duration) ? a.duration : a.currentTime));
+      this.#handleEnded(Math.floor(Number.isFinite(a.duration) ? a.duration : a.currentTime), true);
     });
     a.addEventListener('error', () => {
       if (!current()) return;
@@ -366,12 +377,22 @@ class Player {
     if (send) void reportSkips(send);
   }
 
-  #handleEnded(endSeconds: number) {
+  // `advance` is false when a skip to the end of a paused element calls this directly: an outro
+  // skipped while playing reaches the native `ended` event, which advances.
+  #handleEnded(endSeconds: number, advance: boolean) {
     this.playing = false;
     this.#stopTimers();
     if (!this.#ready) return;
     this.#saveLocal(endSeconds);
     void this.#endSegment(endSeconds);
+    if (advance) void this.#advance();
+  }
+
+  // Starts the first playable Up next item that is not the episode that just ended; stops at the end.
+  async #advance(): Promise<void> {
+    const username = this.#username;
+    const ep = advanceTarget(username, upNext, this.episode?.url ?? null);
+    if (username && ep) await this.#load(username, ep, { autoplay: true });
   }
 
   #visibleSegs(): Segment[] {
@@ -468,7 +489,7 @@ class Player {
     if (!this.#autoSkipTo(a.duration, false)) return false;
     if (wasPaused) {
       const end = Math.floor(a.duration);
-      this.#handleEnded(end);
+      this.#handleEnded(end, false);
       void this.#upload(Math.floor(from), end);
     }
     return true;
@@ -838,6 +859,8 @@ class Player {
   // The account the player works for; a different one starts from a clean player.
   #adoptUser(username: string) {
     if (!sameUser(username, this.#username)) {
+      // An account switch on the same page: the new user's Up next may cue again.
+      if (this.#username !== null) this.closedThisPage = false;
       this.reset();
       this.#username = username;
     }
@@ -881,6 +904,15 @@ class Player {
     void this.#load(username, plan.ep, { autoplay: false, at: plan.at });
   }
 
+  /** Loads the head of Up next paused, like a restore; it leaves the list when it starts playing. */
+  cue(username: string, item: UpNextItem): void {
+    if (!browser) return;
+    const ep = toPlayerEpisode(item);
+    if (!ep) return;
+    this.#adoptUser(username);
+    void this.#load(username, ep, { autoplay: false, cue: true });
+  }
+
   #clearLast() {
     const u = this.#username;
     if (!u) return;
@@ -894,14 +926,15 @@ class Player {
   // The start of a load, once its position is known. A restore rewinds a little, remembers where
   // the playhead was put (so the cuts before it show as skipped) and drops a finished episode.
   // Returns the position the listener left at, or null when the restore ended in a reset.
-  #begin(ep: PlayerEpisode, pos: KnownPosition | null, autoplay: boolean): number | null {
+  // A cue starts a finished episode from 0 (resumeAt returns 0) instead of emptying the bar.
+  #begin(ep: PlayerEpisode, pos: KnownPosition | null, autoplay: boolean, cue = false): number | null {
     const duration = ep.duration ?? null;
     if (autoplay) {
       const target = resumeAt(pos, duration);
       this.#startAt(target);
       return target;
     }
-    if (isFinished(pos, duration)) {
+    if (!cue && isFinished(pos, duration)) {
       this.#clearLast();
       this.reset();
       return null;
@@ -913,7 +946,7 @@ class Player {
     return target;
   }
 
-  async #load(username: string, ep: PlayerEpisode, opts: { autoplay: boolean; at?: number }): Promise<void> {
+  async #load(username: string, ep: PlayerEpisode, opts: { autoplay: boolean; at?: number; cue?: boolean }): Promise<void> {
     const gen = ++this.#gen;
     this.#ensureAudio();
 
@@ -930,12 +963,16 @@ class Player {
     this.#ready = false;
     this.#pendingStart = null;
     this.#restoredIdle = !opts.autoplay;
+    // An autoplay load is taken out below, so its `playing` event has nothing left to take.
+    this.#taken = opts.autoplay;
     this.restoredAt = null;
     this.loading = true;
     this.#clearCache();
     this.#wantPlay = opts.autoplay;
 
     this.episode = ep;
+    // Removed at the intent, so a slow cache download or a refused autoplay leaves no stale item.
+    if (opts.autoplay) takeStarted(username, ep.url);
     try {
       localStorage.setItem(lastKey(username), JSON.stringify(ep));
     } catch {
@@ -985,12 +1022,12 @@ class Player {
     if (first !== 'timeout') {
       this.#remoteKnown = first.remoteKnown;
       if (first.remoteKnown) this.#lastRemoteRead = Date.now();
-      this.#begin(ep, pickResume(first.positions.get(key), this.recent[key]), opts.autoplay);
+      this.#begin(ep, pickResume(first.positions.get(key), this.recent[key]), opts.autoplay, opts.cue);
       return;
     }
 
     const resumedFrom = this.#localKnown(ep);
-    const start = this.#begin(ep, resumedFrom, opts.autoplay);
+    const start = this.#begin(ep, resumedFrom, opts.autoplay, opts.cue);
     if (start === null) return;
     const late = await lookup;
     if (late === 'stale' || this.#stale(gen) || !late.remoteKnown) return;
@@ -1440,6 +1477,7 @@ class Player {
   }
 
   async close(opts?: { timeoutMs?: number }): Promise<void> {
+    this.closedThisPage = true;
     const timeoutMs = opts?.timeoutMs ?? 3000;
     this.#flushReport();
     this.#clearLast();
@@ -1501,4 +1539,5 @@ export const player = new Player();
 onSessionEnd(() => {
   player.reset();
   player.clearRecent();
+  player.closedThisPage = false;
 });

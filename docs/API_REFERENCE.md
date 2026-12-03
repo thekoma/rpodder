@@ -110,6 +110,11 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
 | POST | `/api/2/me/segments/report` | Report a segment as wrongly marked: `{"segment_id": "…"}` → `{"reported": true}` (authenticated, idempotent) |
 | DELETE | `/api/2/me/segments/report` | Withdraw your report, same body → `{"reported": false}` |
 | POST | `/api/2/me/analysis/requests` | Queue an episode (and up to 5 following ones) for analysis: `{"podcast": "…", "episode": "…", "following": 0..5}` → `{"result": "queued\|already\|unsupported", "queued": n, "deferred": null\|{"reason", "resumes_at"}}` (authenticated, subscribed; `400`, `403`, `404`, `429` when 20 requested jobs already wait) |
+| GET | `/api/2/me/up-next` | Your Up next list in order: `{"items": [{"episode_id", "podcast_id", "podcast_url", "podcast_title", "podcast_logo_url", "episode_url", "title", "duration", "released", "analysis"?}], "max": 500}`. Items of podcasts you no longer follow are left out (authenticated) |
+| POST | `/api/2/me/up-next` | Add an episode: `{"podcast": "…", "episode": "…", "at": "next\|end"}` → the list with `"result": "added\|moved\|unchanged"` (`next` moves a listed episode to the front, `end` leaves it). `400` bad body, `403` not subscribed, `404` unknown episode, `409` the list holds 500, `422` the episode has no media file |
+| PUT | `/api/2/me/up-next` | Reorder: `{"episode_ids": ["…"]}` → the list. Listed ids take the order given, unknown ids are ignored, stored ids left out keep their order after them; the last write wins (`400` above 1000 ids) |
+| DELETE | `/api/2/me/up-next/{episode_id}` | Remove one episode → the list (idempotent; `400` bad id) |
+| DELETE | `/api/2/me/up-next` | Clear the list → the empty list |
 | GET | `/api/2/chapters/{username}.json` | Also returns segments as chapters (`Intro`, `Outro`, `Ad`), except ones you reported and suppressed ones; a `POST` that writes them back is ignored |
 | GET | `/api/admin/analysis` | Admin: queue, segment and download statistics, and the 10 most recently reported segments |
 | POST | `/api/admin/analysis/reanalyse?podcast={url}` | Admin: queue episodes again (all podcasts without `podcast`) |

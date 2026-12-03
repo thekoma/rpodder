@@ -509,6 +509,17 @@ fn api_router(state: AppState) -> Router {
             post(routes::analysis_requests::request_analysis),
         )
         .route(
+            "/api/2/me/up-next",
+            get(routes::up_next::list)
+                .post(routes::up_next::add)
+                .put(routes::up_next::reorder)
+                .delete(routes::up_next::clear),
+        )
+        .route(
+            "/api/2/me/up-next/{episode_id}",
+            axum::routing::delete(routes::up_next::remove),
+        )
+        .route(
             "/api/2/me/segments/report",
             post(routes::segment_reports::report_segment)
                 .delete(routes::segment_reports::unreport_segment),
