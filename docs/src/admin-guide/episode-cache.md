@@ -71,6 +71,20 @@ Space taken by downloads in progress (at most 2 at a time, plus up to 4 files wa
 
 **Settings → Server → Episode cache** (administrators only) shows the backend and where files are (or the problem), a bar of the space used against the maximum, the free disk space and the threshold kept free (disk backend), the number of cached episodes, how many are being prepared, the oldest use, the cleanup warning if there is one, and the form for the three limits with the same ↺ reset as the analysis limits. The Admin page shows the cache only when there is a problem or the disk is still low after a cleanup, with a link to Settings.
 
+## Turning it off
+
+The first row of the card, **Play episodes from this server**, switches the cache on and off for everyone, with no restart. When it is off:
+
+- the web player plays every episode from the publisher, and the server stores no new episodes;
+- the analysis downloads each episode and decodes it in memory, without keeping it or reading stored files;
+- skip markers come from the analysed copy again, so on shows that insert different ads for each listener they may land less exactly.
+
+Stored episodes are not deleted at once. Each one goes `RPODDER_CACHE_RETENTION_DAYS` after its last use, and the maximum size and the free-space threshold keep applying, until the cache is empty. To free the space sooner, lower **Keep unused episodes** (down to 1 day): the next cleanup pass, within 15 minutes, applies it. The bar and the counts show what is left.
+
+Ticking the box again plays what is still stored and keeps new episodes. Episodes analysed while it was off are compared with their stored file again, so their markers fit.
+
+`RPODDER_CACHE_ENABLED=false` sets the default, which the checkbox overrides until you set it back to the configuration value. `RPODDER_CACHE_BACKEND=off` removes the cache entirely: it needs a restart, and files already stored stay where they are, because nothing cleans them up.
+
 ## What listeners see
 
 While an episode is being prepared, the play button turns into a progress ring ("Preparing the episode · 35%") and playback starts when the file is stored. A **Play from the publisher** button plays it at once the old way. If preparing fails, the player says so and offers **Try again** and **Play from the publisher**. See the [web interface](../user-guide/web-ui.md#when-the-episode-cache-is-on).

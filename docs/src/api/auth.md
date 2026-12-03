@@ -88,7 +88,7 @@ Returns info about the authenticated user.
 }
 ```
 
-`episode_cache` is `true` when the server's [episode cache](../admin-guide/episode-cache.md) is on. The web player uses it to decide whether to prepare episodes through `/api/2/me/cache`.
+`episode_cache` is `true` when the server's [episode cache](../admin-guide/episode-cache.md) is configured and switched on. The web player uses it to decide whether to prepare episodes through `/api/2/me/cache`.
 
 ## Listening progress (rpodder extension)
 

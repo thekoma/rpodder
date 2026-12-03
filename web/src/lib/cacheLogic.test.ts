@@ -2,8 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  CACHE_GIVE_UP_MS, SILENT_MP3, cacheErrorText, cacheWarningText, formatSize, mediaDurationFor, mediaErrorAction, needsRefresh,
-  nextPollMs, progressPercent, progressText, usageFraction,
+  CACHE_GIVE_UP_MS, SILENT_MP3, cacheErrorText, cacheSwitchPatch, cacheWarningText, formatSize, mediaDurationFor, mediaErrorAction,
+  needsRefresh, nextPollMs, progressPercent, progressText, recoveryContinues, usageFraction,
 } from './cacheLogic.ts';
 
 const MIB = 2 ** 20;
@@ -123,16 +123,35 @@ test('mediaDurationFor: the element length only when it plays the episode file',
 });
 
 test('mediaErrorAction: what a media error does', () => {
-  const base = { cacheId: 'e1', retried: null, restoredIdle: false, wantPlay: true };
+  const base = { cacheId: 'e1', restoredIdle: false, wantPlay: true };
   // Not a cached file: the error row, as without the cache.
   assert.equal(mediaErrorAction({ ...base, cacheId: null }), 'fail');
-  // A cached file while playing (or about to): ask the cache again, once per entry.
+  // A cached file while playing (or about to): ask the cache again; its answer decides.
   assert.equal(mediaErrorAction(base), 'recover');
-  assert.equal(mediaErrorAction({ ...base, retried: 'e1' }), 'fail');
-  assert.equal(mediaErrorAction({ ...base, retried: 'e0' }), 'recover');
   // A restore that was never played never downloads: back to the publisher's file, paused.
   assert.equal(mediaErrorAction({ ...base, restoredIdle: true, wantPlay: false }), 'publisher');
-  assert.equal(mediaErrorAction({ ...base, restoredIdle: true, wantPlay: false, retried: 'e1' }), 'publisher');
   // Play was pressed after the restore: that is playing.
   assert.equal(mediaErrorAction({ ...base, restoredIdle: true, wantPlay: true }), 'recover');
+});
+
+test('recoveryContinues: the answers that keep the episode going after a media error', () => {
+  // First recovery: the cache's file again, or the publisher's when the cache is off.
+  assert.equal(recoveryContinues({ state: 'ready', id: 'e1' }, null), true);
+  assert.equal(recoveryContinues({ state: 'preparing', id: 'e1' }, null), true);
+  assert.equal(recoveryContinues({ state: 'off' }, null), true);
+  for (const view of [{ state: 'failed', id: 'e1' }, { state: 'none' }, { state: 'busy' }, null, undefined]) {
+    assert.equal(recoveryContinues(view, null), false, JSON.stringify(view));
+  }
+  // The entry already failed after a recovery: the same entry again is the error row, off still plays on.
+  assert.equal(recoveryContinues({ state: 'off' }, 'e1'), true);
+  assert.equal(recoveryContinues({ state: 'ready', id: 'e1' }, 'e1'), false);
+  assert.equal(recoveryContinues({ state: 'preparing', id: 'e1' }, 'e1'), false);
+  assert.equal(recoveryContinues({ state: 'ready', id: 'e2' }, 'e1'), true);
+});
+
+test('cacheSwitchPatch: null when the choice is the configuration, else 1 or 0', () => {
+  assert.equal(cacheSwitchPatch(true, 1), null);
+  assert.equal(cacheSwitchPatch(false, 1), 0);
+  assert.equal(cacheSwitchPatch(true, 0), 1);
+  assert.equal(cacheSwitchPatch(false, 0), null);
 });

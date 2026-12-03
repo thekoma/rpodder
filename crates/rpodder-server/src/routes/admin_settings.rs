@@ -123,12 +123,24 @@ pub async fn put_settings(
     let Ok(patch) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return bad_request("invalid body", None);
     };
+    // Read outside `update`'s lock: two admins switching at once may miss
+    // one `resume()`, which only delays pending matches (docs/specs/proxy-toggle.md).
+    let before = state.settings.cache().enabled;
     match state
         .settings
         .update(&state.db, &patch, auth_user.0.id, Utc::now())
         .await
     {
-        Ok(()) => Json(view(&state)).into_response(),
+        Ok(()) => {
+            let after = state.settings.cache().enabled;
+            if before != after {
+                tracing::info!(by = %auth_user.0.id, enabled = after, "episode cache switched");
+                if after && let Some(cache) = &state.cache {
+                    cache.resume();
+                }
+            }
+            Json(view(&state)).into_response()
+        }
         Err(UpdateError::Invalid(e)) => bad_request(e.message, e.field),
         Err(UpdateError::Db(e)) => {
             tracing::warn!(error = %e, "admin settings update failed");

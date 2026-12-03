@@ -423,6 +423,67 @@ fn audio_req(cookie: &str, id: &str, range: Option<&str>) -> Request<Body> {
     req.body(Body::empty()).unwrap()
 }
 
+/// An admin of `app`.
+async fn root(app: &TestApp) -> TestUser {
+    let user = app.create_user("root").await;
+    UserRepo::set_admin(&app.repo(), user.user.id, true)
+        .await
+        .unwrap();
+    user
+}
+
+/// The cache switch through `PUT /api/admin/settings`: 0, 1, or null to go
+/// back to the configuration.
+async fn switch(app: &TestApp, cookie: &str, value: Value) -> StatusCode {
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/admin/settings")
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"cache": {"enabled": value}}).to_string()))
+        .unwrap();
+    app.send_full(req).await.0
+}
+
+/// A `preparing` row for episode n, claimed without a job.
+async fn claim_row(fx: &Fx, n: usize) -> CacheEntry {
+    match EpisodeCacheRepo::claim_entry(
+        &fx.app.repo(),
+        fx.alice.user.id,
+        fx.ids[n - 1],
+        Uuid::now_v7(),
+        &new_key(Some("wav")),
+        false,
+        2,
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    {
+        ClaimOutcome::Claimed { entry, .. } => entry,
+        ClaimOutcome::LimitReached => panic!("limit"),
+    }
+}
+
+/// Episode n's file written under the entry's key, and the row made ready
+/// (its match still `pending`).
+async fn store_ready(fx: &Fx, entry: &CacheEntry, n: usize) {
+    let path = fx.stored_path(entry);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &fx.eps[n - 1].wav).unwrap();
+    let ready = ReadyFile {
+        bytes: fx.eps[n - 1].wav.len() as i64,
+        mime: Some("audio/wav".into()),
+        etag: None,
+        content_length: None,
+    };
+    assert!(
+        EpisodeCacheRepo::entry_ready(&fx.app.repo(), entry.id, &entry.storage_key, &ready)
+            .await
+            .unwrap()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Preparing and sharing
 // ---------------------------------------------------------------------------
@@ -767,8 +828,10 @@ async fn cache_off_answers_off() {
     let (status, body) = fx.lookup(&fx.alice, 1).await;
     assert_eq!(status, 200);
     assert_eq!(body, json!({"state": "off"}));
-    let (status, _) = fx.by_id(&fx.alice, &Uuid::now_v7().to_string()).await;
-    assert_eq!(status, 404);
+    // As POST and lookup: a polling tab moves to the publisher at once.
+    let (status, body) = fx.by_id(&fx.alice, &Uuid::now_v7().to_string()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, json!({"state": "off"}));
     assert_eq!(fx.site.hits(1), 0);
 }
 
@@ -846,47 +909,10 @@ async fn get_requeues_a_stale_preparing_row() {
 #[tokio::test]
 async fn startup_sweep_requeues_rematches_and_clears_tmp() {
     let fx = fixture(json!({})).await;
-    let repo = fx.app.repo();
-    let claim = |n: usize| {
-        let repo = repo.clone();
-        let user = fx.alice.user.id;
-        let episode = fx.ids[n - 1];
-        async move {
-            match EpisodeCacheRepo::claim_entry(
-                &repo,
-                user,
-                episode,
-                Uuid::now_v7(),
-                &new_key(Some("wav")),
-                false,
-                2,
-                Utc::now(),
-            )
-            .await
-            .unwrap()
-            {
-                ClaimOutcome::Claimed { entry, .. } => entry,
-                ClaimOutcome::LimitReached => panic!("limit"),
-            }
-        }
-    };
     // Episode 1: preparing, its job lost. Episode 2: ready, never matched.
-    let lost = claim(1).await;
-    let pending = claim(2).await;
-    let path = fx.stored_path(&pending);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, &fx.eps[1].wav).unwrap();
-    let ready = ReadyFile {
-        bytes: fx.eps[1].wav.len() as i64,
-        mime: Some("audio/wav".into()),
-        etag: None,
-        content_length: None,
-    };
-    assert!(
-        EpisodeCacheRepo::entry_ready(&repo, pending.id, &pending.storage_key, &ready)
-            .await
-            .unwrap()
-    );
+    let lost = claim_row(&fx, 1).await;
+    let pending = claim_row(&fx, 2).await;
+    store_ready(&fx, &pending, 2).await;
     std::fs::write(fx.dir.0.join("tmp/leftover"), b"x").unwrap();
 
     // A restart: a new cache over the same database and directory.
@@ -909,6 +935,152 @@ async fn startup_sweep_requeues_rematches_and_clears_tmp() {
         assert_eq!(matched.match_kind, CacheMatch::Unmatched);
         assert!(matched.duration_ms.is_some());
     }
+}
+
+#[tokio::test]
+async fn startup_sweep_when_off() {
+    let fx = fixture(json!({})).await;
+    let lost = claim_row(&fx, 1).await;
+    let pending = claim_row(&fx, 2).await;
+    store_ready(&fx, &pending, 2).await;
+
+    // A restart with the switch off in the configuration.
+    let config: crate::config::AppConfig = serde_json::from_value(json!({
+        "cache_backend": "disk",
+        "cache_dir": fx.dir.0.display().to_string(),
+        "cache_enabled": false,
+    }))
+    .unwrap();
+    let settings = crate::settings::LiveSettings::load(&config, &fx.app.db)
+        .await
+        .unwrap();
+    let (restarted, status) = EpisodeCache::from_config(&config, fx.app.db.clone(), settings).await;
+    let restarted = restarted.unwrap_or_else(|| panic!("{status:?}"));
+
+    let failed = fx.entry_by_id(lost.id).await.unwrap();
+    assert_eq!(failed.state, CacheState::Failed);
+    assert_eq!(failed.error.as_deref(), Some("off"));
+    assert_eq!(fx.site.hits(1), 0);
+    assert_eq!(restarted.match_decodes(), 0);
+    assert_eq!(fx.entry(2).await.unwrap().match_kind, CacheMatch::Pending);
+}
+
+#[tokio::test]
+async fn switched_off_reads_as_off() {
+    let fx = fixture(json!({})).await;
+    let admin = root(&fx.app).await;
+    let id = id_of(&fx.ready(&fx.alice, 1).await);
+    assert_eq!(switch(&fx.app, &admin.cookie, json!(0)).await, 200);
+
+    let (_, me) = fx.app.get(&fx.alice.cookie, "/api/2/me").await;
+    assert_eq!(me["episode_cache"], false);
+    let off = json!({"state": "off"});
+    assert_eq!(fx.post(&fx.alice, 1).await, (StatusCode::OK, off.clone()));
+    assert_eq!(fx.lookup(&fx.alice, 1).await, (StatusCode::OK, off.clone()));
+    assert_eq!(
+        fx.by_id(&fx.alice, &id).await,
+        (StatusCode::OK, off.clone())
+    );
+    assert_eq!(
+        fx.by_id(&fx.alice, "not-a-uuid").await,
+        (StatusCode::OK, off)
+    );
+    let (status, _, _) = raw(&fx.app, audio_req(&fx.alice.cookie, &id, Some("bytes=0-9"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The card still counts what is stored.
+    let (_, card) = fx.app.get(&admin.cookie, "/api/admin/cache").await;
+    assert_eq!(card["entries"], 1, "{card}");
+
+    assert_eq!(switch(&fx.app, &admin.cookie, Value::Null).await, 200);
+    let (status, view) = fx.post(&fx.alice, 1).await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["state"], "ready");
+    assert_eq!(id_of(&view), id);
+    let (status, _, _) = raw(&fx.app, audio_req(&fx.alice.cookie, &id, Some("bytes=0-9"))).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(fx.site.hits(1), 1);
+}
+
+#[tokio::test]
+async fn switched_off_download_is_dropped() {
+    let fx = fixture(json!({})).await;
+    let admin = root(&fx.app).await;
+    fx.site.hold();
+    let (status, body) = fx.post(&fx.alice, 1).await;
+    assert_eq!(status, 202, "{body}");
+    let entry = fx.entry(1).await.unwrap();
+    eventually("the download to start", || async {
+        (fx.site.hits(1) == 1).then_some(())
+    })
+    .await;
+    assert_eq!(switch(&fx.app, &admin.cookie, json!(0)).await, 200);
+    fx.site.release();
+    eventually("the job to end", || async {
+        (!fx.cache().is_active(entry.id)).then_some(())
+    })
+    .await;
+    let failed = fx.entry(1).await.unwrap();
+    assert_eq!(failed.state, CacheState::Failed);
+    assert_eq!(failed.error.as_deref(), Some("off"));
+    assert!(
+        fx.dir.files("episodes").is_empty(),
+        "{:?}",
+        fx.dir.files("episodes")
+    );
+    assert!(fx.dir.files("tmp").is_empty(), "{:?}", fx.dir.files("tmp"));
+}
+
+#[tokio::test]
+async fn switched_off_a_queued_download_never_starts() {
+    let fx = fixture(json!({})).await;
+    let admin = root(&fx.app).await;
+    let entry = claim_row(&fx, 1).await;
+    assert_eq!(switch(&fx.app, &admin.cookie, json!(0)).await, 200);
+    fx.cache().enqueue(entry.id).unwrap();
+    eventually("the job to end", || async {
+        (!fx.cache().is_active(entry.id)).then_some(())
+    })
+    .await;
+    let failed = fx.entry_by_id(entry.id).await.unwrap();
+    assert_eq!(failed.state, CacheState::Failed);
+    assert_eq!(failed.error.as_deref(), Some("off"));
+    assert_eq!(fx.site.hits(1), 0);
+}
+
+#[cfg(feature = "audio-analysis")]
+#[tokio::test]
+async fn resume_rematches_pending() {
+    let fx = fixture(json!({})).await;
+    let admin = root(&fx.app).await;
+    let entry = claim_row(&fx, 2).await;
+    store_ready(&fx, &entry, 2).await;
+    assert!(
+        EpisodeCacheRepo::entry_matched(
+            &fx.app.repo(),
+            entry.id,
+            &entry.storage_key,
+            CacheMatch::Identical,
+            Some(150_000),
+            None,
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(switch(&fx.app, &admin.cookie, json!(0)).await, 200);
+
+    // A match job reaching the matcher after the flip: dropped, marked pending.
+    fx.cache().match_now(entry.id, &entry.storage_key).await;
+    assert_eq!(fx.cache().match_decodes(), 0);
+    assert_eq!(fx.entry(2).await.unwrap().match_kind, CacheMatch::Pending);
+
+    assert_eq!(switch(&fx.app, &admin.cookie, Value::Null).await, 200);
+    eventually("the re-match", || async {
+        fx.entry(2)
+            .await
+            .filter(|e| e.match_kind != CacheMatch::Pending)
+    })
+    .await;
+    assert_eq!(fx.cache().match_decodes(), 1);
 }
 
 #[tokio::test]
@@ -1065,6 +1237,43 @@ mod analysis {
         }
         assert!(fx.dir.files("tmp").is_empty());
         assert!(fx.dir.files("episodes").is_empty());
+    }
+
+    #[tokio::test]
+    async fn switched_off_the_analysis_neither_reads_nor_keeps() {
+        let fx = fixture(json!({})).await;
+        let view = fx.ready(&fx.alice, 4).await;
+        fx.settled(4).await;
+        let settings = &fx.app.state.settings;
+        let off = json!({"cache": {"enabled": 0}});
+        settings
+            .update(&fx.app.db, &off, fx.alice.user.id, Utc::now())
+            .await
+            .unwrap();
+
+        analyse_all(&fx, true).await;
+        assert_eq!(fx.site.hits(4), 2, "the analysis downloaded, not read");
+        for n in 1..=3 {
+            assert!(fx.entry(n).await.is_none(), "ep{n}");
+        }
+        let entry = fx.entry(4).await.unwrap();
+        assert_eq!(entry.id.to_string(), id_of(&view));
+        assert_eq!(entry.match_kind, CacheMatch::Pending);
+        assert_eq!(fx.dir.files("episodes").len(), 1);
+        assert!(analysis_files(&fx).is_empty());
+
+        let back = json!({"cache": {"enabled": null}});
+        settings
+            .update(&fx.app.db, &back, fx.alice.user.id, Utc::now())
+            .await
+            .unwrap();
+        fx.cache().resume();
+        eventually("the re-match", || async {
+            fx.entry(4)
+                .await
+                .filter(|e| e.match_kind != CacheMatch::Pending)
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -1435,6 +1644,24 @@ async fn eviction_expires_unused_entries() {
     assert!(exists(&app, &recent).await);
     // Expiry is not a deletion for space.
     assert_eq!(read_warning(&app.db).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn eviction_drains_while_off() {
+    let dir = TempDir::new();
+    let app = TestApp::with_cache_config(
+        &dir.0,
+        json!({"cache_low_space_gb": 0, "cache_enabled": false}),
+    )
+    .await;
+    assert!(!app.cache().enabled());
+    let (_, ids) = plain_episodes(&app, 2).await;
+    let now = Utc::now();
+    let old = ready_entry(&app, ids[0], 10, now - Duration::days(31)).await;
+    let recent = ready_entry(&app, ids[1], 10, now - Duration::days(1)).await;
+    app.cache().run_eviction(now).await;
+    assert!(!exists(&app, &old).await);
+    assert!(exists(&app, &recent).await);
 }
 
 #[tokio::test]

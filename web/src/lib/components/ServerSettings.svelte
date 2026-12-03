@@ -11,7 +11,7 @@
   } from '#lib/api.js';
   import { notify, notifyError } from '#lib/toast.svelte.js';
   import { formatDate } from '#lib/format.js';
-  import { cacheWarningText, formatSize, usageFraction } from '#lib/cacheLogic.js';
+  import { cacheSwitchPatch, cacheWarningText, formatSize, usageFraction } from '#lib/cacheLogic.js';
 
   let settings = $state<AdminSettings | null>(null);
   let cache = $state<AdminCache | null>(null);
@@ -86,7 +86,8 @@
   const groupPatch = (group: SettingsGroup, values: Record<string, number | null>): SettingsPatch =>
     group === 'analysis' ? { analysis: values } : { cache: values };
 
-  async function saveSettings(group: SettingsGroup, patch: SettingsPatch, done: string) {
+  /** Saves `patch`; true when the server took it. */
+  async function saveSettings(group: SettingsGroup, patch: SettingsPatch, done: string): Promise<boolean> {
     savingGroup = group;
     try {
       const r = await putAdminSettings(patch);
@@ -94,14 +95,25 @@
         applySettings(r.settings);
         notify(done);
         cache = await getAdminCache() ?? cache;
-      } else if (r.field) {
-        fieldErrors = { ...fieldErrors, [r.field]: r.error };
-      } else {
-        notifyError(r.error);
+        return true;
       }
+      if (r.field) fieldErrors = { ...fieldErrors, [r.field]: r.error };
+      else notifyError(r.error);
+      return false;
     } finally {
       savingGroup = null;
     }
+  }
+
+  // The cache switch: back to the configuration (null) when the choice matches it. A refused save puts
+  // the box back to the server's value.
+  async function toggleCache(input: HTMLInputElement, next: boolean) {
+    const s = settings;
+    const field = s?.cache.enabled;
+    if (!s || !field || savingGroup) { input.checked = !next; return; }
+    const ok = await saveSettings('cache', { cache: { enabled: cacheSwitchPatch(next, field.config) } },
+      next ? 'Episode cache on' : 'Episode cache off');
+    if (!ok) input.checked = settings?.cache.enabled?.value === 1;
   }
 
   function saveLimits(e: Event, group: SettingsGroup, names: string[]) {
@@ -237,6 +249,24 @@
           {:else if cache?.backend === 'off'}
             <p class="text-sm text-ink-2">The episode cache is off (RPODDER_CACHE_BACKEND). The web player plays from the publisher.</p>
           {:else if cache}
+            {@const cacheField = settings.cache.enabled}
+            {#if cacheField}
+              {@const on = cacheField.value === 1}
+              <label class="flex items-start gap-3 cursor-pointer">
+                <input type="checkbox" checked={on} disabled={savingGroup !== null}
+                  onchange={(e) => toggleCache(e.currentTarget, e.currentTarget.checked)}
+                  aria-describedby="cache-switch-hint" class="mt-1 w-4 h-4 cursor-pointer" />
+                <span>
+                  <span class="block font-semibold">Play episodes from this server</span>
+                  <span id="cache-switch-hint" class="block text-sm text-ink-2 mt-0.5">
+                    {#if on}The web player plays the publisher's file, unchanged, from this server's copy, so skip markers fit shows that insert different ads for each listener.
+                    {:else}The web player plays from the publisher, and the server stores no new episodes. Stored episodes are deleted after {cache.limits.retention_days} days without use; lower "Keep unused episodes" below to free the space sooner.{/if}
+                    {#if cacheField.source === 'admin'}<span class="whitespace-nowrap">Set here; configuration: {cacheField.config === 1 ? 'on' : 'off'}.</span>{/if}
+                  </span>
+                </span>
+              </label>
+            {/if}
+
             <div class="space-y-1.5">
               <p class="flex items-center gap-2 text-sm text-ink-2 min-w-0">
                 {#if cache.backend === 's3'}<Cloud class="w-4 h-4 shrink-0" aria-hidden="true" />{:else}<HardDrive class="w-4 h-4 shrink-0" aria-hidden="true" />{/if}

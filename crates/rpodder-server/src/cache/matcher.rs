@@ -46,6 +46,14 @@ impl EpisodeCache {
                 None
             }
         };
+        if !self.enabled() {
+            // Switched off: no file is read. `resume()` redoes the match.
+            if let Some(entry) = &current {
+                self.mark_pending(entry).await;
+            }
+            self.discard_local(job.local.as_deref()).await;
+            return;
+        }
         #[cfg(feature = "audio-analysis")]
         if let Some(entry) = &current {
             self.match_entry(entry, job.local.as_deref()).await;

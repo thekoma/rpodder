@@ -101,8 +101,6 @@ export function mediaDurationFor(elementDuration: number, playsEpisode: boolean,
 export interface MediaErrorState {
   /** The cache entry the element plays, or null for the publisher's file. */
   cacheId: string | null;
-  /** The entry already asked again after an error. */
-  retried: string | null;
   /** The cached file came from a restore after a reload. */
   restoredIdle: boolean;
   /** The listener wants it playing (Play was pressed, or it was playing). */
@@ -110,12 +108,34 @@ export interface MediaErrorState {
 }
 
 /**
- * What a media error does. `fail`: the error row, as without the cache. `recover`: ask the cache again,
- * once per entry. `publisher`: a restored file nobody played goes back to the publisher's file, paused,
- * so a reload never starts a download.
+ * What a media error does. `fail`: the error row, as without the cache. `recover`: ask the cache again
+ * (its answer decides, see `recoveryContinues`). `publisher`: a restored file nobody played goes back to
+ * the publisher's file, paused, so a reload never starts a download.
  */
 export function mediaErrorAction(s: MediaErrorState): 'fail' | 'recover' | 'publisher' {
   if (s.cacheId === null) return 'fail';
   if (s.restoredIdle && !s.wantPlay) return 'publisher';
-  return s.retried === s.cacheId ? 'fail' : 'recover';
+  return 'recover';
+}
+
+/**
+ * After a media error on the cached file, whether the cache's answer keeps the episode going: the
+ * publisher's file when the cache was switched off (`off`), or the cache's file again (`ready`,
+ * `preparing`) unless it is the entry `failed`, which already failed after a recovery (null on the
+ * first recovery). So each entry is asked again once, and an `off` answer always reaches the publisher.
+ */
+export function recoveryContinues(view: { state: string; id?: string } | null | undefined, failed: string | null): boolean {
+  if (!view) return false;
+  if (view.state === 'off') return true;
+  if (view.state !== 'ready' && view.state !== 'preparing') return false;
+  return failed === null || view.id !== failed;
+}
+
+/**
+ * The value to send for the cache switch: null (back to the configuration) when `on` is the configured
+ * value, else 1 or 0. Switching back leaves no override behind.
+ */
+export function cacheSwitchPatch(on: boolean, config: number): number | null {
+  if (on === (config === 1)) return null;
+  return on ? 1 : 0;
 }

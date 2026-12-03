@@ -127,6 +127,7 @@ An optional shared cache of episode files for the web player. See [Episode cache
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RPODDER_CACHE_BACKEND` | `off` | `off`, `disk` or `s3` |
+| `RPODDER_CACHE_ENABLED` | `true` | With a backend set: play episodes from the cache and keep new ones. `false`: nothing is read from or stored in the cache, and stored episodes are deleted as they expire. Editable in **Settings → Server** |
 | `RPODDER_CACHE_DIR` | `./data/cache` (`/app/data/cache` in the Docker image) | Disk backend: cached files under `episodes/`. Both backends: `tmp/` for downloads in progress |
 | `RPODDER_CACHE_S3_ENDPOINT` | | S3 endpoint, path-style, for example `https://s3.example.com`. The browser loads presigned URLs from it, so it must be reachable from the browser |
 | `RPODDER_CACHE_S3_BUCKET` | | Bucket name |

@@ -99,11 +99,11 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
 | GET | `/api/2/me/segments?podcast={url}&episode={url}` | Segments and analysis status for one episode (authenticated). Optional `duration_ms`, `copy_url` and `copy_bytes` ask for the segments moved onto the client's own copy of the file; the response names the `podcast_id` |
 | POST | `/api/2/me/cache` | Prepare the shared cache entry of an episode: `{"podcast": "…", "episode": "…"}` → `200` ready/off/failed view, `202` preparing; `400`, `404`, `429`, `503` (authenticated) |
 | GET | `/api/2/me/cache?podcast={url}&episode={url}` | Look up the entry without starting a download (`ready`, `preparing`, `failed`, `off`, `none`) |
-| GET | `/api/2/me/cache/{id}` | The entry's view; ready entries return a playable `url` (a presigned S3 link carries `expires_at`) |
+| GET | `/api/2/me/cache/{id}` | The entry's view; ready entries return a playable `url` (a presigned S3 link carries `expires_at`); `{"state":"off"}` when the cache is off |
 | GET | `/api/2/me/cache/{id}/audio` | Disk backend: the cached file, with Range |
 | GET | `/api/2/me/segments?…&cache={id}` | Segments for the cached file; the response has `cache_entry: true` when the id was used |
 | GET | `/api/admin/settings` | Admin: analysis and cache limits with their source, range and default |
-| PUT | `/api/admin/settings` | Admin: change limits, `{"analysis": {"daily_mb": 4096}, "cache": {"max_gb": 40}}`; `null` resets one to the configuration value |
+| PUT | `/api/admin/settings` | Admin: change limits, `{"analysis": {"daily_mb": 4096}, "cache": {"max_gb": 40}}`, or switch the cache off with `{"cache": {"enabled": 0}}`; `null` resets one to the configuration value |
 | GET | `/api/admin/cache` | Admin: cache backend, usage, limits and the last cleanup warning |
 | POST | `/api/2/me/skips` | Count segments the player skipped: `{"podcast": "…", "episode": "…", "skipped": [{"kind": "ad\|intro\|outro", "seconds": n}]}` (1 to 3 kinds) → `204` (authenticated; `400`, `404`). Counters per user, podcast, UTC day and kind |
 | GET | `/api/2/me/listening?period=30d\|year\|all` | Your listening stats: audio hours from your synced play actions, ad and intro/outro time skipped in the browser, buckets by day, month or year, and one row per podcast (authenticated; `period` defaults to `year`, others → `400`) |

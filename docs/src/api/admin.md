@@ -176,7 +176,7 @@ GET /api/admin/settings
 }
 ```
 
-Every editable setting appears, only some are shown above. `analysis` has `backfill_episodes`, `episodes_per_podcast`, `daily_mb`, `user_daily_mb`, `max_rate_kb` and `max_episode_mb`; `cache` has `retention_days`, `max_gb` and `low_space_gb`. Values are in the unit of their name. `value` is what is in effect, `config` what the environment or config file says, and `source` is `admin` when a value was saved here and `config` otherwise. `-1` and `0` are shown as stored (for `daily_mb` they mean no cap). `fixed` lists settings that can only be changed through the configuration.
+Every editable setting appears, only some are shown above. `analysis` has `backfill_episodes`, `episodes_per_podcast`, `daily_mb`, `user_daily_mb`, `max_rate_kb` and `max_episode_mb`; `cache` has `retention_days`, `max_gb`, `low_space_gb` and `enabled` (the cache switch: `1` on, `0` off). Values are in the unit of their name. `value` is what is in effect, `config` what the environment or config file says, and `source` is `admin` when a value was saved here and `config` otherwise. `-1` and `0` are shown as stored (for `daily_mb` they mean no cap). `fixed` lists settings that can only be changed through the configuration.
 
 ### Change
 

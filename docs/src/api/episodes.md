@@ -383,7 +383,7 @@ Looks up the entry without starting a download. Both parameters are required (`4
 GET /api/2/me/cache/{id}
 ```
 
-Returns the entry's current view (`ready`, `preparing` or `failed`). A ready entry counts as used; a stalled `preparing` entry is queued again, and if the queue is full it becomes `failed` with `busy`. A malformed or unknown id, an entry the user may not use, and a server with the cache off all give `404`.
+Returns the entry's current view (`ready`, `preparing` or `failed`). A ready entry counts as used; a stalled `preparing` entry is queued again, and if the queue is full it becomes `failed` with `busy`. A malformed or unknown id and an entry the user may not use give `404`. When the cache is off (no backend, or switched off in Settings → Server) the answer is `{"state": "off"}` for any id, so a player waiting on a download moves to the publisher.
 
 **Views**:
 
@@ -399,8 +399,8 @@ Returns the entry's current view (`ready`, `preparing` or `failed`). A ready ent
 |-------|---------|
 | `ready` | `url` plays the file: a path on this server (disk backend) or a presigned S3 link, in which case `expires_at` is when it stops working (6 hours) and `GET /api/2/me/cache/{id}` returns a fresh one. `match` is `identical` (the same as the analysed copy), `aligned` (differs, aligned to it), `unmatched` (couldn't be aligned) or `pending` (not compared yet) |
 | `preparing` | Being downloaded. `received` is 0 while it waits in the queue; `total` is `null` when the publisher doesn't say |
-| `failed` | `error` is `too_large`, `download`, `store` or `busy`. A later `POST` starts the download again |
-| `off` | The cache is off or misconfigured, or this episode isn't cached (not analysable, or not from a feed read) |
+| `failed` | `error` is `too_large`, `download`, `store`, `busy` or `off` (the cache was switched off during the download). A later `POST` starts the download again |
+| `off` | The cache is off, misconfigured or switched off in Settings → Server, or this episode isn't cached (not analysable, or not from a feed read) |
 | `none` | Only for the `GET` lookup: no entry yet |
 
 Views never contain the publisher's address or who started the download.
@@ -420,7 +420,7 @@ Views never contain the publisher's address or who started the download.
 GET /api/2/me/cache/{id}/audio
 ```
 
-Disk backend only (`404` with S3, where the player uses the presigned `url`): the file itself, after the same access check. Range requests answer `206`; `Accept-Ranges: bytes` is always sent. `Content-Type` is the entry's type, `Content-Disposition` is `inline`, `Cache-Control` is `private, max-age=0`, and `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox` are set. Anonymous requests get `401`; a malformed id, no access, an entry that isn't ready and a missing file give `404`.
+Disk backend only (`404` with S3, where the player uses the presigned `url`): the file itself, after the same access check. Range requests answer `206`; `Accept-Ranges: bytes` is always sent. `Content-Type` is the entry's type, `Content-Disposition` is `inline`, `Cache-Control` is `private, max-age=0`, and `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox` are set. Anonymous requests get `401`; the cache off, a malformed id, no access, an entry that isn't ready and a missing file give `404`.
 
 **Segments for a cached file.** `GET /api/2/me/segments` accepts an optional `cache={id}`. When the entry is ready and belongs to the episode, the response describes the cached file: segments are moved onto it, `analysed_duration_ms` is the file's duration, `copy.status` is `matched`, `pending` (no segments yet, poll again) or `unavailable` (`not_aligned`), and the response has `"cache_entry": true`. In any other case (unknown or foreign id, entry not ready) the id is ignored and the response is the usual one without `cache_entry`.
 

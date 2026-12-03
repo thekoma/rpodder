@@ -84,7 +84,10 @@ async fn settings_config_then_admin_override_then_reset() {
             "user_daily_mb"
         ]
     );
-    assert_eq!(names("cache"), ["low_space_gb", "max_gb", "retention_days"]);
+    assert_eq!(
+        names("cache"),
+        ["enabled", "low_space_gb", "max_gb", "retention_days"]
+    );
     assert_eq!(body["fixed"]["analysis_workers"], 1);
     assert_eq!(body["fixed"]["analysis_start_delay_max_minutes"], 60);
     assert_eq!(body["fixed"]["cache_backend"], "off");
@@ -249,6 +252,35 @@ async fn settings_require_an_admin() {
     assert_eq!(app.get("", URI).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(put_json(&app, "", patch).await.0, StatusCode::UNAUTHORIZED);
     assert!(rows(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn cache_switch_setting() {
+    let app = TestApp::new().await;
+    let root = admin(&app, "root").await;
+    let (status, body) = app.get(&root.cookie, URI).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["cache"]["enabled"],
+        json!({"value": 1, "config": 1, "source": "config", "min": 0, "max": 1})
+    );
+
+    let (status, body) = put_json(&app, &root.cookie, json!({"cache": {"enabled": 0}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cache"]["enabled"]["source"], "admin");
+    assert_eq!(body["cache"]["enabled"]["value"], 0);
+    assert!(!app.state.settings.cache().enabled);
+
+    let (status, body) = put_json(&app, &root.cookie, json!({"cache": {"enabled": 2}})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["field"], "cache.enabled");
+
+    let alice = app.create_user("alice").await;
+    let patch = json!({"cache": {"enabled": 1}});
+    assert_eq!(
+        put_json(&app, &alice.cookie, patch).await.0,
+        StatusCode::FORBIDDEN
+    );
 }
 
 /// A PUT of `daily_mb` changes the cap the worker's next claim checks.

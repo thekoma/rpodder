@@ -748,7 +748,7 @@ pub async fn me(
         "email": u.email,
         "is_admin": u.is_admin,
         "is_active": u.is_active,
-        "episode_cache": state.cache.is_some(),
+        "episode_cache": state.cache_on().is_some(),
     }))
 }
 

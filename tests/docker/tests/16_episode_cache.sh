@@ -167,3 +167,23 @@ assert_json "settings: null restores the configuration" \
   "$(http_body "${RPODDER_URL}/api/admin/settings" -u "$AUTH_HEADER")" '.cache.retention_days.source' "config"
 
 curl -s -o /dev/null -X DELETE "${RPODDER_URL}/api/admin/users/${CACHE_USER2}" -u "$AUTH_HEADER"
+
+# --- 8. The cache switch: off answers off and keeps the files, null turns it back on ---
+# No `return` between the two PUTs: `fail` only counts, so the restore always runs and the
+# scripts after this one find the cache on.
+cache_switch() { # value
+  curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' \
+    -u "$AUTH_HEADER" "${RPODDER_URL}/api/admin/settings" -d "{\"cache\":{\"enabled\":$1}}"
+}
+assert_status "switch: PUT enabled 0" "200" "$(cache_switch 0)"
+assert_json "switch: /me says no episode cache" \
+  "$(http_body "${RPODDER_URL}/api/2/me" -u "$AUTH_HEADER")" '.episode_cache' "false"
+assert_json "switch: POST answers off" "$(cache_post "$CACHE_FEED" "$EP1" -u "$AUTH_HEADER")" '.state' "off"
+assert_status "switch: the cached file is 404" "404" \
+  "$(http_status "${RPODDER_URL}${ENTRY_URL}" -u "$AUTH_HEADER" -H 'Range: bytes=0-99')"
+assert_json "switch: stored episodes stay until they expire" \
+  "$(http_body "${RPODDER_URL}/api/admin/cache" -u "$AUTH_HEADER")" '.entries >= 1' "true"
+assert_status "switch: PUT enabled null" "200" "$(cache_switch null)"
+body=$(cache_post "$CACHE_FEED" "$EP1" -u "$AUTH_HEADER")
+assert_json "switch: back on, POST is ready again" "$body" '.state' "ready"
+assert_json "switch: back on, the same entry" "$body" '.id' "$ENTRY_ID"

@@ -295,13 +295,32 @@ impl EpisodeCache {
         Ok(cache)
     }
 
-    /// Re-enqueue `preparing` rows (one that does not fit is `failed: busy`)
-    /// and send ready `pending` rows to the matcher, behind its bound.
+    /// The instance switch (`cache.enabled`), read live.
+    pub fn enabled(&self) -> bool {
+        self.settings.cache().enabled
+    }
+
+    /// Startup: re-enqueue `preparing` rows, then, when the switch is on,
+    /// send ready `pending` rows to the matcher.
     async fn sweep(self: &Arc<Self>) {
-        let db = &*self.db;
-        match with_repo!(db, |repo| EpisodeCacheRepo::preparing_entries(&repo).await) {
+        self.requeue_preparing().await;
+        if self.enabled() {
+            self.send_pending_matches();
+        }
+    }
+
+    /// Re-enqueue `preparing` rows: one that does not fit is `failed: busy`,
+    /// and with the switch off each one is `failed: off`.
+    async fn requeue_preparing(&self) {
+        match with_repo!(&*self.db, |repo| EpisodeCacheRepo::preparing_entries(&repo)
+            .await)
+        {
             Ok(rows) => {
                 for entry in rows {
+                    if !self.enabled() {
+                        self.fail(entry.id, &entry.storage_key, "off").await;
+                        continue;
+                    }
                     if self.enqueue(entry.id).is_err() {
                         self.fail(entry.id, &entry.storage_key, "busy").await;
                     }
@@ -309,17 +328,63 @@ impl EpisodeCache {
             }
             Err(e) => warn!(error = %e, "cache: cannot list preparing entries"),
         }
-        match with_repo!(db, |repo| EpisodeCacheRepo::pending_matches(&repo).await) {
-            Ok(rows) if !rows.is_empty() => {
-                let cache = self.clone();
-                tokio::spawn(async move {
+    }
+
+    /// Send ready `pending` rows to the matcher, behind its bound, from a
+    /// spawned task, so the caller never waits.
+    fn send_pending_matches(self: &Arc<Self>) {
+        let cache = self.clone();
+        tokio::spawn(async move {
+            match with_repo!(&*cache.db, |repo| EpisodeCacheRepo::pending_matches(&repo)
+                .await)
+            {
+                Ok(rows) => {
                     for entry in rows {
                         cache.send_match(entry.id, entry.storage_key, None).await;
                     }
-                });
+                }
+                Err(e) => warn!(error = %e, "cache: cannot list pending matches"),
             }
+        });
+    }
+
+    /// After the switch went from off to on: re-send ready `pending` matches.
+    /// It skips `preparing` rows, because the downloads left while off already
+    /// ended `failed: off` and a live one must not be enqueued twice.
+    pub fn resume(self: &Arc<Self>) {
+        self.send_pending_matches();
+    }
+
+    /// A ready entry whose match can't be (re)done while the switch is off:
+    /// marked `pending` (DB only, no file read) so that `resume()` re-matches
+    /// it. Same SQL as the matcher's own writes.
+    pub(crate) async fn mark_pending(&self, entry: &CacheEntry) {
+        let written = with_repo!(&*self.db, |repo| {
+            EpisodeCacheRepo::entry_matched(
+                &repo,
+                entry.id,
+                &entry.storage_key,
+                CacheMatch::Pending,
+                entry.duration_ms,
+                None,
+            )
+            .await
+        });
+        if let Err(e) = written {
+            warn!(entry_id = %entry.id, error = %e, "cache: cannot mark the entry for a new match");
+        }
+    }
+
+    /// While off, a download-sourced analysis of `episode_id` ended: its ready
+    /// entry, if any, is marked `pending`, so `resume()` re-matches it against
+    /// the new analysis.
+    pub async fn mark_episode_pending(&self, episode_id: Uuid) {
+        match with_repo!(&*self.db, |repo| {
+            EpisodeCacheRepo::entry_for_episode(&repo, episode_id).await
+        }) {
+            Ok(Some(entry)) if entry.state == CacheState::Ready => self.mark_pending(&entry).await,
             Ok(_) => {}
-            Err(e) => warn!(error = %e, "cache: cannot list pending matches"),
+            Err(e) => warn!(%episode_id, error = %e, "cache: entry lookup failed"),
         }
     }
 

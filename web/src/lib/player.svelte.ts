@@ -7,7 +7,7 @@ import {
 } from './api';
 import { auth, isAuthError, onSessionEnd, sessionExpired } from './auth.svelte';
 import {
-  CACHE_GIVE_UP_MS, CACHE_HEARTBEAT_MS, SILENT_MP3, mediaDurationFor, mediaErrorAction, needsRefresh, nextPollMs,
+  CACHE_GIVE_UP_MS, CACHE_HEARTBEAT_MS, SILENT_MP3, mediaDurationFor, mediaErrorAction, needsRefresh, nextPollMs, recoveryContinues,
 } from './cacheLogic';
 import { localGet, localSet, podcastPositions } from './positions';
 import {
@@ -147,7 +147,8 @@ class Player {
   #cacheGen = 0;
   #cachePollTimer: ReturnType<typeof setTimeout> | null = null;
   #heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-  // The entry re-prepared after a media error in this load: a second error shows the error row.
+  // The entry re-prepared after a media error in this load: a second error of it shows the error row,
+  // unless the cache answers `off`.
   #mediaRetried: string | null = null;
   // A restore loaded the publisher's file: the first Play asks the cache instead.
   #cacheOnPlay = false;
@@ -266,10 +267,11 @@ class Player {
     });
     a.addEventListener('error', () => {
       if (!current()) return;
-      // A cached file that fails (gone from the store, an expired URL) is asked for again, once;
-      // a restored one nobody played yet goes back to the publisher's file, so a reload never downloads.
+      // A cached file that fails (gone from the store, an expired URL, the cache switched off) asks the
+      // cache again, and its answer decides (#prepare); a restored one nobody played yet goes back to the
+      // publisher's file, so a reload never downloads.
       const action = mediaErrorAction({
-        cacheId: this.#cacheId, retried: this.#mediaRetried, restoredIdle: this.#restoredIdle, wantPlay: this.#wantPlay,
+        cacheId: this.#cacheId, restoredIdle: this.#restoredIdle, wantPlay: this.#wantPlay,
       });
       if (action === 'recover') this.#recoverCached();
       else if (action === 'publisher') this.#restoredToPublisher();
@@ -1131,12 +1133,13 @@ class Player {
     void this.#refreshAnalysis(this.#analysisGen, ep, true);
   }
 
-  // Asks for the episode's entry (POST). After a media error (`recovering`) only a ready or
-  // preparing answer helps; anything else is the error row.
-  async #prepare(cg: number, ep: PlayerEpisode, recovering: boolean): Promise<void> {
+  // Asks for the episode's entry (POST). After a media error (`recovering`) only an off answer, or a
+  // ready or preparing answer for an entry that has not already failed after a recovery (`failed`),
+  // helps; anything else is the error row.
+  async #prepare(cg: number, ep: PlayerEpisode, recovering: boolean, failed: string | null = null): Promise<void> {
     const view = await prepareCached(ep.podcastUrl, ep.url);
     if (this.#cacheStale(cg)) return;
-    if (recovering && view?.state !== 'ready' && view?.state !== 'preparing') {
+    if (recovering && !recoveryContinues(view, failed)) {
       this.loading = false;
       this.#failLoad();
       return;
@@ -1304,6 +1307,8 @@ class Player {
     if (settled) this.#saveLocal();
     void this.#endSegment();
     this.#stopTimers();
+    // The second failure of one entry: only an `off` answer still plays on (recoveryContinues).
+    const failed = this.#mediaRetried === id ? id : null;
     this.#mediaRetried = id;
     this.#ready = false;
     this.#positioning = true;
@@ -1312,7 +1317,7 @@ class Player {
     this.#wantPlay = resume;
     this.playing = resume;
     this.#startAt(at);
-    void this.#prepare(this.#cacheGen, ep, true);
+    void this.#prepare(this.#cacheGen, ep, true, failed);
   }
 
   // A media error on a restored cached file nobody played: the publisher's file, still paused, at the

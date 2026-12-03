@@ -397,7 +397,8 @@ impl Worker {
 
     /// The job's audio: a ready cache entry when there is one (no download,
     /// no bytes accounted), else the worker's own download, kept for the
-    /// cache when it is on. A cached file that can't be read or decoded
+    /// cache when it is on. With the cache switched off, neither: the audio is
+    /// downloaded and decoded in memory. A cached file that can't be read or decoded
     /// falls back to the download, so one bad entry never blocks the
     /// episode's analysis.
     async fn input(
@@ -407,7 +408,8 @@ impl Worker {
         clock: &Clock,
     ) -> Result<Input, AppError> {
         let ext = url_extension(&target.url);
-        if let Some(cache) = &self.cache {
+        let cache = self.cache.as_ref().filter(|c| c.enabled());
+        if let Some(cache) = cache {
             let tmp = cache.analysis_tmp(Uuid::now_v7());
             if let Some((entry, path)) = cache.analysis_input(target.episode_id, &tmp).await {
                 // A read-back (S3) is ours to remove; the stored file is not.
@@ -433,10 +435,7 @@ impl Worker {
                 }
             }
         }
-        let keep = self
-            .cache
-            .as_ref()
-            .map(|cache| cache.analysis_tmp(Uuid::now_v7()));
+        let keep = cache.map(|cache| cache.analysis_tmp(Uuid::now_v7()));
         let downloaded = download_and_fingerprint(
             &self.fetcher,
             &self.thread,
@@ -489,6 +488,12 @@ impl Worker {
         match source {
             Source::Entry(entry_id, key) => {
                 cache.analysed_from(entry_id, &key, duration_ms).await;
+            }
+            // Switched off since the job started: nothing is stored or
+            // read; the kept file, if any, goes with its `TempFile`, and the
+            // entry is re-matched against this analysis on `resume()`.
+            Source::Download { .. } if !cache.enabled() => {
+                cache.mark_episode_pending(target.episode_id).await;
             }
             Source::Download {
                 mut kept,

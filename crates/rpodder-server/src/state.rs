@@ -20,3 +20,10 @@ pub struct AppState {
     /// The configured backend and its problem, for the admin card.
     pub cache_status: CacheStatus,
 }
+
+impl AppState {
+    /// The episode cache when it exists and its switch is on.
+    pub fn cache_on(&self) -> Option<Arc<EpisodeCache>> {
+        self.cache.clone().filter(|c| c.enabled())
+    }
+}

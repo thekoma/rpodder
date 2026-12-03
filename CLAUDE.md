@@ -161,6 +161,7 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_ANALYSIS_MAX_EPISODE_MB` | `512` | Abort an episode download above this size |
 | `RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES` | `60` | Background analysis starts 10 s plus a random 0..N minutes after startup |
 | `RPODDER_CACHE_BACKEND` | `off` | Shared episode cache: `off`, `disk` or `s3` |
+| `RPODDER_CACHE_ENABLED` | `true` | Episode cache switch: off reads and stores nothing, and eviction drains it; editable in Settings → Server |
 | `RPODDER_CACHE_DIR` | `./data/cache` | Disk backend: cached files; both backends: temporary downloads |
 | `RPODDER_CACHE_S3_ENDPOINT` | | S3 endpoint, path-style (e.g. `https://s3.example.com`); the browser loads presigned URLs from it |
 | `RPODDER_CACHE_S3_BUCKET` | | S3 bucket |
@@ -170,7 +171,7 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_CACHE_MAX_GB` | `20` | Cache size cap in GiB (1-100000); editable in Settings → Server |
 | `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend: keep this much free space in GiB, `0` = off; editable in Settings → Server |
 
-The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`) and the three cache limits can be overridden in Settings → Server (admins only; /admin links there); the env var is the default and a row in `instance_settings` overrides it.
+The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`), the three cache limits and the cache switch can be overridden in Settings → Server (admins only; /admin links there); the env var is the default and a row in `instance_settings` overrides it.
 
 ## Gotchas / Known Issues
 

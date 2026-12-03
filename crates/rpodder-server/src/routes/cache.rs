@@ -147,15 +147,16 @@ fn respond(status: StatusCode, cache: &EpisodeCache, entry: &CacheEntry) -> Resp
     }
 }
 
-/// The cache, when it is on and the episode may go through it: from a feed
-/// read and analysable audio (by its primary URL, else `episode_url`).
+/// The cache, when it exists, its switch is on, and the episode may go
+/// through it: from a feed read and analysable audio (by its primary URL,
+/// else `episode_url`).
 async fn usable(
     state: &AppState,
     podcast: &Podcast,
     episode: &Episode,
     episode_url: &str,
 ) -> Result<Option<Arc<EpisodeCache>>, StatusCode> {
-    let Some(cache) = state.cache.clone() else {
+    let Some(cache) = state.cache_on() else {
         return Ok(None);
     };
     if !analysis::from_feed(podcast, episode) {
@@ -194,7 +195,8 @@ async fn enqueue(state: &AppState, cache: &EpisodeCache, entry: &CacheEntry) -> 
 
 /// POST /api/2/me/cache `{"podcast": "<feed URL>", "episode": "<episode URL>"}`:
 /// the episode's entry, starting its download when there is none (or its
-/// file is gone). 200 ready, 202 preparing, 200 `{"state":"off"}`, 404, 429
+/// file is gone). 200 ready, 202 preparing, 200 `{"state":"off"}` (no
+/// backend, or the switch is off), 404, 429
 /// (two downloads of this user in progress), 503 (queue full).
 pub async fn prepare(
     State(state): State<AppState>,
@@ -322,15 +324,15 @@ pub async fn lookup(
     respond(StatusCode::OK, &cache, &entry)
 }
 
-/// The entry `id` names, when the caller may play its episode. A malformed,
-/// unknown or orphaned id, or a private feed the caller doesn't subscribe
-/// to: 404 (the entry stays for other subscribers).
+/// The entry `id` names, when the caller may play its episode. No backend,
+/// the switch off, a malformed, unknown or orphaned id, or a private feed the
+/// caller doesn't subscribe to: 404 (the entry stays for other subscribers).
 async fn accessible(
     state: &AppState,
     user_id: Uuid,
     id: &str,
 ) -> Result<(Arc<EpisodeCache>, CacheEntry), StatusCode> {
-    let cache = state.cache.clone().ok_or(StatusCode::NOT_FOUND)?;
+    let cache = state.cache_on().ok_or(StatusCode::NOT_FOUND)?;
     let id = Uuid::parse_str(id).map_err(|_| StatusCode::NOT_FOUND)?;
     let entry = with_repo!(state, |repo| EpisodeCacheRepo::entry_by_id(&repo, id).await)
         .map_err(internal_status)?
@@ -342,12 +344,16 @@ async fn accessible(
 
 /// GET /api/2/me/cache/{id}: the entry's view. A ready entry is touched (and
 /// gets a fresh presigned URL on S3); a `preparing` one without a job is
-/// queued again.
+/// queued again. No backend, or the switch off: `{"state":"off"}`, before
+/// any id check, so a polling player moves to the publisher.
 pub async fn by_id(
     State(state): State<AppState>,
     Extension(auth_user): Extension<AuthUser>,
     Path(id): Path<String>,
 ) -> Response {
+    if state.cache_on().is_none() {
+        return off();
+    }
     let (cache, mut entry) = match accessible(&state, auth_user.0.id, &id).await {
         Ok(found) => found,
         Err(status) => return from_status(status),

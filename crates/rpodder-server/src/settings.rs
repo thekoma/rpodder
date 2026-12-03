@@ -147,8 +147,16 @@ static LOW_SPACE_GB: Setting = Setting {
     set: |c, v| c.cache_low_space_gb = to_u64(v),
 };
 
+static CACHE_ENABLED: Setting = Setting {
+    key: "cache.enabled",
+    min: 0,
+    max: 1,
+    get: |c| i64::from(c.cache_enabled),
+    set: |c, v| c.cache_enabled = v == 1,
+};
+
 /// Every editable setting, in the order the admin API lists them.
-pub static SETTINGS: [&Setting; 9] = [
+pub static SETTINGS: [&Setting; 10] = [
     &BACKFILL_EPISODES,
     &EPISODES_PER_PODCAST,
     &DAILY_MB,
@@ -158,6 +166,7 @@ pub static SETTINGS: [&Setting; 9] = [
     &RETENTION_DAYS,
     &MAX_GB,
     &LOW_SPACE_GB,
+    &CACHE_ENABLED,
 ];
 
 fn find(key: &str) -> Option<&'static Setting> {
@@ -171,6 +180,8 @@ pub struct CacheLimits {
     pub max_bytes: i64,
     /// Disk only; 0 = off.
     pub low_space_bytes: i64,
+    /// The instance switch: off stops every read and store, not eviction.
+    pub enabled: bool,
 }
 
 /// Configuration values outside the range are clamped to it.
@@ -180,6 +191,7 @@ impl From<&AppConfig> for CacheLimits {
             retention_days: RETENTION_DAYS.clamped(cfg),
             max_bytes: MAX_GB.clamped(cfg).saturating_mul(GIB),
             low_space_bytes: LOW_SPACE_GB.clamped(cfg).saturating_mul(GIB),
+            enabled: CACHE_ENABLED.clamped(cfg) == 1,
         }
     }
 }
@@ -437,8 +449,34 @@ mod tests {
                 retention_days: 30,
                 max_bytes: 20 * GIB,
                 low_space_bytes: 2 * GIB,
+                enabled: true,
             }
         );
+        assert_eq!(e.values["cache.enabled"], 1);
+    }
+
+    #[test]
+    fn cache_enabled_follows_config_and_rows() {
+        let off = effective(&config(json!({"cache_enabled": false})), &[]);
+        assert!(!off.cache.enabled);
+        assert_eq!(off.values["cache.enabled"], 0);
+
+        let row = effective(&config(json!({})), &rows(&[("cache.enabled", "0")]));
+        assert!(!row.cache.enabled);
+        assert!(row.overridden.contains("cache.enabled"));
+
+        let bad = effective(&config(json!({})), &rows(&[("cache.enabled", "2")]));
+        assert!(bad.cache.enabled);
+        assert!(bad.overridden.is_empty());
+    }
+
+    #[test]
+    fn validate_cache_enabled() {
+        let err = validate(&json!({"cache": {"enabled": 2}})).unwrap_err();
+        assert_eq!(err.field, Some("cache.enabled".into()));
+        for value in [json!(0), json!(1), json!(null)] {
+            assert!(validate(&json!({"cache": {"enabled": value}})).is_ok());
+        }
     }
 
     #[test]

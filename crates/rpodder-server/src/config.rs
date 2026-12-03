@@ -155,6 +155,11 @@ pub struct AppConfig {
     /// Overridable from the admin page.
     #[serde(default = "default_cache_low_space_gb")]
     pub cache_low_space_gb: u64,
+    /// Instance switch for the episode cache (default: true). Off: nothing is
+    /// read from or stored in the cache, and eviction drains it. Overridable
+    /// from Settings → Server.
+    #[serde(default = "default_true")]
+    pub cache_enabled: bool,
 }
 
 fn default_database_url() -> String {

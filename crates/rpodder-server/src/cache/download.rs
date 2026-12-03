@@ -64,6 +64,11 @@ impl EpisodeCache {
                 return;
             }
         };
+        if !self.enabled() {
+            // Switched off since the claim: nothing is fetched or stored.
+            self.fail(entry_id, &entry.storage_key, "off").await;
+            return;
+        }
         let key = entry.storage_key.clone();
         let pair = (entry_id, key.clone());
         if !lock(&self.running).insert(pair.clone()) {
@@ -108,7 +113,12 @@ impl EpisodeCache {
             }
         };
 
-        // 4. Still wanted?
+        // 4. Still wanted? Switched off during the transfer: thrown away.
+        if !self.enabled() {
+            remove(&tmp).await;
+            self.fail(entry_id, &key, "off").await;
+            return;
+        }
         if !self.still_preparing(entry_id, &key).await {
             remove(&tmp).await;
             return;
