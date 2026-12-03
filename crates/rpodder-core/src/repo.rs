@@ -664,6 +664,23 @@ pub trait SegmentRepo: Send + Sync {
         &self,
         episode_ids: &[Uuid],
     ) -> impl std::future::Future<Output = Result<HashMap<Uuid, i64>>> + Send;
+    /// The podcast's cut totals for `user_id` (see `PodcastCuts`): episodes
+    /// from a feed read, the ones analysed (job `done`), and the ads, intros
+    /// and outros found in those, leaving out the user's reports and
+    /// suppressed segments.
+    fn podcast_cuts(
+        &self,
+        podcast_id: Uuid,
+        user_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<PodcastCuts>> + Send;
+    /// Every stored segment of the given episodes, whatever their job status,
+    /// with the job's analysed duration and the user's report flags; ordered
+    /// by episode id, start, end, segment id. Empty input: no query.
+    fn cut_rows(
+        &self,
+        episode_ids: &[Uuid],
+        user_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Vec<CutRow>>> + Send;
     /// Retained fingerprints of the podcast (the learning gate).
     fn analysed_count(
         &self,

@@ -175,6 +175,7 @@ A value that doesn't parse or is out of range is ignored; it never causes a `400
 | `analysed_duration_ms` | Duration of the file that was analysed, or `null`. Compare it with the duration of the copy you play: if it differs by more than a couple of seconds, the positions don't apply |
 | `algo_version` | Version of the analysis method that produced the segments, or `null` |
 | `segments` | Always returned, whatever the status. `kind` is `intro`, `outro`, `ad` or `unknown`; `confidence` is between 0 and 1. `reported_by_me` is `true` when you reported the segment as wrong; `suppressed` is `true` when 2 users or an admin reported it, and then no client should skip it (see [Reporting a segment](#reporting-a-segment)). `reportable` is `false` for an ad found only in the copy the client plays: it can't be reported (the report endpoint answers `404` for its id) |
+| `podcast_id` | The podcast's id; absent when analysis is off. Per-podcast skip preferences are stored under `rpodder_skip_ads:<podcast_id>` and `rpodder_skip_jingles:<podcast_id>` in the account settings; a missing key means the account setting applies |
 | `copy` | `null`, or the state of the copy the client asked about: `{"status": "matched" \| "pending" \| "unavailable", "reason": …}` (see below). Always `null` when the request has no `duration_ms` |
 
 **Statuses**:

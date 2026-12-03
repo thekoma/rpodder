@@ -1249,6 +1249,93 @@ impl repo::SegmentRepo for SqliteRepo {
             .collect()
     }
 
+    async fn podcast_cuts(&self, podcast_id: Uuid, user_id: Uuid) -> Result<PodcastCuts> {
+        let from_feed = crate::FROM_FEED_SQL;
+        let podcast = uuid_str(&podcast_id);
+        let counts_sql = format!(
+            "SELECT
+               (SELECT COUNT(*) FROM episodes e WHERE e.podcast_id = ? AND {from_feed}),
+               (SELECT COUNT(*) FROM analysis_jobs j JOIN episodes e ON e.id = j.episode_id
+                 WHERE j.podcast_id = ? AND j.status = 'done' AND {from_feed}),
+               (SELECT COALESCE(SUM(j.analysed_duration_ms), 0)
+                  FROM analysis_jobs j JOIN episodes e ON e.id = j.episode_id
+                 WHERE j.podcast_id = ? AND j.status = 'done' AND {from_feed})"
+        );
+        let counts: (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(counts_sql))
+            .bind(&podcast)
+            .bind(&podcast)
+            .bind(&podcast)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(sq_err)?;
+        let kinds_sql = format!(
+            "SELECT s.kind, COUNT(*), COALESCE(SUM(s.end_ms - s.start_ms), 0)
+               FROM episode_segments s
+               JOIN analysis_jobs j ON j.episode_id = s.episode_id
+               JOIN episodes e ON e.id = s.episode_id
+              WHERE j.podcast_id = ? AND j.status = 'done' AND {from_feed}
+                AND NOT EXISTS (SELECT 1 FROM segment_reports r
+                                WHERE r.segment_id = s.id AND r.user_id = ?)
+                AND NOT {suppressed}
+              GROUP BY s.kind",
+            suppressed = suppressed_sql!()
+        );
+        let kinds: Vec<(String, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(kinds_sql))
+            .bind(&podcast)
+            .bind(uuid_str(&user_id))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(sq_err)?;
+        Ok(crate::tally_cuts(counts, kinds))
+    }
+
+    async fn cut_rows(&self, episode_ids: &[Uuid], user_id: Uuid) -> Result<Vec<CutRow>> {
+        if episode_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, Option<i64>, i64, i64, String, bool, bool)> =
+            sqlx::query_as(concat!(
+                "SELECT s.episode_id, j.analysed_duration_ms, s.start_ms, s.end_ms, s.kind,
+                        EXISTS (SELECT 1 FROM segment_reports r
+                                WHERE r.segment_id = s.id AND r.user_id = ?),
+                        ",
+                suppressed_sql!(),
+                "
+                   FROM episode_segments s
+                   LEFT JOIN analysis_jobs j ON j.episode_id = s.episode_id
+                  WHERE s.episode_id IN (SELECT value FROM json_each(?))
+                  ORDER BY s.episode_id, s.start_ms, s.end_ms, s.id"
+            ))
+            .bind(uuid_str(&user_id))
+            .bind(uuid_json(episode_ids))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(sq_err)?;
+        rows.into_iter()
+            .map(
+                |(
+                    episode_id,
+                    analysed_duration_ms,
+                    start_ms,
+                    end_ms,
+                    kind,
+                    reported_by_me,
+                    suppressed,
+                )| {
+                    Ok(CutRow {
+                        episode_id: parse_uuid(&episode_id)?,
+                        analysed_duration_ms,
+                        start_ms,
+                        end_ms,
+                        kind: parse_segment_kind(&kind)?,
+                        reported_by_me,
+                        suppressed,
+                    })
+                },
+            )
+            .collect()
+    }
+
     async fn analysed_count(&self, podcast_id: Uuid) -> Result<i64> {
         let (n,): (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM episode_fingerprints WHERE podcast_id = ?")

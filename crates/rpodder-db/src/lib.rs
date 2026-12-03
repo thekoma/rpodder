@@ -69,6 +69,36 @@ pub(crate) fn outcome_is_terminal(status: rpodder_core::types::JobStatus) -> boo
     )
 }
 
+/// `SegmentRepo::podcast_cuts` from its two queries (both backends): the
+/// episode counts, then one `(kind, count, total ms)` row per segment kind.
+/// Ads give the time, intros and outros the count; any other kind is ignored.
+pub(crate) fn tally_cuts(
+    (episodes, analysed, analysed_ms): (i64, i64, i64),
+    kinds: Vec<(String, i64, i64)>,
+) -> rpodder_core::types::PodcastCuts {
+    use rpodder_core::types::{PodcastCuts, SegmentKind};
+    kinds.into_iter().fold(
+        PodcastCuts {
+            episodes,
+            analysed,
+            analysed_ms,
+            ..PodcastCuts::default()
+        },
+        |cuts, (kind, count, ms)| match SegmentKind::parse(&kind) {
+            Some(SegmentKind::Ad) => PodcastCuts { ad_ms: ms, ..cuts },
+            Some(SegmentKind::Intro) => PodcastCuts {
+                intros: count,
+                ..cuts
+            },
+            Some(SegmentKind::Outro) => PodcastCuts {
+                outros: count,
+                ..cuts
+            },
+            _ => cuts,
+        },
+    )
+}
+
 pub(crate) fn parse_segment_kind(
     s: &str,
 ) -> rpodder_core::repo::Result<rpodder_core::types::SegmentKind> {

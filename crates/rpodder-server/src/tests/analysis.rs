@@ -7,6 +7,8 @@
 
 #[cfg(feature = "audio-analysis")]
 mod copies;
+#[cfg(feature = "audio-analysis")]
+mod podcast_cuts;
 mod reports;
 mod requests;
 #[cfg(feature = "audio-analysis")]

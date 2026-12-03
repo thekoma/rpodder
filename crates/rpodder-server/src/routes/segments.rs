@@ -99,6 +99,10 @@ pub struct SegmentsResponse {
     /// id was not used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_entry: Option<bool>,
+    /// The podcast's id, the key of its per-podcast skip preferences;
+    /// absent when analysis is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub podcast_id: Option<Uuid>,
 }
 
 impl SegmentsResponse {
@@ -111,6 +115,7 @@ impl SegmentsResponse {
             segments: Vec::new(),
             copy: None,
             cache_entry: None,
+            podcast_id: None,
         }
     }
 }
@@ -201,6 +206,7 @@ pub async fn me_segments(
             segments,
             copy: Some(copy),
             cache_entry: Some(true),
+            podcast_id: Some(podcast.id),
         }));
     }
 
@@ -223,6 +229,7 @@ pub async fn me_segments(
         segments,
         copy,
         cache_entry: None,
+        podcast_id: Some(podcast.id),
     }))
 }
 

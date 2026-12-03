@@ -37,7 +37,7 @@
     skipped: player.skippedIds,
     disarmed: player.disarmed,
     restoredAt: player.restoredAt,
-    prefs: effectivePrefs(),
+    prefs: effectivePrefs(player.analysis?.podcast_id),
   }));
   let disabled = $derived(player.loading || duration <= 0);
   let summaryText = $derived(summary(segs));

@@ -1,6 +1,7 @@
 //! Tests that drive the real `api_router` (handlers + middleware as wired in
 //! `main.rs`) over in-memory SQLite.
 
+mod account_settings;
 mod admin_settings;
 mod analysis;
 mod auth_hardening;

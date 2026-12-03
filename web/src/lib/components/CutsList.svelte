@@ -17,7 +17,7 @@
     skipped: player.skippedIds,
     disarmed: player.disarmed,
     restoredAt: player.restoredAt,
-    prefs: effectivePrefs(),
+    prefs: effectivePrefs(player.analysis?.podcast_id),
   }));
   // Every cut that shows as skipped counts, whether the player skipped it or it was derived after a reload.
   let skippedCuts = $derived(segs.filter((_, i) => states[i] === 'skipped'));

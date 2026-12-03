@@ -47,7 +47,9 @@ The header is the podcast's catalog card:
 
 **Subscribe** / **Subscribed** toggles your subscription. **Refresh feed** downloads the feed again right away and tells you how many new episodes it found; it is shown to administrators only. Opening a podcast whose feed hasn't been checked for an hour also re-reads it. **Website** opens the publisher's site.
 
-Each episode shows its date, its length (drawn to scale against the other episodes on the page), a **download** button for the audio file, and a stamp when you have played it or how many minutes are left.
+Each episode shows its date, its length (drawn to scale against the other episodes on the page), a **download** button for the audio file, and a stamp when you have played it or how many minutes are left. On a podcast you subscribe to, the length bar is also the episode's cut map: intros and outros are solid marks, ads hatched ones, and cuts that won't be skipped (kept, reported or suppressed) are outlines.
+
+**Cuts on this podcast**, under the podcast's description when you subscribe and audio analysis is on, sums up what the analysis found: how many episodes are analysed, the ad time found, the ads per episode and their share of the audio, and the intros and outros. Its two choices, **Ads** and **Intros, outros**, each with **Skip** and **Keep**, override your account setting for this podcast only, in the web player. Choosing the same value as your account setting makes the podcast follow the account again.
 
 ### Discover
 
@@ -164,7 +166,7 @@ When the publisher inserts different ads per download, the player asks the serve
 
 #### Skipping
 
-Playback jumps over intros, outros and repeated sponsor reads on its own. Two toggles, **Skip jingles** (intros and outros) and **Skip ads** (sponsor reads), are on by default. You find them in the player's skip menu (the scissors button next to the speed button) and in **Settings** under playback; they are saved with your account, so they apply in every browser. Until your settings have loaded, nothing is skipped.
+Playback jumps over intros, outros and repeated sponsor reads on its own. Two toggles, **Skip jingles** (intros and outros) and **Skip ads** (sponsor reads), are on by default. You find them in the player's skip menu (the scissors button next to the speed button) and in **Settings** under playback; they are saved with your account, so they apply in every browser. A podcast can override them on its page (see [Podcast page](#podcast-page)); the skip menu then says so. Until your settings have loaded, nothing is skipped.
 
 - When playback reaches a marked segment, the player jumps to its end and shows a toast such as **Skipped ad · 0:32 · Undo**. It stays for 8 seconds; hovering it or tabbing to it keeps it open, and Esc dismisses it. **Undo** goes back to where the segment started, and that segment is not skipped again in this listen.
 - After the toast has gone, **Last skip · Undo** stays in the skip menu until the next skip. The skipped segment stays visible as a gap in the seek bar.

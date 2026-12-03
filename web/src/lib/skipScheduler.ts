@@ -24,7 +24,7 @@ export type SkipDecision =
   | { action: 'skip'; segment: Segment; to: number; finishes: boolean; chain: Segment[] }
   | { action: 'offer'; segment: Segment };
 
-export function eligible(seg: Segment, prefs: SkipPrefs): boolean {
+export function eligible(seg: Pick<Segment, 'kind' | 'reported_by_me' | 'suppressed'>, prefs: SkipPrefs): boolean {
   if (seg.reported_by_me || seg.suppressed) return false;
   if (seg.kind === 'intro' || seg.kind === 'outro') return prefs.jingles;
   if (seg.kind === 'ad') return prefs.ads;

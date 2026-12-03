@@ -32,7 +32,9 @@
   let label = $derived(statusLabel(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
   let led = $derived(statusLed(player.analysis, durOk, player.analysisPollingStopped, player.copyUnanswered));
   // A stale offer disappears as soon as the preferences make it ineligible.
-  let offer = $derived(player.skipOffer && eligible(player.skipOffer, effectivePrefs()) ? player.skipOffer : null);
+  let offer = $derived(
+    player.skipOffer && eligible(player.skipOffer, effectivePrefs(player.analysis?.podcast_id)) ? player.skipOffer : null,
+  );
   let offerLabel = $derived(offer ? `Skip ${offer.kind === 'unknown' ? 'segment' : offer.kind}` : '');
 
   // Collapse the sheet whenever the player goes away.

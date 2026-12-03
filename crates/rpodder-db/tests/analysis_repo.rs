@@ -302,6 +302,8 @@ both!(
     prune_removes_unused_outside_newest,
     prune_all_podcasts_when_none,
     segment_counts_counts_per_episode,
+    podcast_cuts_rules,
+    cut_rows_rules,
     list_for_podcast_breaks_ties_by_created_at,
     migrations_down_then_up_on_existing_rows,
     matches_for_returns_other_start,
@@ -3254,6 +3256,176 @@ async fn segment_counts_counts_per_episode<R: Repo>(r: &R) {
             .unwrap(),
         HashMap::from([(three.id, 3), (one.id, 1)])
     );
+}
+
+/// The podcast page fixture of docs/specs/player-phase-b.md: e1, e2 and e3
+/// come from a feed read, e4 from an action upload; e1, e2 and e4 are
+/// analysed, e3 failed. Returns the podcast, the four episodes and three users.
+async fn cuts_fixture<R: Repo>(r: &R) -> (Podcast, [Episode; 4], [Uuid; 3]) {
+    let p = podcast(r, 1).await;
+    let e1 = episode(r, p.id, Some(t0())).await;
+    let e2 = episode(r, p.id, Some(t0())).await;
+    let e3 = episode(r, p.id, Some(t0())).await;
+    let (e4, _) = bare_episode(r, p.id).await;
+    run_job(r, &e1, JobStatus::Done, None, t0()).await;
+    run_job(r, &e2, JobStatus::Done, None, t0()).await;
+    run_job(r, &e3, JobStatus::Failed, Some("http_404"), t0()).await;
+    run_job(r, &e4, JobStatus::Done, None, t0()).await;
+    let (u1, u2, u3) = (
+        user(r, false).await,
+        user(r, false).await,
+        user(r, false).await,
+    );
+
+    let suppressed = seg(e1.id, 90_000, 95_000, SegmentKind::Ad, 1);
+    r.replace_for_episode(
+        e1.id,
+        &[
+            seg(e1.id, 0, 5_000, SegmentKind::Intro, 1),
+            seg(e1.id, 30_000, 60_000, SegmentKind::Ad, 1),
+            suppressed.clone(),
+        ],
+    )
+    .await
+    .unwrap();
+    let mine = seg(e2.id, 120_000, 125_000, SegmentKind::Ad, 1);
+    r.replace_for_episode(
+        e2.id,
+        &[
+            seg(e2.id, 70_000, 100_000, SegmentKind::Ad, 1),
+            seg(e2.id, 140_000, 150_000, SegmentKind::Outro, 1),
+            mine.clone(),
+        ],
+    )
+    .await
+    .unwrap();
+    r.replace_for_episode(e3.id, &[seg(e3.id, 0, 10_000, SegmentKind::Ad, 1)])
+        .await
+        .unwrap();
+    r.replace_for_episode(e4.id, &[seg(e4.id, 0, 10_000, SegmentKind::Ad, 1)])
+        .await
+        .unwrap();
+    // Two users suppress the 90 000 ad for everyone; the 120 000 one is only u1's.
+    assert!(r.add_report(suppressed.id, u2, t0()).await.unwrap());
+    assert!(r.add_report(suppressed.id, u3, t0()).await.unwrap());
+    assert!(r.add_report(mine.id, u1, t0()).await.unwrap());
+    (p, [e1, e2, e3, e4], [u1, u2, u3])
+}
+
+async fn podcast_cuts_rules<R: Repo>(r: &R) {
+    let (p, _, [u1, u2, _]) = cuts_fixture(r).await;
+    // e3 failed and e4 not from a feed count nowhere.
+    assert_eq!(
+        r.podcast_cuts(p.id, u1).await.unwrap(),
+        PodcastCuts {
+            episodes: 3,
+            analysed: 2,
+            analysed_ms: 300_000,
+            ad_ms: 60_000,
+            intros: 1,
+            outros: 1,
+        }
+    );
+    // The 120 000 ad is only u1's report.
+    assert_eq!(
+        r.podcast_cuts(p.id, u2).await.unwrap(),
+        PodcastCuts {
+            episodes: 3,
+            analysed: 2,
+            analysed_ms: 300_000,
+            ad_ms: 65_000,
+            intros: 1,
+            outros: 1,
+        }
+    );
+
+    let p2 = podcast(r, 1).await;
+    episode(r, p2.id, Some(t0())).await;
+    assert_eq!(
+        r.podcast_cuts(p2.id, u1).await.unwrap(),
+        PodcastCuts {
+            episodes: 1,
+            ..PodcastCuts::default()
+        }
+    );
+}
+
+async fn cut_rows_rules<R: Repo>(r: &R) {
+    let (_, [e1, e2, e3, e4], [u1, u2, _]) = cuts_fixture(r).await;
+    let rows = r.cut_rows(&[e1.id, e2.id, e3.id], u1).await.unwrap();
+    let mut expected_ids = vec![e1.id, e1.id, e1.id, e2.id, e2.id, e2.id, e3.id];
+    expected_ids.sort();
+    assert_eq!(
+        rows.iter().map(|c| c.episode_id).collect::<Vec<_>>(),
+        expected_ids
+    );
+    let of = |ep: Uuid| -> Vec<(i64, i64, SegmentKind, Option<i64>, bool, bool)> {
+        rows.iter()
+            .filter(|c| c.episode_id == ep)
+            .map(|c| {
+                (
+                    c.start_ms,
+                    c.end_ms,
+                    c.kind,
+                    c.analysed_duration_ms,
+                    c.reported_by_me,
+                    c.suppressed,
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        of(e1.id),
+        vec![
+            (0, 5_000, SegmentKind::Intro, Some(150_000), false, false),
+            (30_000, 60_000, SegmentKind::Ad, Some(150_000), false, false),
+            (90_000, 95_000, SegmentKind::Ad, Some(150_000), false, true),
+        ]
+    );
+    assert_eq!(
+        of(e2.id),
+        vec![
+            (
+                70_000,
+                100_000,
+                SegmentKind::Ad,
+                Some(150_000),
+                false,
+                false
+            ),
+            (
+                120_000,
+                125_000,
+                SegmentKind::Ad,
+                Some(150_000),
+                true,
+                false
+            ),
+            (
+                140_000,
+                150_000,
+                SegmentKind::Outro,
+                Some(150_000),
+                false,
+                false
+            ),
+        ]
+    );
+    // `outcome` sets a duration only for a done job.
+    assert_eq!(
+        of(e3.id),
+        vec![(0, 10_000, SegmentKind::Ad, None, false, false)]
+    );
+
+    // The map does not filter on feed reads.
+    let e4_rows = r.cut_rows(&[e4.id], u1).await.unwrap();
+    assert_eq!(e4_rows.len(), 1);
+    assert_eq!(e4_rows[0].episode_id, e4.id);
+    assert!(r.cut_rows(&[], u1).await.unwrap().is_empty());
+
+    let for_u2 = r.cut_rows(&[e1.id], u2).await.unwrap();
+    let reported = for_u2.iter().find(|c| c.start_ms == 90_000).unwrap();
+    assert!(reported.reported_by_me && reported.suppressed);
 }
 
 async fn list_for_podcast_breaks_ties_by_created_at<R: Repo>(r: &R) {

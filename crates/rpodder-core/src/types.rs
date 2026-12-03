@@ -663,6 +663,39 @@ pub struct AnalysisStats {
     pub recent_errors: Vec<AnalysisError>,
 }
 
+/// One podcast's cut totals for one user (`SegmentRepo::podcast_cuts`,
+/// docs/specs/player-phase-b.md).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PodcastCuts {
+    /// Episodes of the podcast that came from a feed read: the "episodes in
+    /// the feed", items that can never be analysed included.
+    pub episodes: i64,
+    /// Of those, the episodes whose analysis job is `done`.
+    pub analysed: i64,
+    /// Sum of `analysed_duration_ms` over those jobs (NULL counts 0).
+    pub analysed_ms: i64,
+    /// Total length of their ad segments, leaving out the ones the user
+    /// reported and suppressed ones.
+    pub ad_ms: i64,
+    /// Intro and outro segments counted the same way.
+    pub intros: i64,
+    pub outros: i64,
+}
+
+/// One stored segment of a listed episode, for its cut map
+/// (`SegmentRepo::cut_rows`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CutRow {
+    pub episode_id: Uuid,
+    /// The episode job's `analysed_duration_ms` (None without a job or a duration).
+    pub analysed_duration_ms: Option<i64>,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub kind: SegmentKind,
+    pub reported_by_me: bool,
+    pub suppressed: bool,
+}
+
 /// A segment users reported as wrongly marked, for the admin view. Titles
 /// only, never URLs (a title equal to one of the item's URLs is blanked).
 #[derive(Debug, Clone, Serialize)]

@@ -1051,6 +1051,9 @@ mod analysis {
         assert_eq!(cached["copy"], json!({"status": "matched", "reason": null}));
         let entry = fx.entry(4).await.unwrap();
         assert_eq!(cached["analysed_duration_ms"], entry.duration_ms.unwrap());
+        let podcast_id = fx.podcast.id.to_string();
+        assert_eq!(plain["podcast_id"], podcast_id, "{plain}");
+        assert_eq!(cached["podcast_id"], podcast_id, "{cached}");
     }
 
     #[tokio::test]

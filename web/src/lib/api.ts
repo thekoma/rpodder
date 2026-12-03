@@ -110,12 +110,42 @@ export interface EpisodeListItem {
   has_segments?: boolean;
   /** Present for a subscribed, signed-in caller when analysis is on. */
   analysis?: EpisodeAnalysis;
+  /** Same condition as `analysis`; absent when the episode has no stored segments. */
+  cut_map?: CutMap;
+}
+
+/** The podcast's cut totals for the caller (reported and suppressed segments left out). */
+export interface CutSummary {
+  podcast_id: string;
+  episodes: number;
+  analysed: number;
+  analysed_ms: number;
+  ad_ms: number;
+  intros: number;
+  outros: number;
+}
+
+export interface EpisodeCut {
+  start_ms: number;
+  end_ms: number;
+  kind: SegmentKind;
+  reported_by_me: boolean;
+  suppressed: boolean;
+}
+
+/** One episode's segments, drawn to scale on its row. */
+export interface CutMap {
+  /** The analysed file's length; null when the job has none. */
+  duration_ms: number | null;
+  cuts: EpisodeCut[];
 }
 
 export interface PodcastEpisodesResponse {
   podcast: PodcastInfo;
   /** The server is re-reading the feed: ask again shortly for new episodes. */
   refreshing?: boolean;
+  /** Same condition as each episode's `analysis`. */
+  cut_summary?: CutSummary;
   episodes: EpisodeListItem[];
   total: number;
   page: number;
@@ -552,10 +582,14 @@ export async function fetchAccountSettings(username: string): Promise<Record<str
   return strictJson<Record<string, unknown>>(`/api/2/settings/${enc(username)}/account.json`);
 }
 
-export async function postAccountSettings(username: string, set: Record<string, unknown>): Promise<void> {
+export async function postAccountSettings(
+  username: string,
+  set: Record<string, unknown>,
+  remove: string[] = [],
+): Promise<void> {
   await strictRequest(`/api/2/settings/${enc(username)}/account.json`, {
     method: 'POST',
-    body: JSON.stringify({ set }),
+    body: JSON.stringify({ set, remove }),
   });
 }
 
@@ -692,6 +726,8 @@ export interface SegmentsResponse {
   copy: CopyInfo | null;
   /** Present only when the server used the `cache` entry id: the segments refer to that file. */
   cache_entry?: true;
+  /** The podcast's id, the key of its own skip preferences; absent when analysis is off. */
+  podcast_id?: string;
 }
 
 /** `null` on any failure (404, network, bad session): the player just shows no markers. */

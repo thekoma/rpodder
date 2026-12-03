@@ -10,6 +10,10 @@
   import Cover from '#lib/components/Cover.svelte';
   import EpisodeMenu from '#lib/components/EpisodeMenu.svelte';
   import AnalysisMark from '#lib/components/AnalysisMark.svelte';
+  import EpisodeCutMap from '#lib/components/EpisodeCutMap.svelte';
+  import PodcastCuts from '#lib/components/PodcastCuts.svelte';
+  import { effectivePrefs, loadSkipPrefs, skipPrefs } from '#lib/skipPrefs.svelte.js';
+  import { prefsFor } from '#lib/skipPrefsLogic.js';
   import { menuItems, requestToast, rowMark, shouldRefresh } from '#lib/analysisState.js';
   import { POLL_MAX_MS, POLL_MS } from '#lib/segments.js';
   import { podcastPositions } from '#lib/positions.js';
@@ -298,6 +302,19 @@
   let about = $derived(plainText(data?.podcast.description));
   // Durations share one scale across the page.
   let longest = $derived(Math.max(1, ...rows.map(r => r.episode.duration ?? 0)));
+  // What the cut maps draw as skipped: this podcast's own choice over the account's. While the
+  // settings load the marks show the defaults; after a failed load the player skips nothing, so
+  // they show every cut as kept.
+  let cutPrefs = $derived(
+    skipPrefs.failed && !skipPrefs.loaded
+      ? effectivePrefs(data?.cut_summary?.podcast_id)
+      : prefsFor(skipPrefs, skipPrefs.podcasts, data?.cut_summary?.podcast_id),
+  );
+
+  // The cuts section shows the listener's skip choices (cached for 60 s once read).
+  $effect(() => {
+    if (browser && data?.cut_summary && auth.username) void loadSkipPrefs(auth.username);
+  });
 </script>
 
 <svelte:head><title>{data?.podcast.title ?? 'Podcast'} · rpodder</title></svelte:head>
@@ -395,6 +412,7 @@
           {/if}
         </div>
       {/if}
+      {#if data.cut_summary}<PodcastCuts summary={data.cut_summary} />{/if}
     </article>
 
     <!-- Episodes -->
@@ -449,15 +467,10 @@
                 <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-ink-3">
                   {#if ep.released}<span class="data">{formatDate(ep.released)}</span>{/if}
                   {#if ep.duration}
-                    <span class="flex items-center gap-2 min-w-[9rem]">
-                      <span class="block h-1 w-24 sm:w-32" aria-hidden="true">
-                        <span class="block h-full rounded-full bg-rule overflow-hidden" style="width: {Math.max(12, (ep.duration / longest) * 100)}%">
-                          {#if r.total > 0 && r.position > 0}
-                            <span class="block h-full bg-red" style="width: {Math.min(100, (r.position / r.total) * 100)}%"></span>
-                          {/if}
-                        </span>
-                      </span>
-                      <span class="data">{formatDuration(ep.duration)}</span>
+                    <span class="flex items-center gap-2 w-full sm:w-auto">
+                      <EpisodeCutMap map={ep.cut_map} durationS={ep.duration} longestS={longest}
+                        position={r.position} total={r.total} prefs={cutPrefs} />
+                      <span class="data shrink-0">{formatDuration(ep.duration)}</span>
                     </span>
                   {/if}
                   {#if r.played}

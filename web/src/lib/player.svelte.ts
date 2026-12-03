@@ -391,7 +391,7 @@ class Player {
       this.skipOffer = null;
       return;
     }
-    const prefs = effectivePrefs();
+    const prefs = effectivePrefs(r.podcast_id);
     const d = decide({
       segs: this.#visibleSegs(),
       prev: this.#prevPos,
@@ -518,7 +518,7 @@ class Player {
     const seg = this.skipOffer;
     const r = this.analysis;
     if (!seg || !r || segmentsApply(r, this.mediaDuration) !== true) return;
-    const ch = skipChain(this.#visibleSegs(), seg, effectivePrefs());
+    const ch = skipChain(this.#visibleSegs(), seg, effectivePrefs(r.podcast_id));
     const end = ch[ch.length - 1].end_ms / 1000;
     const finishes = end >= this.duration - END_SLACK_S;
     this.#performSkip(ch, this.position, Math.max(this.position, end - 1), finishes);

@@ -87,6 +87,10 @@
         <p class="text-xs text-ink-2">{skipPrefs.failed ? "Couldn't load skip settings." : 'Loading skip settings…'}</p>
       {/if}
 
+      {#if player.analysis?.podcast_id && skipPrefs.podcasts[player.analysis.podcast_id]}
+        <p class="text-xs text-ink-2">This podcast has its own skip settings, on its page.</p>
+      {/if}
+
       {#if label}
         <p class="text-xs text-ink-2 flex items-center gap-1.5" title={label.title}>
           {#if led}<span class="status-led status-led-inline status-led-{led}" aria-hidden="true"></span>{/if}

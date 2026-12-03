@@ -129,6 +129,9 @@ Each episode carries, besides `title`, `description`, `released`, `duration` and
 | `media` | `true` when `url` is a media file, `false` when it is a web page. |
 | `has_segments` | `true` when audio analysis found recurring segments (intro, outro, ad, other) in the episode. Always `false` when analysis is turned off, and for feeds whose URL looks private unless the caller is logged in and subscribed. Details in [Episodes](episodes.md). |
 | `analysis` | The episode's analysis state (`state`, `analysable`, `segments`, `reason`, `resumes_at`). Present only for a caller subscribed to the podcast: known by its session cookie, or by any login when the directory is behind login. Left out otherwise. Details in [Episodes](episodes.md#analysis-state-in-the-episode-list). |
+| `cut_map` | The episode's stored segments, for drawing them on its row: `duration_ms` (the analysed file's length, or `null`) and `cuts`, each with `start_ms`, `end_ms`, `kind`, `reported_by_me` and `suppressed`. Same condition as `analysis`; absent when the episode has no segments. |
+
+For a caller subscribed with a session (or any authenticated caller when the directory is private), when analysis is on, the response also carries `cut_summary`, on every page: the podcast's `podcast_id`; `episodes`, its episodes from feed reads; `analysed`, how many of them are analysed; `analysed_ms`, their analysed length; and `ad_ms`, `intros` and `outros`, the ad time and the intros and outros found in them, leaving out segments you reported and suppressed ones.
 
 Requesting the first page (`page=0`) of a podcast whose feed hasn't been checked for an hour re-reads the feed first, waiting up to 4 seconds. If the feed takes longer, the response carries `"refreshing": true` and the update finishes in the background: ask again a few seconds later for the new episodes. The same podcast is re-read this way at most once every 10 minutes.
 

@@ -393,13 +393,19 @@ async fn request_over_queue_limit_429() {
 // The `analysis` object of episodes.json
 // ---------------------------------------------------------------------------
 
-/// The `analysis` object of each episode by title (`Null` when absent).
-async fn analysis_of(
+/// The whole episodes.json body for `FEED`.
+pub(super) async fn page_of(app: &TestApp, headers: &[(header::HeaderName, String)]) -> Value {
+    page_at(app, headers, 0).await
+}
+
+/// Page `page` of episodes.json for `FEED`.
+pub(super) async fn page_at(
     app: &TestApp,
     headers: &[(header::HeaderName, String)],
-) -> HashMap<String, Value> {
+    page: i64,
+) -> Value {
     let uri = format!(
-        "/api/2/data/podcast/episodes.json?url={}",
+        "/api/2/data/podcast/episodes.json?url={}&page={page}",
         urlencoding::encode(FEED)
     );
     let mut req = Request::builder().uri(uri);
@@ -408,7 +414,36 @@ async fn analysis_of(
     }
     let (status, _, json) = app.send_full(req.body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::OK, "{json}");
-    json["episodes"]
+    json
+}
+
+/// The page has no `cut_summary` and no episode with a `cut_map`.
+fn assert_no_cuts(page: &Value) {
+    assert!(page.get("cut_summary").is_none(), "{page}");
+    assert!(
+        page["episodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e.get("cut_map").is_none()),
+        "{page}"
+    );
+}
+
+/// Stores an intro 0–5 000 on the episode, so a `cut_map` would exist.
+async fn intro_on(app: &TestApp, episode_id: Uuid) {
+    let intro = segment(episode_id, SegmentKind::Intro, 0, 5_000, Utc::now());
+    SegmentRepo::replace_for_episode(&app.repo(), episode_id, &[intro])
+        .await
+        .unwrap();
+}
+
+/// The `analysis` object of each episode by title (`Null` when absent).
+async fn analysis_of(
+    app: &TestApp,
+    headers: &[(header::HeaderName, String)],
+) -> HashMap<String, Value> {
+    page_of(app, headers).await["episodes"]
         .as_array()
         .unwrap()
         .iter()
@@ -419,11 +454,11 @@ async fn analysis_of(
         .collect()
 }
 
-fn cookie(user: &TestUser) -> Vec<(header::HeaderName, String)> {
+pub(super) fn cookie(user: &TestUser) -> Vec<(header::HeaderName, String)> {
     vec![(header::COOKIE, user.cookie.clone())]
 }
 
-fn basic(username: &str) -> Vec<(header::HeaderName, String)> {
+pub(super) fn basic(username: &str) -> Vec<(header::HeaderName, String)> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{username}:pass"));
     vec![(header::AUTHORIZATION, format!("Basic {encoded}"))]
 }
@@ -433,7 +468,7 @@ fn basic(username: &str) -> Vec<(header::HeaderName, String)> {
 async fn episodes_json_analysis_ignores_basic_auth() {
     let app = TestApp::new().await;
     let alice = app.create_user("alice").await;
-    subscribed(&app, &alice, 1).await;
+    let (_, ids) = subscribed(&app, &alice, 1).await;
     let views = analysis_of(&app, &basic("alice")).await;
     assert_eq!(
         views["Episode 1"],
@@ -442,6 +477,8 @@ async fn episodes_json_analysis_ignores_basic_auth() {
     );
     let views = analysis_of(&app, &cookie(&alice)).await;
     assert_eq!(views["Episode 1"]["state"], "none");
+    intro_on(&app, ids[0]).await;
+    assert_no_cuts(&page_of(&app, &basic("alice")).await);
 }
 
 #[cfg(feature = "audio-analysis")]
@@ -449,11 +486,21 @@ async fn episodes_json_analysis_ignores_basic_auth() {
 async fn episodes_json_analysis_with_private_directory() {
     let app = TestApp::with_config(json!({"public_directory": false})).await;
     let alice = app.create_user("alice").await;
-    subscribed(&app, &alice, 1).await;
+    let (_, ids) = subscribed(&app, &alice, 1).await;
     let views = analysis_of(&app, &basic("alice")).await;
     assert_eq!(
         views["Episode 1"],
         json!({"state": "none", "analysable": true})
+    );
+    intro_on(&app, ids[0]).await;
+    let page = page_of(&app, &basic("alice")).await;
+    assert_eq!(page["cut_summary"]["episodes"], 1, "{page}");
+    let first = &page["episodes"][0];
+    assert_eq!(first["title"], "Episode 1");
+    assert_eq!(
+        first["cut_map"]["cuts"].as_array().unwrap().len(),
+        1,
+        "{page}"
     );
 }
 
@@ -478,7 +525,7 @@ async fn claim(app: &TestApp, p: &Podcast, episode_id: Uuid) -> i32 {
 }
 
 /// Run a job for `episode_id` to `status`; a done one stores a fingerprint.
-async fn finished(
+pub(super) async fn finished(
     app: &TestApp,
     p: &Podcast,
     episode_id: Uuid,
@@ -616,18 +663,23 @@ async fn episodes_json_analysis_hidden_for_anonymous_non_subscriber_and_disabled
     let app = TestApp::new().await;
     let alice = app.create_user("alice").await;
     let bob = app.create_user("bob").await;
-    subscribed(&app, &alice, 1).await;
+    let (_, ids) = subscribed(&app, &alice, 1).await;
     assert_eq!(analysis_of(&app, &[]).await["Episode 1"], Value::Null);
     assert_eq!(
         analysis_of(&app, &cookie(&bob)).await["Episode 1"],
         Value::Null
     );
+    intro_on(&app, ids[0]).await;
+    assert_no_cuts(&page_of(&app, &[]).await);
+    assert_no_cuts(&page_of(&app, &cookie(&bob)).await);
 
     let off = TestApp::with_config(json!({"audio_analysis_enabled": false})).await;
     let alice = off.create_user("alice").await;
-    subscribed(&off, &alice, 1).await;
+    let (_, ids) = subscribed(&off, &alice, 1).await;
     assert_eq!(
         analysis_of(&off, &cookie(&alice)).await["Episode 1"],
         Value::Null
     );
+    intro_on(&off, ids[0]).await;
+    assert_no_cuts(&page_of(&off, &cookie(&alice)).await);
 }

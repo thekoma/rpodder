@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use rpodder_core::privacy::is_likely_private_url;
 use rpodder_core::repo::{EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo, TagRepo};
+use rpodder_core::types::{CutRow, PodcastCuts, SegmentKind};
 use rpodder_core::url::normalize_url;
 
 use crate::middleware::auth::AuthUser;
@@ -296,6 +297,57 @@ pub struct EpisodeListItem {
     /// The episode's analysis, for an authenticated subscriber (the web UI).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analysis: Option<AnalysisView>,
+    /// The episode's stored segments, for its cut map; same condition as
+    /// `analysis`, absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_map: Option<CutMap>,
+}
+
+/// The podcast's cut totals for the caller (`SegmentRepo::podcast_cuts`).
+#[derive(Debug, Serialize)]
+pub struct CutSummary {
+    pub podcast_id: uuid::Uuid,
+    #[serde(flatten)]
+    pub cuts: PodcastCuts,
+}
+
+/// One episode's segments drawn to scale on its row.
+#[derive(Debug, Serialize)]
+pub struct CutMap {
+    /// The analysed file's length; null when the job has none.
+    pub duration_ms: Option<i64>,
+    pub cuts: Vec<CutView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CutView {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub kind: SegmentKind,
+    pub reported_by_me: bool,
+    pub suppressed: bool,
+}
+
+/// Groups `cut_rows` by episode, keeping each episode's rows in order; one
+/// job per episode, so the first row's duration is the episode's.
+fn cut_maps(rows: Vec<CutRow>) -> std::collections::HashMap<uuid::Uuid, CutMap> {
+    let mut maps = std::collections::HashMap::<uuid::Uuid, CutMap>::new();
+    for row in rows {
+        maps.entry(row.episode_id)
+            .or_insert_with(|| CutMap {
+                duration_ms: row.analysed_duration_ms,
+                cuts: Vec::new(),
+            })
+            .cuts
+            .push(CutView {
+                start_ms: row.start_ms,
+                end_ms: row.end_ms,
+                kind: row.kind,
+                reported_by_me: row.reported_by_me,
+                suppressed: row.suppressed,
+            });
+    }
+    maps
 }
 
 #[derive(Debug, Serialize)]
@@ -305,6 +357,9 @@ pub struct PodcastEpisodesResponse {
     /// episodes published since the last check.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub refreshing: bool,
+    /// The podcast's cut totals; same condition as each episode's `analysis`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_summary: Option<CutSummary>,
     pub episodes: Vec<EpisodeListItem>,
     pub total: i64,
     pub page: i64,
@@ -384,7 +439,31 @@ pub async fn podcast_episodes(
         .map(|e| (e, urls.get(&e.id).map(String::as_str)))
         .collect();
     let caller = auth_user.map(|Extension(AuthUser(user))| user);
-    let mut analysis = episode_analysis(&state, &headers, caller, &podcast, &listed).await?;
+    let (mut analysis, mut cuts, cut_summary) =
+        match analysis_caller(&state, &headers, caller, &podcast).await? {
+            Some(user) => {
+                let s = state.settings.analysis();
+                let today = chrono::Utc::now().date_naive();
+                let views = analysis_views(&state, &s, today, &podcast, &listed).await?;
+                let rows = with_repo!(state, |repo| {
+                    SegmentRepo::cut_rows(&repo, &episode_ids, user.id).await
+                })
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let totals = with_repo!(state, |repo| {
+                    SegmentRepo::podcast_cuts(&repo, podcast.id, user.id).await
+                })
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                (
+                    views,
+                    cut_maps(rows),
+                    Some(CutSummary {
+                        podcast_id: podcast.id,
+                        cuts: totals,
+                    }),
+                )
+            }
+            None => Default::default(),
+        };
 
     let episode_items: Vec<EpisodeListItem> = episodes
         .into_iter()
@@ -409,6 +488,7 @@ pub async fn podcast_episodes(
                 media,
                 has_segments: with_segments.contains_key(&e.id),
                 analysis: analysis.remove(&e.id),
+                cut_map: cuts.remove(&e.id),
             }
         })
         .collect();
@@ -416,6 +496,7 @@ pub async fn podcast_episodes(
     Ok(Json(PodcastEpisodesResponse {
         podcast: podcast_to_response(podcast, &params.url),
         refreshing,
+        cut_summary,
         episodes: episode_items,
         total: 0, // TODO: count total episodes
         page,
@@ -458,37 +539,33 @@ async fn visible_segment_counts(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-/// The `analysis` object of each listed episode: only when analysis is on and
-/// the caller subscribes to the podcast. The caller is the user the auth
-/// layer resolved (private directory), else the session cookie's user only:
-/// Basic Auth on the public route is ignored here, so gpodder clients pay no
-/// password check for a field the web UI uses.
-async fn episode_analysis(
+/// The caller who gets the analysis fields (each episode's `analysis` and
+/// `cut_map`, the page's `cut_summary`): only when analysis is on and the
+/// caller subscribes to the podcast. The caller is the user the auth layer
+/// resolved (private directory), else the session cookie's user only: Basic
+/// Auth on the public route is ignored here, so gpodder clients pay no
+/// password check for fields the web UI uses.
+async fn analysis_caller(
     state: &AppState,
     headers: &HeaderMap,
     caller: Option<rpodder_core::types::User>,
     podcast: &rpodder_core::types::Podcast,
-    listed: &[(&rpodder_core::types::Episode, Option<&str>)],
-) -> Result<std::collections::HashMap<uuid::Uuid, AnalysisView>, StatusCode> {
-    if !crate::analysis::enabled(&state.config) || listed.is_empty() {
-        return Ok(Default::default());
+) -> Result<Option<rpodder_core::types::User>, StatusCode> {
+    if !crate::analysis::enabled(&state.config) {
+        return Ok(None);
     }
     let caller = match caller {
         Some(user) => Some(user),
         None => crate::middleware::auth::session_user(state, headers).await,
     };
     let Some(user) = caller else {
-        return Ok(Default::default());
+        return Ok(None);
     };
     let subscribed = with_repo!(state, |repo| {
         SubscriptionRepo::is_subscribed(&repo, user.id, podcast.id).await
     })
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if !subscribed {
-        return Ok(Default::default());
-    }
-    let s = state.settings.analysis();
-    analysis_views(state, &s, chrono::Utc::now().date_naive(), podcast, listed).await
+    Ok(subscribed.then_some(user))
 }
 
 // ---------------------------------------------------------------------------
