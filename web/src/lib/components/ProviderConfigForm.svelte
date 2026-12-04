@@ -39,7 +39,7 @@
   {#each fields as field (field.key)}
     {@const id = `${uid}-${field.key}`}
     {@const error = errors[field.key]}
-    {@const wide = field.kind === 'text_list' || field.kind === 'bool'}
+    {@const wide = field.kind === 'text_list' || field.kind === 'bool' || (field.kind === 'secret' && field.multiline === true)}
     <div class={wide ? 'sm:col-span-2' : ''}>
       {#if field.kind === 'bool'}
         <label class="inline-flex items-center gap-2.5 text-sm font-semibold">
@@ -75,6 +75,14 @@
             aria-required={field.required ? 'true' : undefined} aria-invalid={error ? 'true' : undefined}
             aria-describedby={describedBy(id, field)}
             class="field data max-w-40" />
+        {:else if field.kind === 'secret' && field.multiline}
+          <!-- A multi-line secret (a cookies.txt) shows while it is typed; once saved it never comes back. -->
+          <textarea {id} rows="6" autocomplete="off" spellcheck="false" value={text(field.key)} {disabled}
+            placeholder={secretsSet.includes(field.key) ? 'Saved, leave empty to keep' : undefined}
+            oninput={(e) => set(field.key, e.currentTarget.value)}
+            aria-required={field.required && !secretsSet.includes(field.key) ? 'true' : undefined}
+            aria-invalid={error ? 'true' : undefined} aria-describedby={describedBy(id, field)}
+            class="field data h-auto py-2 text-sm resize-y placeholder:font-sans"></textarea>
         {:else if field.kind === 'secret'}
           <!-- new-password: the browser must not fill in the admin's own rpodder password. -->
           <input {id} type="password" autocomplete="new-password" value={text(field.key)} {disabled}

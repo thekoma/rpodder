@@ -86,6 +86,7 @@ struct MappingRow {
     podcast_id: String,
     last_synced_at: Option<String>,
     subscribers: i64,
+    resolved: bool,
 }
 
 async fn provider_by_id<'e>(
@@ -130,6 +131,15 @@ const REBASE_UPDATES: [&str; 4] = [
         json_extract(value, '$[1]') AS new_url FROM json_each(?)) AS p
      WHERE episode_actions.podcast_ref_url = p.old_url",
 ];
+
+/// `?1` podcast id, `?2` old prefix, `?3` new prefix.
+const MEDIA_URL_UPDATE: &str = "UPDATE episode_urls SET url = ?3 || substr(url, length(?2) + 1)
+     WHERE episode_id IN (SELECT id FROM episodes WHERE podcast_id = ?1)
+       AND substr(url, 1, length(?2)) = ?2";
+const MEDIA_REF_UPDATE: &str =
+    "UPDATE episode_actions SET episode_ref_url = ?3 || substr(episode_ref_url, length(?2) + 1)
+     WHERE episode_id IN (SELECT id FROM episodes WHERE podcast_id = ?1)
+       AND substr(episode_ref_url, 1, length(?2)) = ?2";
 
 impl ProviderRepo for SqliteRepo {
     async fn list_providers(&self) -> Result<Vec<ProviderRow>> {
@@ -369,15 +379,19 @@ impl ProviderRepo for SqliteRepo {
         provider_id: &str,
         external_id: &str,
         podcast_id: Uuid,
+        resolved: bool,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO provider_podcasts (provider_id, external_id, podcast_id)
-             VALUES (?, ?, ?)
-             ON CONFLICT (provider_id, external_id) DO UPDATE SET podcast_id = excluded.podcast_id",
+            "INSERT INTO provider_podcasts (provider_id, external_id, podcast_id, resolved)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (provider_id, external_id) DO UPDATE SET
+                 podcast_id = excluded.podcast_id,
+                 resolved = provider_podcasts.resolved OR excluded.resolved",
         )
         .bind(provider_id)
         .bind(external_id)
         .bind(uuid_str(&podcast_id))
+        .bind(resolved)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -387,7 +401,7 @@ impl ProviderRepo for SqliteRepo {
     async fn provider_podcasts(&self, provider_id: &str) -> Result<Vec<ProviderPodcastRow>> {
         let rows: Vec<MappingRow> = sqlx::query_as(
             "SELECT pp.provider_id, pp.external_id, pp.podcast_id, pp.last_synced_at,
-                    p.subscribers
+                    p.subscribers, pp.resolved
              FROM provider_podcasts pp JOIN podcasts p ON p.id = pp.podcast_id
              WHERE pp.provider_id = ?",
         )
@@ -404,6 +418,7 @@ impl ProviderRepo for SqliteRepo {
                     external_id: r.external_id,
                     last_synced_at: r.last_synced_at.as_deref().map(parse_ts),
                     subscribers: r.subscribers,
+                    resolved: r.resolved,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -452,9 +467,10 @@ impl ProviderRepo for SqliteRepo {
     async fn rebase_feed_urls(
         &self,
         pairs: &[(String, String)],
+        media: &[MediaMove],
         apply: bool,
     ) -> Result<RebaseCounts> {
-        if pairs.is_empty() {
+        if pairs.is_empty() && media.is_empty() {
             return Ok(RebaseCounts::default());
         }
         // `[[old, new], …]`: one bound parameter for any number of pairs.
@@ -468,6 +484,25 @@ impl ProviderRepo for SqliteRepo {
                 .await
                 .map_err(db_err)?
                 .rows_affected() as i64;
+        }
+        // Own media URLs: two statements per podcast, with substr instead of
+        // LIKE so that `_` and `%` in a base are literal.
+        let (mut episode_urls, mut episode_refs) = (0i64, 0i64);
+        for m in media {
+            let podcast = uuid_str(&m.podcast_id);
+            for (n, sql) in [
+                (&mut episode_urls, MEDIA_URL_UPDATE),
+                (&mut episode_refs, MEDIA_REF_UPDATE),
+            ] {
+                *n += sqlx::query(sql)
+                    .bind(&podcast)
+                    .bind(&m.old_prefix)
+                    .bind(&m.new_prefix)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?
+                    .rows_affected() as i64;
+            }
         }
         if apply {
             tx.commit().await.map_err(db_err)?;
@@ -485,6 +520,8 @@ impl ProviderRepo for SqliteRepo {
             subscriptions,
             subscription_changes,
             episode_actions,
+            episode_urls,
+            episode_refs,
         })
     }
 

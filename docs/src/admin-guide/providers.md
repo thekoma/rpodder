@@ -43,15 +43,15 @@ Server settings (the gear in the top bar) has a **Providers** section, above the
 
 On an enabled plugin, saving changed settings starts a sync too. Saving only the access list does not. **Sync now** reads every episode again, so it also picks up changes to old episodes.
 
-A plugin can declare these kinds of setting: text, secret, number, switch, a choice from a list, and a list of text lines (one item per line, such as channel addresses).
+A plugin can declare these kinds of setting: text, secret, number, switch, a choice from a list, a list of text lines (one item per line, such as channel addresses), and a multi-line secret (such as an exported cookies file), which is write-only like the other secrets.
 
 ### Health and last sync
 
 | Health | Meaning | What rpodder does |
 |--------|---------|-------------------|
 | OK | The login works | Syncs every 30 minutes |
-| Credentials rejected | The service refused the account | Stops syncing this plugin until you change its settings, enable it again or press **Sync now**, so repeated attempts don't get the account locked |
-| Rate limited, Blocked | The service refused the requests | Ends that sync; the next one, 30 minutes later, tries again |
+| Credentials rejected | The service refused the account, at a sync, a download or an Add feed | Stops this plugin (syncs, downloads and Add feed) until you change its settings, enable it again or press **Sync now**, so repeated attempts don't get the account locked |
+| Rate limited, Blocked | The service refused the requests | Ends that sync; the next one, 30 minutes later, tries again. Downloads ahead (see [Episodes the plugin downloads](#episodes-the-plugin-downloads)) wait for it |
 | Timed out | The plugin didn't answer within 5 minutes (10 seconds when it starts) | Stops the plugin and ends that sync; the next call starts the plugin again |
 | Plugin crashed | The plugin exited, or sent something rpodder can't read | The same |
 | Error | The login check failed for another reason | Ends that sync; the next one tries again |
@@ -282,9 +282,24 @@ Once no app uses the old feeds, ilpostapi can be stopped.
 - The sync runs every 30 minutes, the first time 30 seconds after startup, and only when `RPODDER_BASE_URL` is set.
 - For each enabled plugin it checks the login, lists the podcasts (at most 2000 per plugin), and reads the episodes of each podcast that is due: one never read, one with subscribers last read more than 25 minutes ago, or any podcast last read more than 24 hours ago.
 - The first read of each podcast on each UTC day, **Sync now**, and enabling a plugin read every episode, so changes to old episodes are picked up. The other reads take recent episodes only.
-- Episodes without an audio link are skipped and counted. Each feed lists up to 5000 episodes, newest first.
+- Episodes without an audio link are skipped and counted, unless the plugin downloads the audio itself and the episode cache is on (see [Episodes the plugin downloads](#episodes-the-plugin-downloads)). Each feed lists up to 5000 episodes, newest first.
+- A podcast a user added from **Add feed** is read even when the plugin does not list it, as long as someone follows it.
 - Podcasts and episodes a service stops listing are kept, and their feeds keep serving them.
 - The background feed updater never fetches provider podcasts: the sync alone keeps them up to date.
+
+## Episodes the plugin downloads
+
+Some plugins have no public audio link for their episodes (a YouTube channel, say): the plugin downloads the audio itself. rpodder keeps those files in the [episode cache](episode-cache.md), so these plugins need it on (`RPODDER_CACHE_BACKEND` set to `disk` or `s3`). With the cache off, their episodes are skipped as for any episode without audio.
+
+- In the feed, the audio link of such an episode points to rpodder: `https://rpodder.example.com/feeds/<plugin>/<podcast>/media/<episode>?token=<token>`. Podcast apps receive it with their user's token, like the feed link.
+- The first request for an episode that is not in the cache yet starts its download, when the user follows the podcast, and answers `503` with `Retry-After: 30`; apps try again later. Once the file is in the cache, every user with access plays it, and the web player plays it like any cached episode.
+- rpodder downloads the newest episodes of every followed podcast ahead, one at a time, while the cache has nothing else to download: 3 per podcast by default, set with `RPODDER_CACHE_PREFETCH_EPISODES` or in **Settings → Server** (0 = only when someone plays them). These downloads count toward the daily download cap of the audio analysis (`RPODDER_ANALYSIS_DAILY_MB`); downloads for a listener don't.
+- The files follow the cache's rules: the size limit of an episode (`RPODDER_ANALYSIS_MAX_EPISODE_MB`), the retention and the size cap. A downloaded-ahead episode nobody plays is deleted at the end of the retention, and downloaded again if it is still among the newest. After a failed download, a podcast app is told to come back an hour later.
+- These episodes are not analysed for recurring segments yet.
+
+### Adding pages from Add feed
+
+A plugin can declare the sites it handles. When a user pastes the address of a page on one of them (a channel, say) in **Add feed**, the plugin turns it into a podcast, and the user subscribes to it. The podcast is shared like every provider podcast: everyone with access to the plugin can follow it, and the sync keeps it up to date while someone follows it. Each user can add 20 pages an hour, and a plugin holds at most 2000 podcasts. An address no plugin handles is added as an RSS feed, as before.
 
 ## Privacy
 
@@ -292,7 +307,7 @@ Once no app uses the old feeds, ilpostapi can be stopped.
 - Their fingerprints are never used as evidence for other podcasts. Their segments, skips and cached files are shown only to subscribers who also have access.
 - A feed's content is the same for every user and holds no token.
 - Tokens never appear in rpodder's logs or in the directory. A reverse proxy may log them; see [Tokens in proxy logs](#tokens-in-proxy-logs).
-- Episode audio links are the service's own public links. Podcast apps and the web player load them from the service, as for any feed.
+- Episode audio links are the service's own public links. Podcast apps and the web player load them from the service, as for any feed. The exception is a plugin that downloads the audio itself: its links point to rpodder, carry the user's token like feed links, and the file is served from the episode cache to users with access only.
 
 ## Configuration
 
@@ -302,12 +317,13 @@ Once no app uses the old feeds, ilpostapi can be stopped.
 | `RPODDER_PROVIDERS_DIR` | `./data/providers` (`/app/data/providers` in the Docker image) | External plugin files and their state |
 | `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` | `12` | How often to look for new releases of plugins installed from GitHub, in hours (1 to 168) |
 | `RPODDER_PROVIDERS_GITHUB_API` | `https://api.github.com` | The GitHub API the installer calls. Meant for tests |
+| `RPODDER_CACHE_PREFETCH_EPISODES` | `3` | Newest episodes of each followed podcast downloaded ahead, for plugins that download the audio themselves (0 to 50). Editable in **Settings → Server** |
 
-The same options are available in the TOML file in lower case (`providers_dir`, and so on). None of them can be changed in **Settings → Server**. The GitHub token is saved in the Admin page, not in the configuration. See [Configuration](../getting-started/configuration.md#provider-plugins) and the [Admin API](../api/admin.md#provider-plugins).
+The same options are available in the TOML file in lower case (`providers_dir`, and so on). Only `RPODDER_CACHE_PREFETCH_EPISODES` can be changed in **Settings → Server**. The GitHub token is saved in the Admin page, not in the configuration. See [Configuration](../getting-started/configuration.md#provider-plugins) and the [Admin API](../api/admin.md#provider-plugins).
 
 ## Writing a plugin
 
-A plugin is any executable that reads JSON-RPC 2.0 requests, one per line, on its standard input, and writes one reply per line on its standard output. The calls rpodder makes are `describe`, `check`, `podcasts` and `episodes`. Every episode needs a public audio link: episodes without one are skipped. The Rust crate `rpodder-provider-sdk` implements the protocol, and its README documents the contract and the release asset names. A plugin can be written in any language: the test plugin `tests/docker/fake-provider.sh` is a shell script. A plugin must never print credentials, tokens or private links, since its standard error goes to rpodder's log.
+A plugin is any executable that reads JSON-RPC 2.0 requests, one per line, on its standard input, and writes one reply per line on its standard output. The calls rpodder makes are `describe`, `check`, `podcasts` and `episodes`, and two optional ones: `media`, which writes an episode's audio to a file rpodder names, for episodes without a public audio link, and `resolve`, which turns a page address on one of the sites the plugin declares into a podcast. rpodder runs these two on a separate process of the plugin, started for that call only. Without `media`, episodes without a public audio link are skipped. The Rust crate `rpodder-provider-sdk` implements the protocol, and its README documents the contract and the release asset names. A plugin can be written in any language: the test plugin `tests/docker/fake-provider.sh` is a shell script. A plugin must never print credentials, tokens or private links, since its standard error goes to rpodder's log.
 
 ## Failure modes
 
@@ -327,3 +343,6 @@ A plugin is any executable that reads JSON-RPC 2.0 requests, one per line, on it
 | A feed link with another host name | The podcast stays empty in rpodder |
 | A feed fetched without a token, with an old or unknown token, or by an inactive user | 401: the app asks for credentials |
 | A user without access fetches a feed | 403 |
+| A plugin that downloads the audio itself, with the episode cache off | Its episodes are skipped; Add feed says the episode cache is off |
+| An episode's audio is not in the cache yet | Podcast apps get 503 with `Retry-After`; the download starts when a follower asks for it |
+| A download fails | 503 for an hour, then the next request tries again |

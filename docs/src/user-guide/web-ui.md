@@ -31,7 +31,7 @@ Next to each podcast, one small square per device shows where it is subscribed. 
 
 From the Library you can:
 
-- **Add feed**: subscribe to a podcast by its RSS or Atom address, including private feeds with a token in the URL. rpodder then opens the podcast and reads its episodes.
+- **Add feed**: subscribe to a podcast by its RSS or Atom address, including private feeds with a token in the URL. rpodder then opens the podcast and reads its episodes. When a [provider plugin](../admin-guide/providers.md) you can use handles the address's site (a YouTube channel page, say), the plugin adds the page as one of its podcasts, shared with everyone who can use the plugin, and you subscribe to that.
 - **Export OPML**: download all your subscriptions as an OPML file any podcast app can import. Each entry carries the podcast title.
 - **Unsubscribe**: the bookmark button on each row. rpodder asks for confirmation and names the devices it will remove the podcast from.
 

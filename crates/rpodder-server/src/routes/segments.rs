@@ -440,7 +440,7 @@ async fn copy_outcome(
             CopyState::Unavailable(reason) => CopyOutcome::Unavailable(reason),
         }));
     }
-    if state.copies.len() >= COPY_QUEUE_MAX || !limiter::try_take(user_id, now) {
+    if state.copies.len() >= COPY_QUEUE_MAX || !limiter::PROMOTIONS.try_take(user_id, now) {
         return Ok(Some(CopyOutcome::Unavailable("busy")));
     }
     // Already queued is still pending; a full queue (a race after the check
@@ -618,7 +618,7 @@ async fn status_without_job(
     if !analysable {
         return Ok(Status::new("unsupported", Some("not_audio")));
     }
-    let priority = if limiter::try_take(user_id, std::time::Instant::now()) {
+    let priority = if limiter::PROMOTIONS.try_take(user_id, std::time::Instant::now()) {
         PRIORITY_PLAYING
     } else {
         PRIORITY_LOW
@@ -649,7 +649,7 @@ async fn status_of_job(
     let status = match job.status {
         JobStatus::Queued => {
             if job.priority > PRIORITY_PLAYING
-                && limiter::try_take(user_id, std::time::Instant::now())
+                && limiter::PROMOTIONS.try_take(user_id, std::time::Instant::now())
             {
                 with_repo!(state, |repo| {
                     AnalysisRepo::promote(&repo, job.episode_id, PRIORITY_PLAYING).await

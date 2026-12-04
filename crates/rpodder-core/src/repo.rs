@@ -844,12 +844,13 @@ pub trait EpisodeCacheRepo: Send + Sync {
     /// One transaction (a plain `pool.begin()`; the SQLite pool has one
     /// connection, so it is serialised):
     /// 1. SELECT the episode's row.
-    /// 2. No row: if the caller's `preparing` rows (requested_by = user) number
+    /// 2. No row: if the caller's `preparing` rows (requested_by = user, or
+    ///    requested_by IS NULL when `requested_by` is None: a prefetch) number
     ///    `max_preparing` or more, `LimitReached`. Otherwise INSERT … ON
     ///    CONFLICT (episode_id) DO NOTHING with state 'preparing', then SELECT
     ///    the row again.
     /// 3. A `failed` row, or a `ready` row with `reset_ready`: the same limit
-    ///    check, then UPDATE … SET state='preparing', requested_by=$user,
+    ///    check, then UPDATE … SET state='preparing', requested_by=$requested_by,
     ///    error=NULL, match_kind='pending', alignment=NULL, duration_ms=NULL,
     ///    bytes=0, storage_key=$new_key, last_used_at=$now WHERE id=$id AND
     ///    state=$seen_state AND storage_key=$seen_key.
@@ -862,7 +863,7 @@ pub trait EpisodeCacheRepo: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn claim_entry(
         &self,
-        user_id: Uuid,
+        requested_by: Option<Uuid>,
         episode_id: Uuid,
         new_id: Uuid,
         new_key: &str,
@@ -900,12 +901,14 @@ pub trait EpisodeCacheRepo: Send + Sync {
         key: &str,
         ready: &ReadyFile,
     ) -> impl std::future::Future<Output = Result<bool>> + Send;
-    /// Sets failed with `error`, with the guard of `entry_ready`.
+    /// Sets failed with `error` and `last_used_at = now` (the failure time),
+    /// with the guard of `entry_ready`.
     fn entry_failed(
         &self,
         id: Uuid,
         key: &str,
         error: &str,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// Writes the match (match_kind, duration_ms, alignment, as given) only
     /// WHERE id=$id AND state='ready' AND storage_key=$key. Returns whether a
@@ -1081,12 +1084,14 @@ pub trait ProviderRepo: Send + Sync {
         &self,
         user_id: Uuid,
     ) -> impl std::future::Future<Output = Result<Vec<String>>> + Send;
-    /// Upsert on `(provider_id, external_id)`.
+    /// Upsert on `(provider_id, external_id)`. `resolved` is kept with OR on
+    /// conflict, so a later listing never clears it.
     fn map_podcast(
         &self,
         provider_id: &str,
         external_id: &str,
         podcast_id: Uuid,
+        resolved: bool,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// Sorted by `external_id` in byte order, the same on both databases.
     fn provider_podcasts(
@@ -1111,9 +1116,13 @@ pub trait ProviderRepo: Send + Sync {
     /// `subscriptions.ref_url`, `subscription_changes.ref_url` and
     /// `episode_actions.podcast_ref_url`, each `old` becoming `new`. Returns
     /// the rows each UPDATE changed; `apply = false` rolls back (a dry run).
+    /// In the same transaction, each `MediaMove` rewrites the prefix of the
+    /// `episode_urls.url` and `episode_actions.episode_ref_url` rows of its
+    /// podcast's episodes.
     fn rebase_feed_urls(
         &self,
         pairs: &[(String, String)],
+        media: &[MediaMove],
         apply: bool,
     ) -> impl std::future::Future<Output = Result<RebaseCounts>> + Send;
     /// One transaction: the episode, its `episode_fingerprints` rows and its

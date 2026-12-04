@@ -174,11 +174,12 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_CACHE_RETENTION_DAYS` | `30` | Delete an entry unused for this many days (1-365); editable in Server settings |
 | `RPODDER_CACHE_MAX_GB` | `20` | Cache size cap in GiB (1-100000); editable in Server settings |
 | `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend: keep this much free space in GiB, `0` = off; editable in Server settings |
+| `RPODDER_CACHE_PREFETCH_EPISODES` | `3` | Newest episodes of each followed plugin podcast without a public audio link downloaded ahead into the cache (0-50, `0` = only on play); counts in `ANALYSIS_DAILY_MB`; editable in Server settings |
 | `RPODDER_PROVIDERS_DIR` | `./data/providers` | External provider plugin files and their `.state/`; `/app/data/providers` in the image and the Helm chart (on `sqlite-data` or `providers-data`) |
 | `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` | `12` | Check GitHub for new releases of installed plugins every N hours (1-168); env or config file only |
 | `RPODDER_PROVIDERS_GITHUB_API` | `https://api.github.com` | GitHub API for the plugin installer; tests point it at a mock |
 
-The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`), the three cache limits and the cache switch can be overridden in Server settings (the gear in the bar, admins only; /status links there); the env var is the default and a row in `instance_settings` overrides it.
+The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`), the four cache limits (retention, size, low space, prefetch) and the cache switch can be overridden in Server settings (the gear in the bar, admins only; /status links there); the env var is the default and a row in `instance_settings` overrides it.
 
 ## Gotchas / Known Issues
 

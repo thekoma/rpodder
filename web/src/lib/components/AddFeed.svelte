@@ -2,6 +2,7 @@
   import { Rss } from '@lucide/svelte';
   import { goto } from '$app/navigation';
   import { auth, isAuthError, sessionExpired } from '#lib/auth.svelte.js';
+  import { resolveProviderUrl } from '#lib/api.js';
   import { feedUrlFromText } from '#lib/format.js';
   import { notify } from '#lib/toast.svelte.js';
   import { subscribe } from '#lib/webDevice.js';
@@ -27,10 +28,15 @@
     busy = true;
     error = '';
     try {
-      await subscribe(username, url);
-      notify('Feed added to your library');
+      // A page on a site a plugin handles (a YouTube channel) becomes that plugin's feed; any
+      // other address is added as RSS, as before.
+      const outcome = await resolveProviderUrl(url);
+      if (outcome.kind === 'error') { error = outcome.message; return; }
+      const feed = outcome.kind === 'added' ? outcome.feedUrl : url;
+      await subscribe(username, feed);
+      notify(outcome.kind === 'added' ? `Added to your library from ${outcome.provider}` : 'Feed added to your library');
       value = '';
-      goto(`/discover/podcast?url=${encodeURIComponent(url)}`);
+      goto(`/discover/podcast?url=${encodeURIComponent(feed)}`);
     } catch (err) {
       if (isAuthError(err)) { sessionExpired(username); return; }
       error = "Couldn't add the feed, try again.";

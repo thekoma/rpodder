@@ -160,6 +160,11 @@ pub struct AppConfig {
     /// from Settings → Server.
     #[serde(default = "default_true")]
     pub cache_enabled: bool,
+    /// Newest episodes of followed plugin podcasts without a public audio
+    /// link downloaded ahead into the cache, 0..=50; 0 = only on play
+    /// (default: 3). Overridable from Settings → Server.
+    #[serde(default = "default_cache_prefetch_episodes")]
+    pub cache_prefetch_episodes: u32,
 
     // --- Provider plugins (docs/specs/provider-plugins.md) ---
     /// External plugin files, created at startup when missing (default
@@ -248,6 +253,9 @@ fn default_cache_max_gb() -> u64 {
 }
 fn default_cache_low_space_gb() -> u64 {
     2
+}
+fn default_cache_prefetch_episodes() -> u32 {
+    3
 }
 fn default_providers_dir() -> String {
     "./data/providers".into()

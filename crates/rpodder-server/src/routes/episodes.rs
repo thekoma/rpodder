@@ -10,7 +10,7 @@ use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use rpodder_core::own_feeds::parse_own_feed;
+use rpodder_core::own_feeds::{self, parse_own_feed};
 use rpodder_core::repo::{DeviceRepo, EpisodeActionRepo, EpisodeRepo, PodcastRepo};
 use rpodder_core::types::{EpisodeAction, EpisodeActionType, LatestPlay, LatestPlaysFilter};
 use rpodder_core::url::{normalize_url, podcast_key};
@@ -176,11 +176,14 @@ pub async fn upload_episode_actions(
             return Err(StatusCode::BAD_REQUEST);
         }
 
-        // Normalize URLs
+        // Normalize URLs. An own media URL loses the reader's token
+        // (docs/specs/provider-media.md, "Episode URLs in sync outputs").
         let episode_url = if action_input.episode.is_empty() {
             continue; // Skip actions without episode URL
         } else {
-            normalize_url(&action_input.episode)
+            own_feeds::feed_base()
+                .and_then(|base| base.canonical_media(&action_input.episode))
+                .unwrap_or_else(|| normalize_url(&action_input.episode))
         };
         // The key the podcast is stored under; None drops the action.
         let Some(podcast_url) = gate.accept(&state, &action_input.podcast).await? else {
@@ -412,7 +415,11 @@ pub async fn download_episode_actions(
         &state,
         &headers,
         auth_user.0.id,
-        actions.iter().filter_map(|a| a.podcast_ref_url.as_deref()),
+        actions.iter().flat_map(|a| {
+            [a.podcast_ref_url.as_deref(), a.episode_ref_url.as_deref()]
+                .into_iter()
+                .flatten()
+        }),
     )
     .await?;
 
@@ -420,7 +427,7 @@ pub async fn download_episode_actions(
         .into_iter()
         .map(|a| EpisodeActionResponse {
             podcast: links.link(&a.podcast_ref_url.unwrap_or_default()),
-            episode: a.episode_ref_url.unwrap_or_default(),
+            episode: links.link(&a.episode_ref_url.unwrap_or_default()),
             action: action_type_str(a.action).to_string(),
             device: a.device_id.and_then(|id| device_uids.get(&id).cloned()),
             timestamp: Some(a.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string()),

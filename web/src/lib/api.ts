@@ -1,5 +1,6 @@
 // rpodder API client
 import type { SkipReport } from './skipReport';
+import { resolveOutcome, type ResolveBody, type ResolveOutcome } from './providers';
 
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
@@ -1230,6 +1231,8 @@ export interface ProviderConfigField {
   help?: string | null;
   default?: unknown;
   options?: { value: string; label: string }[];
+  /** A `secret` edited in a multi-line field, such as a cookies.txt. */
+  multiline?: boolean;
 }
 
 export interface ProviderSyncReport {
@@ -1342,6 +1345,23 @@ export async function putGithubToken(token: string | null): Promise<void> {
 
 export async function getMyProviders(): Promise<MyProvider[]> {
   return strictJson<MyProvider[]>('/api/2/me/providers');
+}
+
+/**
+ * A pasted address turned into a plugin's podcast by the plugin that handles its site. A 401 or 403
+ * is thrown, so the caller's session-expired path handles it; every other answer is an outcome.
+ */
+export async function resolveProviderUrl(url: string): Promise<ResolveOutcome> {
+  try {
+    const body = await strictJson<ResolveBody>('/api/2/me/providers/resolve', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    });
+    return resolveOutcome(200, undefined, body);
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status === 401 || e.status === 403) throw e;
+    return resolveOutcome(e.status, e.code);
+  }
 }
 
 /** A new feed token: every link with the old one stops working. */

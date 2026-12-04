@@ -10,6 +10,10 @@
 mod admin;
 mod call_sites;
 mod install;
+mod media;
+mod plugin_cache;
+mod plugin_call;
+mod resolve;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -34,8 +38,8 @@ use rpodder_core::types::{
 };
 use rpodder_feed::{FeedFetcher, ParsedEpisode};
 use rpodder_provider_sdk::{
-    Config, ConfigField, Describe, FakeProvider, FieldKind, Media, Provider, ProviderEpisode,
-    ProviderError, ProviderPodcast, SelectOption,
+    Config, ConfigField, Describe, FakeProvider, FieldKind, Media, MediaRequest, Provider,
+    ProviderEpisode, ProviderError, ProviderPodcast, SelectOption,
 };
 
 use super::feed_refresh::serve_xml;
@@ -59,7 +63,9 @@ async fn provider_podcast(app: &TestApp, external_id: &str) -> Podcast {
     let (p, _) = PodcastRepo::get_or_create_for_url(&repo, &base().feed_url("fake", external_id))
         .await
         .unwrap();
-    repo.map_podcast("fake", external_id, p.id).await.unwrap();
+    repo.map_podcast("fake", external_id, p.id, false)
+        .await
+        .unwrap();
     p
 }
 
@@ -488,14 +494,8 @@ impl Provider for Probe {
         self.inner.episodes(config, podcast, since).await
     }
 
-    async fn media(
-        &self,
-        config: &Config,
-        podcast: &str,
-        episode: &str,
-        dest: &Path,
-    ) -> Result<Media, ProviderError> {
-        self.inner.media(config, podcast, episode, dest).await
+    async fn media(&self, config: &Config, request: &MediaRequest) -> Result<Media, ProviderError> {
+        self.inner.media(config, request).await
     }
 }
 
@@ -1583,7 +1583,7 @@ async fn my_providers_lists_accessible_podcasts_with_the_token() {
     let repo = app.repo();
     repo.ensure_provider("other", Utc::now()).await.unwrap();
     let o1 = podcast(&app, &base().feed_url("other", "o1")).await;
-    repo.map_podcast("other", "o1", o1.id).await.unwrap();
+    repo.map_podcast("other", "o1", o1.id, false).await.unwrap();
     settings_of(
         &app,
         "other",
@@ -1846,6 +1846,7 @@ fn field(key: &str, kind: FieldKind, required: bool, default: Option<Value>) -> 
         help: None,
         default,
         options: Vec::new(),
+        multiline: false,
     }
 }
 
@@ -1994,7 +1995,7 @@ async fn podcasts_under_the_old_base(app: &TestApp) -> (Podcast, Podcast) {
     let mut mapped = Vec::new();
     for id in ["p1", "p2"] {
         let p = podcast(app, &old_base().feed_url("fake", id)).await;
-        repo.map_podcast("fake", id, p.id).await.unwrap();
+        repo.map_podcast("fake", id, p.id, false).await.unwrap();
         mapped.push(p);
     }
     let (p1, p2) = (mapped[0].clone(), mapped[1].clone());
@@ -2087,6 +2088,8 @@ async fn rebase_moves_provider_feeds_to_the_new_base() {
         subscriptions: 1,
         subscription_changes: 1,
         episode_actions: 1,
+        episode_urls: 0,
+        episode_refs: 0,
     };
     let dry = rebase::run(&app.db, &config, false).await.unwrap();
     assert_eq!(
@@ -2150,7 +2153,7 @@ async fn rebase_moves_provider_feeds_to_the_new_base() {
     )
     .await;
     app.repo()
-        .map_podcast("fake", "p3", stray.id)
+        .map_podcast("fake", "p3", stray.id, false)
         .await
         .unwrap();
     let e = rebase::run(&app.db, &config_with_base(&app, "http://next.test"), true)

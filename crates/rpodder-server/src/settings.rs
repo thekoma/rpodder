@@ -146,6 +146,13 @@ static LOW_SPACE_GB: Setting = Setting {
     get: |c| from_u64(c.cache_low_space_gb),
     set: |c, v| c.cache_low_space_gb = to_u64(v),
 };
+static PREFETCH_EPISODES: Setting = Setting {
+    key: "cache.prefetch_episodes",
+    min: 0,
+    max: 50,
+    get: |c| i64::from(c.cache_prefetch_episodes),
+    set: |c, v| c.cache_prefetch_episodes = to_u32(v),
+};
 
 static CACHE_ENABLED: Setting = Setting {
     key: "cache.enabled",
@@ -156,7 +163,7 @@ static CACHE_ENABLED: Setting = Setting {
 };
 
 /// Every editable setting, in the order the admin API lists them.
-pub static SETTINGS: [&Setting; 10] = [
+pub static SETTINGS: [&Setting; 11] = [
     &BACKFILL_EPISODES,
     &EPISODES_PER_PODCAST,
     &DAILY_MB,
@@ -167,6 +174,7 @@ pub static SETTINGS: [&Setting; 10] = [
     &MAX_GB,
     &LOW_SPACE_GB,
     &CACHE_ENABLED,
+    &PREFETCH_EPISODES,
 ];
 
 fn find(key: &str) -> Option<&'static Setting> {
@@ -182,6 +190,9 @@ pub struct CacheLimits {
     pub low_space_bytes: i64,
     /// The instance switch: off stops every read and store, not eviction.
     pub enabled: bool,
+    /// Newest plugin episodes without a public audio link downloaded ahead
+    /// per followed podcast; 0 = only on play (docs/specs/provider-media.md).
+    pub prefetch_episodes: u32,
 }
 
 /// Configuration values outside the range are clamped to it.
@@ -192,6 +203,7 @@ impl From<&AppConfig> for CacheLimits {
             max_bytes: MAX_GB.clamped(cfg).saturating_mul(GIB),
             low_space_bytes: LOW_SPACE_GB.clamped(cfg).saturating_mul(GIB),
             enabled: CACHE_ENABLED.clamped(cfg) == 1,
+            prefetch_episodes: to_u32(PREFETCH_EPISODES.clamped(cfg)),
         }
     }
 }
@@ -451,6 +463,7 @@ mod tests {
                 max_bytes: 20 * GIB,
                 low_space_bytes: 2 * GIB,
                 enabled: true,
+                prefetch_episodes: 3,
             }
         );
         assert_eq!(e.values["cache.enabled"], 1);

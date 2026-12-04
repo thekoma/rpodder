@@ -110,3 +110,40 @@ export function replacedBuiltinName(message: string): string | null {
   const m = /the built-in (.+?);/.exec(message);
   return m ? m[1] : null;
 }
+
+/** The fields Add feed reads from a 200 of `POST /api/2/me/providers/resolve`. */
+export interface ResolveBody {
+  feed_url: string;
+  provider: string;
+}
+
+/**
+ * What Add feed does with a pasted address: subscribe to the plugin's feed, try the address as RSS
+ * (no plugin handles it, or the plugin turned it down), or show the message.
+ */
+export type ResolveOutcome =
+  | { kind: 'added'; feedUrl: string; provider: string }
+  | { kind: 'not_mine' }
+  | { kind: 'error'; message: string };
+
+const RESOLVE_FAILED = "Couldn't add the address, try again.";
+
+/** The outcome of a resolve answer: `status` 0 is a network error, `code` the body's `error`. */
+export function resolveOutcome(status: number, code?: string, body?: ResolveBody): ResolveOutcome {
+  if (status === 200) {
+    if (!body || typeof body.feed_url !== 'string' || body.feed_url === '') {
+      return { kind: 'error', message: RESOLVE_FAILED };
+    }
+    return { kind: 'added', feedUrl: body.feed_url, provider: body.provider };
+  }
+  // 404 only with rpodder's own code: a proxy's 404 must not turn into an RSS subscription.
+  if ((status === 404 && code === 'no_provider') || status === 422) return { kind: 'not_mine' };
+  const message =
+    status === 409 ? 'This plugin already holds as many podcasts as it can.'
+    : status === 429 ? 'Too many attempts, try again in a while.'
+    : status === 502 ? 'The plugin for this address is not available right now.'
+    : status === 503 && code === 'cache_off' ? 'Episodes from this plugin need the episode cache, which is off.'
+    : status === 504 || status === 0 ? 'The server did not answer in time. The channel may have been added: try again.'
+    : RESOLVE_FAILED;
+  return { kind: 'error', message };
+}

@@ -19,6 +19,7 @@ use rpodder_core::error::AppError;
 use rpodder_core::own_feeds::FeedBase;
 use rpodder_core::repo::{PodcastRepo, ProviderRepo};
 use rpodder_core::types::{Podcast, ProviderPodcastRow};
+use rpodder_db::Db;
 use rpodder_feed::ParsedEpisode;
 use rpodder_provider_sdk::{Config, ProviderEpisode, ProviderError, ProviderPodcast};
 
@@ -173,7 +174,7 @@ pub async fn sync_provider(
     let started = Utc::now();
 
     // 1. Config, read once with the lock held.
-    let (rev, config) = load_config(state, &entry).await?;
+    let (rev, config) = load_config(&state.db, &entry).await?;
     let book = book.with_rev(rev);
     let config = match config {
         Ok(config) => config,
@@ -231,16 +232,16 @@ pub async fn sync_provider(
 }
 
 /// Step 1: the row's `settings_rev`, and the plugin's `Config` built from the
-/// effective settings, or the required keys that have no value.
-async fn load_config(
-    state: &AppState,
+/// effective settings, or the required keys that have no value. Also used
+/// by the media and resolve calls (providers/media.rs, providers/resolve.rs).
+pub(crate) async fn load_config(
+    db: &Db,
     entry: &Entry,
 ) -> Result<(i64, Result<Config, Vec<String>>), SyncError> {
     let id = entry.describe.id.as_str();
-    let row = with_repo!(&*state.db, |repo| ProviderRepo::get_provider(&repo, id)
-        .await)
-    .map_err(SyncError::Db)?
-    .ok_or_else(|| SyncError::Db(AppError::NotFound(format!("provider {id}"))))?;
+    let row = with_repo!(db, |repo| ProviderRepo::get_provider(&repo, id).await)
+        .map_err(SyncError::Db)?
+        .ok_or_else(|| SyncError::Db(AppError::NotFound(format!("provider {id}"))))?;
     let stored = parse_stored(&row.config).unwrap_or_default();
     let effective = effective_config(&stored, &entry.describe.config);
     let missing = missing_required(&entry.describe.config, &effective);
@@ -252,16 +253,16 @@ async fn load_config(
     Ok((row.settings_rev, config))
 }
 
-/// What steps 3 and 4 gather.
+/// What steps 3 and 4 gather (and a resolve's first read).
 #[derive(Default)]
-struct Run {
-    report: SyncReport,
+pub(crate) struct Run {
+    pub(crate) report: SyncReport,
     /// The first error, shown on the admin card as `last_sync_error`.
-    first_error: Option<String>,
+    pub(crate) first_error: Option<String>,
 }
 
 impl Run {
-    fn keep(&mut self, error: String) {
+    pub(crate) fn keep(&mut self, error: String) {
         self.first_error.get_or_insert(error);
     }
 }
@@ -286,7 +287,7 @@ async fn store_podcasts(
     }
     let mut stored = HashMap::new();
     for p in &listed {
-        if !valid_podcast_id(&p.id) {
+        if !valid_plugin_id(&p.id) {
             warn!(provider = %provider, id_len = p.id.chars().count(), "provider podcast skipped: invalid id");
             run.report.podcasts_invalid += 1;
             continue;
@@ -306,8 +307,9 @@ async fn store_podcasts(
 }
 
 /// Creates the provider podcast at its feed URL (or finds it), maps it, and
-/// writes its metadata when it changed.
-async fn store_podcast(
+/// writes its metadata when it changed. Also stores a resolved podcast
+/// (providers/resolve.rs), which then maps it again as resolved.
+pub(crate) async fn store_podcast(
     state: &AppState,
     feed_base: &FeedBase,
     provider: &str,
@@ -319,7 +321,7 @@ async fn store_podcast(
     let (mut podcast, _) = with_repo!(db, |repo| PodcastRepo::get_or_create_for_url(&repo, &url)
         .await)?;
     with_repo!(db, |repo| ProviderRepo::map_podcast(
-        &repo, provider, &p.id, podcast.id
+        &repo, provider, &p.id, podcast.id, false
     )
     .await)?;
     podcast.title = clean_text(&p.title, SHORT_TEXT_MAX);
@@ -337,8 +339,9 @@ async fn store_podcast(
     Ok(podcast)
 }
 
-/// Step 4: reads the episodes of every listed podcast that is due and stores
-/// them. Returns the error that ended the provider's cycle, if one did.
+/// Step 4: reads the episodes of every listed podcast that is due, and of
+/// every resolved podcast someone follows, and stores them. Returns the
+/// error that ended the provider's cycle, if one did.
 async fn sync_episodes(
     state: &AppState,
     entry: &Entry,
@@ -361,13 +364,38 @@ async fn sync_episodes(
             return None;
         }
     };
-    // Rows the provider no longer lists are left alone.
+    // Episodes without a public audio link are fetched through the plugin,
+    // which needs the cache, switched on.
+    let media = entry.describe.media && state.cache_on().is_some();
+    let mut followed_stored = false;
+    // Rows the provider no longer lists are left alone, unless a user
+    // resolved them and someone follows them.
     for row in rows {
         if !is_due(&row, now, all_due) {
             continue;
         }
-        let Some(podcast) = podcasts.remove(&row.external_id) else {
-            continue;
+        let podcast = match podcasts.remove(&row.external_id) {
+            Some(podcast) => podcast,
+            None if row.resolved && row.subscribers > 0 => {
+                match with_repo!(&*state.db, |repo| PodcastRepo::find_by_id(
+                    &repo,
+                    row.podcast_id
+                )
+                .await)
+                {
+                    Ok(Some(podcast)) => podcast,
+                    Ok(None) => {
+                        warn!(provider = %id, external_id = %row.external_id, "resolved podcast skipped: the podcast is gone");
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(provider = %id, external_id = %row.external_id, error = %e, "resolved podcast skipped: database error");
+                        run.keep(format!("{}: database error", row.external_id));
+                        continue;
+                    }
+                }
+            }
+            None => continue,
         };
         let since = if full_read(row.last_synced_at, now, all_due) {
             None
@@ -380,36 +408,68 @@ async fn sync_episodes(
             .await
         {
             Ok(episodes) => {
-                store_podcast_episodes(state, id, &row, podcast, episodes, now, run).await
+                followed_stored |= row.subscribers > 0;
+                store_podcast_episodes(state, id, &row, podcast, episodes, media, now, run).await;
             }
             Err(e) => {
                 run.keep(format!("{}: {}", row.external_id, error_text(&e)));
                 // A hung plugin costs one timeout, and refused credentials or
                 // a refused client are not sent more requests.
                 if ends_cycle(&e) {
+                    wake_prefetch(state, media && followed_stored);
                     return Some(e);
                 }
             }
         }
     }
+    wake_prefetch(state, media && followed_stored);
     None
+}
+
+/// Wakes the cache's prefetch when `wake`: episodes of a followed media
+/// podcast were stored.
+pub(crate) fn wake_prefetch(state: &AppState, wake: bool) {
+    if let (true, Some(cache)) = (wake, &state.cache) {
+        cache.wake_prefetch();
+    }
+}
+
+/// What `map_episodes` needs to give an episode without a public audio link
+/// rpodder's own media URL, which the cache fetches through the plugin.
+#[derive(Clone, Copy)]
+pub(crate) struct OwnMedia<'a> {
+    pub base: &'a FeedBase,
+    pub provider: &'a str,
+    pub podcast: &'a str,
 }
 
 /// Stores one read of a podcast's episodes and updates the podcast. An
 /// incomplete store leaves `last_synced_at`, so the podcast is read again,
-/// with the same `since`, when it is next due.
-async fn store_podcast_episodes(
+/// with the same `since`, when it is next due. With `media` (the plugin
+/// fetches audio and the cache is on), episodes without a public audio link
+/// get rpodder's own media URL instead of being dropped.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn store_podcast_episodes(
     state: &AppState,
     provider: &str,
     row: &ProviderPodcastRow,
     mut podcast: Podcast,
     episodes: Vec<ProviderEpisode>,
+    media: bool,
     now: DateTime<Utc>,
     run: &mut Run,
 ) {
     let db = &*state.db;
     let label = format!("{provider}/{}", row.external_id);
-    let (mut parsed, no_media) = map_episodes(episodes);
+    let own_media = match (media, state.feed_base.as_ref()) {
+        (true, Some(base)) => Some(OwnMedia {
+            base,
+            provider,
+            podcast: &row.external_id,
+        }),
+        _ => None,
+    };
+    let (mut parsed, no_media) = map_episodes(episodes, own_media);
     run.report.episodes_skipped_no_media += no_media;
     feed_updater::cap_episodes(&mut parsed, &label);
     let stored =
@@ -455,16 +515,29 @@ fn count(n: i64) -> usize {
     usize::try_from(n).unwrap_or(0)
 }
 
-/// The plugin's episodes as a feed read gives them; those without a usable
-/// media URL are dropped and counted.
-fn map_episodes(episodes: Vec<ProviderEpisode>) -> (Vec<ParsedEpisode>, usize) {
+/// The plugin's episodes as a feed read gives them. One without a usable
+/// media URL gets rpodder's own media URL with `own_media` (and a valid id),
+/// and is otherwise dropped and counted.
+fn map_episodes(
+    episodes: Vec<ProviderEpisode>,
+    own_media: Option<OwnMedia<'_>>,
+) -> (Vec<ParsedEpisode>, usize) {
     let mut no_media = 0;
     let parsed = episodes
         .into_iter()
-        .filter_map(|e| {
-            let Some(media) = e.media.as_deref().and_then(clean_url) else {
-                no_media += 1;
-                return None;
+        .filter_map(|mut e| {
+            let media = match (e.media.as_deref().and_then(clean_url), own_media) {
+                (Some(media), _) => media,
+                (None, Some(own)) if valid_plugin_id(&e.id) => {
+                    // The cache only keeps audio: another type would mislabel
+                    // the enclosure.
+                    e.mimetype = e.mimetype.filter(|m| m.starts_with("audio/"));
+                    own.base.media_url(own.provider, own.podcast, &e.id)
+                }
+                _ => {
+                    no_media += 1;
+                    return None;
+                }
             };
             Some(ParsedEpisode {
                 guid: e.guid.or(Some(e.id)),
@@ -503,10 +576,10 @@ pub fn full_read(last_synced: Option<DateTime<Utc>>, now: DateTime<Utc>, all_due
     all_due || last_synced.is_none_or(|last| last.date_naive() < now.date_naive())
 }
 
-/// A podcast id the sync accepts: 1 to 128 characters, no control
-/// characters, not `.` or `..` (which `Url::path_segments_mut` would
-/// resolve).
-fn valid_podcast_id(id: &str) -> bool {
+/// A podcast or episode id the sync (and resolve) accepts: 1 to 128
+/// characters, no control characters, not `.` or `..` (which
+/// `Url::path_segments_mut` would resolve).
+pub(crate) fn valid_plugin_id(id: &str) -> bool {
     let len = id.chars().count();
     (1..=PODCAST_ID_MAX).contains(&len)
         && id != "."
@@ -592,8 +665,7 @@ impl<'a> Bookkeeping<'a> {
     }
 
     async fn health_of(&self, e: &ProviderError) {
-        let detail = Some(e.detail()).filter(|d| !d.is_empty());
-        self.health(e.kind(), detail).await;
+        record_health(&self.state.db, self.id, self.rev, e).await;
     }
 
     async fn health(&self, health: &str, message: Option<&str>) {
@@ -614,6 +686,20 @@ impl<'a> Bookkeeping<'a> {
         if let Err(e) = written {
             warn!(provider = %id, error = %e, "provider sync result not stored");
         }
+    }
+}
+
+/// Writes `e` as the provider's health, as the admin card shows it. A no-op
+/// once a settings change moved `settings_rev` past `rev`. Failures are
+/// logged. The sync calls it, and so do media and resolve calls that fail
+/// with `auth`, `blocked` or `limited`.
+pub(crate) async fn record_health(db: &Db, id: &str, rev: Option<i64>, e: &ProviderError) {
+    let detail = Some(e.detail()).filter(|d| !d.is_empty());
+    let written = with_repo!(db, |repo| {
+        ProviderRepo::set_health(&repo, id, e.kind(), detail, Utc::now(), rev).await
+    });
+    if let Err(e) = written {
+        warn!(provider = %id, error = %e, "provider health not stored");
     }
 }
 
@@ -666,13 +752,13 @@ mod tests {
     #[test]
     fn podcast_ids_are_checked() {
         for refused in [".", "..", ""] {
-            assert!(!valid_podcast_id(refused), "{refused:?}");
+            assert!(!valid_plugin_id(refused), "{refused:?}");
         }
-        assert!(!valid_podcast_id(&"x".repeat(129)));
-        assert!(!valid_podcast_id("a\u{0}b"));
-        assert!(valid_podcast_id(&"x".repeat(128)));
-        assert!(valid_podcast_id("a b"));
-        assert!(valid_podcast_id("..."));
+        assert!(!valid_plugin_id(&"x".repeat(129)));
+        assert!(!valid_plugin_id("a\u{0}b"));
+        assert!(valid_plugin_id(&"x".repeat(128)));
+        assert!(valid_plugin_id("a b"));
+        assert!(valid_plugin_id("..."));
     }
 
     #[test]
@@ -704,6 +790,7 @@ mod tests {
             podcast_id: uuid::Uuid::now_v7(),
             last_synced_at: last,
             subscribers,
+            resolved: false,
         };
         assert!(is_due(&row(None, 0), now, false));
         let recent = Some(now - Duration::minutes(10));
@@ -750,11 +837,14 @@ mod tests {
             mimetype: None,
             media: media.map(Into::into),
         };
-        let (parsed, no_media) = map_episodes(vec![
-            episode("e1", Some("https://m.test/e1.mp3")),
-            episode("e2", None),
-            episode("e3", Some("javascript:x/e3.mp3")),
-        ]);
+        let (parsed, no_media) = map_episodes(
+            vec![
+                episode("e1", Some("https://m.test/e1.mp3")),
+                episode("e2", None),
+                episode("e3", Some("javascript:x/e3.mp3")),
+            ],
+            None,
+        );
         assert_eq!(no_media, 2);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].guid.as_deref(), Some("e1"), "the id is the guid");
@@ -764,5 +854,52 @@ mod tests {
             parsed[0].media_url.as_deref(),
             Some("https://m.test/e1.mp3")
         );
+    }
+
+    #[test]
+    fn episodes_without_media_get_own_media_urls() {
+        let base = FeedBase::new("https://pod.example/r").unwrap();
+        let own = OwnMedia {
+            base: &base,
+            provider: "fake",
+            podcast: "p1",
+        };
+        let episode = |id: &str, media: Option<&str>, mimetype: Option<&str>| ProviderEpisode {
+            id: id.into(),
+            title: id.into(),
+            description: String::new(),
+            guid: None,
+            link: None,
+            released: None,
+            duration: None,
+            filesize: Some(42),
+            mimetype: mimetype.map(Into::into),
+            media: media.map(Into::into),
+        };
+        let (parsed, no_media) = map_episodes(
+            vec![
+                episode("pub", Some("https://m.test/a.mp3"), Some("video/mp4")),
+                episode("e 1", None, Some("audio/webm")),
+                episode("vid", None, Some("video/mp4")),
+                episode("..", None, None),
+            ],
+            Some(own),
+        );
+        assert_eq!(no_media, 1, "an invalid id is still dropped");
+        let urls: Vec<_> = parsed
+            .iter()
+            .map(|p| p.media_url.clone().unwrap())
+            .collect();
+        assert_eq!(urls[0], "https://m.test/a.mp3", "a public link wins");
+        assert_eq!(urls[1], base.media_url("fake", "p1", "e 1"));
+        assert_eq!(urls[2], base.media_url("fake", "p1", "vid"));
+        assert_eq!(
+            parsed[0].mimetype.as_deref(),
+            Some("video/mp4"),
+            "unchanged"
+        );
+        assert_eq!(parsed[1].mimetype.as_deref(), Some("audio/webm"));
+        assert_eq!(parsed[2].mimetype, None, "only audio types are kept");
+        assert_eq!(parsed[1].filesize, Some(42));
     }
 }

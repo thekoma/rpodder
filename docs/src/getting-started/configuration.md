@@ -137,6 +137,7 @@ An optional shared cache of episode files for the web player. See [Episode cache
 | `RPODDER_CACHE_RETENTION_DAYS` | `30` | Delete a file unused for this many days (1 to 365). Editable in **Server settings** (the gear in the top bar) |
 | `RPODDER_CACHE_MAX_GB` | `20` | Total size cap in GB (1 to 100000). Editable in **Server settings** (the gear in the top bar) |
 | `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend: keep at least this much free space on the cache directory's disk, in GB; `0` turns it off. Ignored for S3. Editable in **Server settings** (the gear in the top bar) |
+| `RPODDER_CACHE_PREFETCH_EPISODES` | `3` | For plugins that fetch the audio themselves (episodes without a public link): how many of the newest episodes of each followed podcast are downloaded ahead, one at a time, while the cache is otherwise idle (0 to 50; `0` = only when someone plays them). These downloads count toward `RPODDER_ANALYSIS_DAILY_MB`. Editable in **Server settings** (the gear in the top bar) |
 
 GB and MB mean 2^30 and 2^20 bytes. If the backend is `s3` and a setting is missing, or the cache directory can't be written, the server logs an error and runs with the cache off; **Server settings** shows why, and so does the [Status](../admin-guide/server-status.md) page.
 
@@ -153,6 +154,8 @@ Plugins that turn podcasts published behind a login into feeds for the users you
 `RPODDER_BASE_URL` is required for provider feeds. Without it the plugins load and can be configured in the Admin page, but nothing is synced and the feeds answer `404`. Once provider podcasts exist, keep it the same: rpodder refuses to start when it is emptied or changed, and `rpodder providers rebase` moves the feeds to a new address (see [Keeping the address stable](../admin-guide/providers.md#keeping-the-address-stable)).
 
 None of these can be changed in **Settings → Server**. The optional GitHub token is saved in the Admin page, not in the configuration.
+
+A plugin that fetches the audio itself (episodes without a public link, such as a YouTube channel) needs the episode cache: with the cache off (`RPODDER_CACHE_BACKEND=off`, or switched off in **Server settings**) its episodes are skipped, and users cannot add its pages from **Add feed**. `RPODDER_CACHE_PREFETCH_EPISODES` sets how many of them are downloaded ahead.
 
 ### Podcast Index
 

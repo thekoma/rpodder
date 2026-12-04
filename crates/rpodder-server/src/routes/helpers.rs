@@ -310,9 +310,9 @@ pub(crate) struct FeedLinks {
 impl FeedLinks {
     /// With `X-Rpodder-Canonical-Feeds: 1`, links without a token and no
     /// query. Otherwise the user's token, read (and created on first use)
-    /// only when one of `urls` (every podcast URL the response will hold) is
-    /// an own feed URL: a user with no provider podcast causes no token query
-    /// and no token row.
+    /// only when one of `urls` (every podcast and episode URL the response
+    /// will hold) is an own feed or media URL: a user with no provider
+    /// podcast causes no token query and no token row.
     pub(crate) async fn for_urls<'a>(
         state: &AppState,
         headers: &HeaderMap,
@@ -324,9 +324,10 @@ impl FeedLinks {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim() == "1");
         if canonical_only
-            || !urls
-                .into_iter()
-                .any(|url| own_feeds::parse_own_feed(url).is_some())
+            || !urls.into_iter().any(|url| {
+                own_feeds::parse_own_feed(url).is_some()
+                    || own_feeds::parse_own_media(url).is_some()
+            })
         {
             return Ok(Self { token: None });
         }
@@ -341,10 +342,13 @@ impl FeedLinks {
         Ok(Self { token: Some(token) })
     }
 
-    /// An own feed URL becomes its canonical form, plus `?token=<token>`
-    /// when there is a token; any other URL is returned unchanged.
+    /// An own feed or media URL becomes its canonical form, plus
+    /// `?token=<token>` when there is a token; any other URL is returned
+    /// unchanged.
     pub(crate) fn link(&self, url: &str) -> String {
-        let Some(canonical) = own_feeds::feed_base().and_then(|base| base.canonical(url)) else {
+        let canonical = own_feeds::feed_base()
+            .and_then(|base| base.canonical(url).or_else(|| base.canonical_media(url)));
+        let Some(canonical) = canonical else {
             return url.to_string();
         };
         match &self.token {

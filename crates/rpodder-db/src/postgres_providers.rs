@@ -74,6 +74,7 @@ struct MappingRow {
     podcast_id: Uuid,
     last_synced_at: Option<DateTime<Utc>>,
     subscribers: i64,
+    resolved: bool,
 }
 
 async fn provider_by_id<'e>(
@@ -104,6 +105,20 @@ macro_rules! access_rule {
 }
 
 /// The four columns `rebase_feed_urls` rewrites, each with the pairs as a set.
+/// `$1` podcast ids, `$2` old prefixes, `$3` new prefixes (one per move).
+/// substr instead of LIKE, so that `_` and `%` in a base are literal.
+const MEDIA_UPDATES: [&str; 2] = [
+    "UPDATE episode_urls t SET url = m.new_prefix || substr(t.url, length(m.old_prefix) + 1)
+     FROM episodes e, unnest($1::uuid[], $2::text[], $3::text[]) AS m(podcast_id, old_prefix, new_prefix)
+     WHERE e.id = t.episode_id AND e.podcast_id = m.podcast_id
+       AND substr(t.url, 1, length(m.old_prefix)) = m.old_prefix",
+    "UPDATE episode_actions t
+     SET episode_ref_url = m.new_prefix || substr(t.episode_ref_url, length(m.old_prefix) + 1)
+     FROM episodes e, unnest($1::uuid[], $2::text[], $3::text[]) AS m(podcast_id, old_prefix, new_prefix)
+     WHERE e.id = t.episode_id AND e.podcast_id = m.podcast_id
+       AND substr(t.episode_ref_url, 1, length(m.old_prefix)) = m.old_prefix",
+];
+
 const REBASE_UPDATES: [&str; 4] = [
     "UPDATE podcast_urls t SET url = p.new_url
      FROM unnest($1::text[], $2::text[]) AS p(old_url, new_url) WHERE t.url = p.old_url",
@@ -348,15 +363,19 @@ impl ProviderRepo for PgRepo {
         provider_id: &str,
         external_id: &str,
         podcast_id: Uuid,
+        resolved: bool,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO provider_podcasts (provider_id, external_id, podcast_id)
-             VALUES ($1, $2, $3)
-             ON CONFLICT (provider_id, external_id) DO UPDATE SET podcast_id = EXCLUDED.podcast_id",
+            "INSERT INTO provider_podcasts (provider_id, external_id, podcast_id, resolved)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (provider_id, external_id) DO UPDATE SET
+                 podcast_id = EXCLUDED.podcast_id,
+                 resolved = provider_podcasts.resolved OR EXCLUDED.resolved",
         )
         .bind(provider_id)
         .bind(external_id)
         .bind(podcast_id)
+        .bind(resolved)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -366,7 +385,7 @@ impl ProviderRepo for PgRepo {
     async fn provider_podcasts(&self, provider_id: &str) -> Result<Vec<ProviderPodcastRow>> {
         let rows: Vec<MappingRow> = sqlx::query_as(
             "SELECT pp.provider_id, pp.external_id, pp.podcast_id, pp.last_synced_at,
-                    p.subscribers
+                    p.subscribers, pp.resolved
              FROM provider_podcasts pp JOIN podcasts p ON p.id = pp.podcast_id
              WHERE pp.provider_id = $1",
         )
@@ -382,6 +401,7 @@ impl ProviderRepo for PgRepo {
                 podcast_id: r.podcast_id,
                 last_synced_at: r.last_synced_at,
                 subscribers: r.subscribers,
+                resolved: r.resolved,
             })
             .collect();
         // Byte order of the id: PostgreSQL's collation could order it otherwise.
@@ -424,9 +444,10 @@ impl ProviderRepo for PgRepo {
     async fn rebase_feed_urls(
         &self,
         pairs: &[(String, String)],
+        media: &[MediaMove],
         apply: bool,
     ) -> Result<RebaseCounts> {
-        if pairs.is_empty() {
+        if pairs.is_empty() && media.is_empty() {
             return Ok(RebaseCounts::default());
         }
         let (old, new): (Vec<&str>, Vec<&str>) =
@@ -442,6 +463,22 @@ impl ProviderRepo for PgRepo {
                 .map_err(db_err)?
                 .rows_affected() as i64;
         }
+        // Own media URLs: one set-based UPDATE per column over all moves.
+        let ids: Vec<Uuid> = media.iter().map(|m| m.podcast_id).collect();
+        let olds: Vec<&str> = media.iter().map(|m| m.old_prefix.as_str()).collect();
+        let news: Vec<&str> = media.iter().map(|m| m.new_prefix.as_str()).collect();
+        let mut moved = [0i64; 2];
+        for (n, sql) in moved.iter_mut().zip(MEDIA_UPDATES) {
+            *n = sqlx::query(sql)
+                .bind(&ids)
+                .bind(&olds)
+                .bind(&news)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .rows_affected() as i64;
+        }
+        let [episode_urls, episode_refs] = moved;
         if apply {
             tx.commit().await.map_err(db_err)?;
         } else {
@@ -458,6 +495,8 @@ impl ProviderRepo for PgRepo {
             subscriptions,
             subscription_changes,
             episode_actions,
+            episode_urls,
+            episode_refs,
         })
     }
 

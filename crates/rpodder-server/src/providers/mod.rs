@@ -43,7 +43,10 @@ macro_rules! with_repo {
 pub mod config;
 pub mod feed;
 pub mod install;
+pub mod media;
+pub(crate) mod plugin_call;
 pub mod rebase;
+pub mod resolve;
 pub mod sync;
 
 /// The per-plugin working directories live under `{dir}/.state/`.

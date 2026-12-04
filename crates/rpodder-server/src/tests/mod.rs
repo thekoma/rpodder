@@ -41,6 +41,7 @@ use rpodder_provider_sdk::Provider;
 use crate::analysis::copy_queue::CopyQueue;
 use crate::cache::EpisodeCache;
 use crate::config::AppConfig;
+use crate::providers::media::PluginMediaHandle;
 use crate::providers::{Entry, Origin, Providers};
 use crate::settings::LiveSettings;
 use crate::state::AppState;
@@ -99,9 +100,10 @@ impl TestApp {
         let config: AppConfig = serde_json::from_value(config).unwrap();
         let copies = Arc::new(CopyQueue::default());
         let settings = LiveSettings::load(&config, &db).await.unwrap();
-        let (cache, cache_status) =
-            EpisodeCache::from_config(&config, db.clone(), settings.clone()).await;
         let providers = Providers::new(&config, builtins);
+        let plugins = PluginMediaHandle::new(providers.clone(), db.clone());
+        let (cache, cache_status) =
+            EpisodeCache::from_config(&config, db.clone(), settings.clone(), Some(plugins)).await;
         let feed_base = FeedBase::new(&config.base_url);
         let state = AppState {
             db: db.clone(),

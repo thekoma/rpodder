@@ -1,6 +1,9 @@
 //! Own feed URLs: the RSS feeds rpodder serves for provider podcasts at
 //! `{RPODDER_BASE_URL}/feeds/{provider}/{external_id}.xml`
-//! (docs/specs/provider-plugins.md, "rpodder: own feed URLs").
+//! (docs/specs/provider-plugins.md, "rpodder: own feed URLs"), and own media
+//! URLs, `{RPODDER_BASE_URL}/feeds/{provider}/{external_id}/media/{episode}`,
+//! for episodes rpodder fetches through the plugin
+//! (docs/specs/provider-media.md, "Own media URLs").
 //!
 //! The canonical URL of a provider podcast marks it for the code that has a
 //! URL and no podcast id: the privacy heuristics, `podcast_key` and the feed
@@ -62,18 +65,7 @@ impl FeedBase {
     /// None). Query and fragment are ignored.
     pub fn parse(&self, url: &str) -> Option<(String, String)> {
         let url = Url::parse(&normalize_url(url)).ok()?;
-        if url.scheme() != self.base.scheme()
-            || url.host_str() != self.base.host_str()
-            || url.port_or_known_default() != self.base.port_or_known_default()
-        {
-            return None;
-        }
-        let base = self.base_segments();
-        let segments: Vec<&str> = url.path_segments()?.collect();
-        if segments.len() != base.len() + 3 || segments[..base.len()] != base[..] {
-            return None;
-        }
-        let &[feeds, provider, file] = &segments[base.len()..] else {
+        let &[feeds, provider, file] = self.tail(&url)?.as_slice() else {
             return None;
         };
         if feeds != "feeds" {
@@ -92,6 +84,74 @@ impl FeedBase {
     pub fn canonical(&self, url: &str) -> Option<String> {
         let (provider, external_id) = self.parse(url)?;
         Some(self.feed_url(&provider, &external_id))
+    }
+
+    /// `normalize_url` of base + "/feeds/{provider}/{podcast}/media/{episode}",
+    /// each segment percent-encoded. `podcast` is the raw external id,
+    /// without the `.xml` of feed URLs.
+    pub fn media_url(&self, provider: &str, podcast: &str, episode: &str) -> String {
+        let mut url = self.base.clone();
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments
+                .pop_if_empty()
+                .extend(["feeds", provider, podcast, "media", episode]);
+        }
+        normalize_url(url.as_str())
+    }
+
+    /// base + "/feeds/{provider}/{podcast}/media/", with the trailing slash:
+    /// the prefix every media URL of that podcast starts with (rebase).
+    pub fn media_prefix(&self, provider: &str, podcast: &str) -> String {
+        let mut url = self.base.clone();
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments
+                .pop_if_empty()
+                .extend(["feeds", provider, podcast, "media", ""]);
+        }
+        url.to_string()
+    }
+
+    /// Some((provider, podcast, episode)) when `url`, after `normalize_url`,
+    /// has the base's origin and its path is the base's path followed by
+    /// exactly `feeds/<provider>/<podcast>/media/<episode>`, each part
+    /// non-empty and percent-decoded. Query and fragment are ignored.
+    pub fn parse_media(&self, url: &str) -> Option<(String, String, String)> {
+        let url = Url::parse(&normalize_url(url)).ok()?;
+        let &[feeds, provider, podcast, media, episode] = self.tail(&url)?.as_slice() else {
+            return None;
+        };
+        if feeds != "feeds" || media != "media" {
+            return None;
+        }
+        let (provider, podcast, episode) = (decode(provider)?, decode(podcast)?, decode(episode)?);
+        if provider.is_empty() || podcast.is_empty() || episode.is_empty() {
+            return None;
+        }
+        Some((provider, podcast, episode))
+    }
+
+    /// `parse_media`, then `media_url` of the result: the stored form,
+    /// without the token.
+    pub fn canonical_media(&self, url: &str) -> Option<String> {
+        let (provider, podcast, episode) = self.parse_media(url)?;
+        Some(self.media_url(&provider, &podcast, &episode))
+    }
+
+    /// The path segments of `url` after the base's own, when `url` has the
+    /// base's scheme, host and port and starts with the base's path.
+    fn tail<'u>(&self, url: &'u Url) -> Option<Vec<&'u str>> {
+        if url.scheme() != self.base.scheme()
+            || url.host_str() != self.base.host_str()
+            || url.port_or_known_default() != self.base.port_or_known_default()
+        {
+            return None;
+        }
+        let base = self.base_segments();
+        let segments: Vec<&str> = url.path_segments()?.collect();
+        if segments.len() < base.len() || segments[..base.len()] != base[..] {
+            return None;
+        }
+        Some(segments[base.len()..].to_vec())
     }
 
     /// The base's path segments; none for the root path.
@@ -140,6 +200,11 @@ pub fn feed_base() -> Option<&'static FeedBase> {
 /// `feed_base().and_then(|b| b.parse(url))`.
 pub fn parse_own_feed(url: &str) -> Option<(String, String)> {
     feed_base()?.parse(url)
+}
+
+/// `feed_base().and_then(|b| b.parse_media(url))`.
+pub fn parse_own_media(url: &str) -> Option<(String, String, String)> {
+    feed_base()?.parse_media(url)
 }
 
 /// The `token` query parameter of an own feed URL; None for any other URL or
@@ -374,5 +439,80 @@ mod tests {
         assert_eq!(base_of_feed_url("http://h/other/1.xml"), None);
         assert_eq!(base_of_feed_url("http://h/feeds/p/1.rss"), None);
         assert_eq!(base_of_feed_url("not a url"), None);
+    }
+
+    #[test]
+    fn media_url_round_trip() {
+        let long = "x".repeat(128);
+        for b in [base("http://h"), base("https://h:8443/rp")] {
+            for id in ["123", "a b", "ä/ö?#%", long.as_str()] {
+                let url = b.media_url("ytdlp", id, id);
+                assert_eq!(
+                    b.parse_media(&url),
+                    Some(("ytdlp".to_string(), id.to_string(), id.to_string())),
+                    "{url}"
+                );
+                assert_eq!(b.canonical_media(&url).as_deref(), Some(url.as_str()));
+                assert!(url.starts_with(&b.media_prefix("ytdlp", id)), "{url}");
+            }
+        }
+        assert_eq!(
+            base("http://h").media_url("ytdlp", "UC1", "v/1"),
+            "http://h/feeds/ytdlp/UC1/media/v%2F1"
+        );
+        assert_eq!(
+            base("http://h/rp").media_prefix("ytdlp", "UC1"),
+            "http://h/rp/feeds/ytdlp/UC1/media/"
+        );
+    }
+
+    #[test]
+    fn media_parse_refusals() {
+        let b = base("http://h");
+        for other in [
+            "http://other/feeds/p/1/media/e",
+            "https://h/feeds/p/1/media/e",
+            "http://h/feeds/p/1/media",
+            "http://h/feeds/p/1/media/e/extra",
+            "http://h/feeds/p/1/other/e",
+            "http://h/rss/p/1/media/e",
+            "http://h/feeds//1/media/e",
+            "http://h/feeds/p//media/e",
+            "http://h/feeds/p/1/media/%FF",
+            "not a url",
+        ] {
+            assert_eq!(b.parse_media(other), None, "{other}");
+        }
+        let rp = base("http://h/rp");
+        assert!(rp.parse_media("http://h/rp/feeds/p/1/media/e").is_some());
+        assert_eq!(rp.parse_media("http://h/feeds/p/1/media/e"), None);
+    }
+
+    #[test]
+    fn media_trailing_slash() {
+        let b = base("http://h");
+        assert_eq!(
+            b.parse_media("http://h/feeds/p/1/media/e/"),
+            b.parse_media("http://h/feeds/p/1/media/e")
+        );
+        assert!(b.parse_media("http://h/feeds/p/1/media/e/").is_some());
+    }
+
+    #[test]
+    fn canonical_media_drops_token() {
+        let b = base("http://h");
+        assert_eq!(
+            b.canonical_media("http://h/feeds/p/1/media/e?token=abc")
+                .as_deref(),
+            Some("http://h/feeds/p/1/media/e")
+        );
+        assert_eq!(b.canonical_media("http://h/feeds/p/1.xml"), None);
+    }
+
+    #[test]
+    fn feed_and_media_urls_do_not_cross() {
+        let b = base("http://h");
+        assert_eq!(b.parse(&b.media_url("p", "1", "e")), None);
+        assert_eq!(b.parse_media(&b.feed_url("p", "1")), None);
     }
 }

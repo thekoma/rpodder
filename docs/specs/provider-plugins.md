@@ -1580,12 +1580,9 @@ Each step ends green. Commits happen only when the user asks.
 
 ## Out-of-scope follow-ups
 
-- rpodder calling `media()`:
-  - a `/feeds/{provider}/{id}/media/{episode}` redirect route for expiring `Url` answers;
-  - `File` answers adopted into the shared episode cache through `EpisodeCacheRepo::adopt_entry`;
-  - analysis of those episodes.
+- rpodder calling `media()`: done in [provider-media.md](provider-media.md) (`File` answers through the shared episode cache, the media route, prefetch, `resolve` from Add feed). Still open there: `Url` answers, and analysis of those episodes.
 - A file store that rpodder manages for plugins (the user's request, 2026-12-03, for the next version), so plugins stop managing their own files. Today an external plugin gets `{dir}/.state/<file name>/` as its working directory, `HOME` and `TMPDIR`, on local disk with no size cap and no cleanup, and a built-in gets nothing. The SDK would give each plugin two things. The first is a cache with keys and expiry, backed by the shared episode cache's backend (disk, or S3 in a cloud install), with a namespace and a size cap per plugin. The second is a local scratch directory for temporary work, emptied by rpodder. A `File` answer would be written there and adopted into the episode cache.
-- A YouTube plugin (yt-dlp extracting the audio) or a Spotify one needs `File`, so it waits for the item above. Its list of channels or shows already fits a `text_list` setting.
+- A YouTube plugin (yt-dlp extracting the audio) or a Spotify one needs `File`: rpodder's side is in [provider-media.md](provider-media.md). Its list of channels or shows already fits a `text_list` setting.
 - `migrate_config(from_version, config) -> config`, an optional plugin call, so a renamed or removed setting can keep its value. This is Home Assistant's `async_migrate_entry`.
 - Remote providers over HTTP, through the same trait and an SDK `serve_http`.
 - An admin nav badge when plugin updates are available.

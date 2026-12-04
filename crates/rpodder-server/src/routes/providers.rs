@@ -284,6 +284,64 @@ async fn user_feed_token(state: &AppState, user_id: Uuid) -> Result<String, Stat
     .map_err(internal)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ResolveBody {
+    pub url: String,
+}
+
+/// POST /api/2/me/providers/resolve `{"url": ...}`: the URL turned into a
+/// provider podcast by the plugin that claims its host
+/// (docs/specs/provider-media.md, "Resolve"). Errors are
+/// `{"error": code, "message": text}`.
+pub async fn resolve_url(
+    State(state): State<AppState>,
+    Extension(auth_user): Extension<AuthUser>,
+    Json(body): Json<ResolveBody>,
+) -> Result<Json<crate::providers::resolve::Resolved>, ApiError> {
+    use crate::providers::resolve::{ResolveFailure, resolve};
+
+    match resolve(&state, auth_user.0.id, &body.url).await {
+        Ok(r) => Ok(Json(r)),
+        Err(failure) => Err(match failure {
+            ResolveFailure::NoProvider => ApiError::new(
+                StatusCode::NOT_FOUND,
+                "no_provider",
+                "No plugin handles this address.",
+            ),
+            ResolveFailure::Unavailable => ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "provider_unavailable",
+                "The plugin for this address is not available right now.",
+            ),
+            ResolveFailure::CacheOff => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cache_off",
+                "Episodes from this plugin need the episode cache, which is off.",
+            ),
+            ResolveFailure::RateLimited => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "Too many attempts, try again in a while.",
+            ),
+            ResolveFailure::NotResolvable => ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_resolvable",
+                "The plugin cannot add this address.",
+            ),
+            ResolveFailure::Full => ApiError::new(
+                StatusCode::CONFLICT,
+                "provider_full",
+                "This plugin already holds as many podcasts as it can.",
+            ),
+            ResolveFailure::Internal => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "internal error",
+            ),
+        }),
+    }
+}
+
 /// Whether the user can read at least one provider that has podcasts (the
 /// `providers` flag of `GET /api/2/me`). False on a database error, which is
 /// logged.

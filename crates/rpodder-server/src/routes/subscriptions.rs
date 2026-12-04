@@ -711,7 +711,11 @@ pub async fn combined_updates(
         add.iter()
             .map(|p| p.url.as_str())
             .chain(remove.iter().map(String::as_str))
-            .chain(updates.iter().map(|u| u.podcast_url.as_str())),
+            .chain(
+                updates
+                    .iter()
+                    .flat_map(|u| [u.podcast_url.as_str(), u.url.as_str()]),
+            ),
     )
     .await?;
     let add = add
@@ -726,6 +730,7 @@ pub async fn combined_updates(
         .into_iter()
         .map(|u| EpisodeUpdate {
             podcast_url: links.link(&u.podcast_url),
+            url: links.link(&u.url),
             ..u
         })
         .collect();

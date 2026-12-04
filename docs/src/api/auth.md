@@ -244,6 +244,56 @@ GET /feeds/{provider}/{feed}
 
 rpodder checks the address first, then the caller (`401`), then access (`403`), then the podcast (`404`), and only then the `ETag`, so a user who lost access gets `403`, never `304`. The body is RSS 2.0 with the iTunes namespace, the same for every user, with no token in it. It lists up to 5000 episodes, newest first and undated ones last.
 
+### Episode audio from a plugin
+
+```
+GET /feeds/{provider}/{podcast}/media/{episode}
+```
+
+Some plugins download the audio themselves, for episodes without a public link. In their feeds, the enclosure of such an episode points to this route, with your token in the link you got (the feed body itself carries no token: rpodder adds yours to these links when it serves the feed with a token, and the `ETag` then ends in `-t`). The file comes from the [episode cache](../admin-guide/episode-cache.md), which these plugins need. `HEAD` works too, and the caller is identified as for the feed.
+
+| Status | Meaning |
+|--------|---------|
+| `200` / `206` | The file is in the cache (disk): `Content-Disposition: inline`, `Range` supported. Every user with access gets it |
+| `302` | The file is in the cache (S3): `Location` is a presigned URL |
+| `503` + `Retry-After: 30` | Not in the cache yet. A `GET` from a user who follows the podcast starts the download; while it runs, the same answer. A `HEAD` never starts one |
+| `503` + `Retry-After: 120` | The download could not start: the daily download cap is reached, or the queue is full |
+| `503` + `Retry-After: 3600` | The last download failed less than an hour ago |
+| `503` | The episode cache is off |
+| `401`, `403` | As for the feed |
+| `404` | No such podcast or episode, or the file is not in the cache and you don't follow the podcast |
+
+Responses carry `Cache-Control: private`, `private, no-store` for the `503`s.
+
+### Add a page from a plugin's site
+
+```
+POST /api/2/me/providers/resolve
+{"url": "https://www.youtube.com/@example"}
+```
+
+A plugin can declare the sites it handles. When one you can use handles the page's host, it turns the page into a provider podcast, shared like the plugin's other podcasts, and rpodder reads its episodes. The answer gives the feed to subscribe to; the web UI's **Add feed** does this before trying the address as RSS.
+
+```json
+{
+  "feed_url": "https://rpodder.example.com/feeds/ytdlp/UC123.xml",
+  "title": "Example channel",
+  "provider": "YouTube",
+  "episodes_ready": true
+}
+```
+
+`feed_url` has no token. `episodes_ready` is `false` when another sync of the plugin was running: the episodes follow. Errors are `{"error": "<code>", "message": "<text>"}`:
+
+| Status | `error` | Meaning |
+|--------|---------|---------|
+| `404` | `no_provider` | No plugin you can use handles this address, or it is not an http(s) URL. Try it as RSS |
+| `422` | `not_resolvable` | The plugin cannot add this page |
+| `409` | `provider_full` | The plugin already holds 2000 podcasts |
+| `429` | `rate_limited` | More than 20 pages in an hour |
+| `502` | `provider_unavailable` | The plugin is not running, or the service refused its credentials (which stops the plugin until the admin saves new settings) |
+| `503` | `cache_off` | The plugin downloads the audio itself and the episode cache is off |
+
 ### Your provider podcasts
 
 ```

@@ -7,7 +7,7 @@ use anyhow::{Context, anyhow, bail};
 
 use rpodder_core::own_feeds::{FeedBase, base_of_feed_url};
 use rpodder_core::repo::{PodcastRepo, ProviderRepo};
-use rpodder_core::types::RebaseCounts;
+use rpodder_core::types::{MediaMove, RebaseCounts};
 use rpodder_db::Db;
 
 use crate::config::AppConfig;
@@ -74,8 +74,19 @@ pub async fn run(db: &Db, config: &AppConfig, apply: bool) -> anyhow::Result<Reb
             );
         }
     }
+    // The own media URLs of these podcasts' episodes move with them.
+    let old = FeedBase::new(&old_base)
+        .ok_or_else(|| anyhow!("the old base {old_base} is not a valid URL"))?;
+    let media: Vec<MediaMove> = rows
+        .iter()
+        .map(|(podcast_id, provider, external_id, _)| MediaMove {
+            podcast_id: *podcast_id,
+            old_prefix: old.media_prefix(provider, external_id),
+            new_prefix: new.media_prefix(provider, external_id),
+        })
+        .collect();
     let counts = with_repo!(db, |repo| ProviderRepo::rebase_feed_urls(
-        &repo, &pairs, apply
+        &repo, &pairs, &media, apply
     )
     .await)?;
     Ok(RebaseReport {
@@ -106,8 +117,13 @@ pub fn print(report: &RebaseReport) {
     };
     println!("{old} -> {}", report.new_base);
     println!(
-        "{verb}: {} podcasts, {} subscriptions, {} subscription changes, {} episode actions",
-        c.podcasts, c.subscriptions, c.subscription_changes, c.episode_actions
+        "{verb}: {} podcasts, {} subscriptions, {} subscription changes, {} episode actions, {} episode URLs, {} episode action URLs",
+        c.podcasts,
+        c.subscriptions,
+        c.subscription_changes,
+        c.episode_actions,
+        c.episode_urls,
+        c.episode_refs
     );
     if !report.applied {
         println!("run again with --yes to apply");

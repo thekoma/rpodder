@@ -724,8 +724,24 @@ const AUDIO_EXTENSIONS: &[&str] = &[
 
 /// Whether an enclosure can be analysed: an `audio/*` mimetype, or no
 /// mimetype / a generic binary one with an audio file extension in the URL
-/// path (query ignored, case-insensitive).
+/// path (query ignored, case-insensitive). Never an own media URL: rpodder
+/// fetches those through the plugin, and their analysis is a follow-up
+/// (docs/specs/provider-media.md).
 pub fn is_analysable(mimetype: Option<&str>, url: Option<&str>) -> bool {
+    is_analysable_with(crate::own_feeds::feed_base(), mimetype, url)
+}
+
+/// [`is_analysable`] against an explicit feed base.
+pub fn is_analysable_with(
+    base: Option<&crate::own_feeds::FeedBase>,
+    mimetype: Option<&str>,
+    url: Option<&str>,
+) -> bool {
+    if let (Some(base), Some(url)) = (base, url)
+        && base.parse_media(url).is_some()
+    {
+        return false;
+    }
     let mime = mimetype.map(|m| m.trim().to_ascii_lowercase());
     if let Some(m) = mime.as_deref()
         && m.starts_with("audio/")
@@ -784,6 +800,18 @@ mod analysis_tests {
         assert!(!is_analysable(None, Some("https://x/episode-page")));
         assert!(!is_analysable(None, None));
         assert!(is_analysable(Some(""), Some("https://x/a.opus#t=1")));
+        let base = crate::own_feeds::FeedBase::new("http://rpodder.test").unwrap();
+        let media = base.media_url("ytdlp", "UC1", "v1");
+        assert!(!is_analysable_with(
+            Some(&base),
+            Some("audio/mpeg"),
+            Some(&media)
+        ));
+        assert!(is_analysable_with(
+            Some(&base),
+            Some("audio/mpeg"),
+            Some("https://x/a")
+        ));
     }
 
     #[test]
@@ -1353,6 +1381,20 @@ pub struct RebaseCounts {
     pub subscriptions: i64,
     pub subscription_changes: i64,
     pub episode_actions: i64,
+    /// `episode_urls.url` rows moved (own media URLs).
+    pub episode_urls: i64,
+    /// `episode_actions.episode_ref_url` rows moved (own media URLs).
+    pub episode_refs: i64,
+}
+
+/// One podcast's own media URLs to move in a rebase: every `episode_urls.url`
+/// and `episode_actions.episode_ref_url` of its episodes that starts with
+/// `old_prefix` gets `new_prefix` instead (`FeedBase::media_prefix`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaMove {
+    pub podcast_id: Uuid,
+    pub old_prefix: String,
+    pub new_prefix: String,
 }
 
 /// A `provider_podcasts` row with the podcast's subscriber count.
@@ -1364,6 +1406,9 @@ pub struct ProviderPodcastRow {
     pub last_synced_at: Option<DateTime<Utc>>,
     /// `podcasts.subscribers`, a BIGINT.
     pub subscribers: i64,
+    /// Added by a user through `resolve` (migration 019): the sync reads it
+    /// even when the plugin does not list it.
+    pub resolved: bool,
 }
 
 #[cfg(test)]

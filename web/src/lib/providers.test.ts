@@ -1,7 +1,7 @@
 // @ts-nocheck -- run by `node --test` (native type stripping); not part of the Vite bundle or svelte-check.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { configToForm, formToConfig, fieldErrors, healthText, skippedLines, timeAgo, replacedBuiltinName } from './providers.ts';
+import { configToForm, formToConfig, fieldErrors, healthText, skippedLines, timeAgo, replacedBuiltinName, resolveOutcome } from './providers.ts';
 
 const field = (key, kind, extra = {}) => ({ key, label: key, kind, required: false, help: null, default: null, options: [], ...extra });
 
@@ -124,4 +124,43 @@ test('fieldErrors says each missing field needs a value', () => {
 
 test('fieldErrors keeps a message it cannot split whole', () => {
   assert.deepEqual(fieldErrors('invalid_value', ['max'], 'something else'), { max: 'something else' });
+});
+
+test('a multi-line secret is a secret: empty in the form, sent verbatim only when typed', () => {
+  const fields = [field('cookies', 'secret', { multiline: true })];
+  const form = configToForm(fields, { cookies: null });
+  assert.equal(form.cookies, '');
+  assert.deepEqual(formToConfig(fields, form, form), {});
+  const cookies = '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tx\n';
+  assert.deepEqual(formToConfig(fields, { cookies }, form), { cookies });
+});
+
+test('resolveOutcome: a 200 is the plugin feed to subscribe to', () => {
+  const body = { feed_url: 'https://r.example/feeds/ytdlp/UC1.xml', provider: 'YouTube' };
+  assert.deepEqual(resolveOutcome(200, undefined, body), { kind: 'added', feedUrl: body.feed_url, provider: 'YouTube' });
+  assert.deepEqual(resolveOutcome(200, undefined, { ...body, feed_url: '' }), { kind: 'error', message: "Couldn't add the address, try again." });
+  assert.deepEqual(resolveOutcome(200), { kind: 'error', message: "Couldn't add the address, try again." });
+});
+
+test('resolveOutcome: no plugin, or a page the plugin turns down, falls back to RSS', () => {
+  assert.deepEqual(resolveOutcome(404, 'no_provider'), { kind: 'not_mine' });
+  assert.deepEqual(resolveOutcome(422, 'not_resolvable'), { kind: 'not_mine' });
+});
+
+test('resolveOutcome: every other answer is a message and nothing is subscribed', () => {
+  const message = (status, code) => {
+    const o = resolveOutcome(status, code);
+    assert.equal(o.kind, 'error');
+    return o.message;
+  };
+  assert.equal(message(409, 'provider_full'), 'This plugin already holds as many podcasts as it can.');
+  assert.equal(message(429, 'rate_limited'), 'Too many attempts, try again in a while.');
+  assert.equal(message(502, 'provider_unavailable'), 'The plugin for this address is not available right now.');
+  assert.equal(message(503, 'cache_off'), 'Episodes from this plugin need the episode cache, which is off.');
+  assert.equal(message(504), 'The server did not answer in time. The channel may have been added: try again.');
+  assert.equal(message(0), 'The server did not answer in time. The channel may have been added: try again.');
+  // A 404 without rpodder's code (a proxy's) and a 503 without cache_off are generic failures.
+  assert.equal(message(404), "Couldn't add the address, try again.");
+  assert.equal(message(503), "Couldn't add the address, try again.");
+  assert.equal(message(500, 'internal'), "Couldn't add the address, try again.");
 });

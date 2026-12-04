@@ -424,7 +424,7 @@ async fn switch(app: &TestApp, cookie: &str, value: Value) -> StatusCode {
 async fn claim_row(fx: &Fx, n: usize) -> CacheEntry {
     match EpisodeCacheRepo::claim_entry(
         &fx.app.repo(),
-        fx.alice.user.id,
+        Some(fx.alice.user.id),
         fx.ids[n - 1],
         Uuid::now_v7(),
         &new_key(Some("wav")),
@@ -898,7 +898,7 @@ async fn get_requeues_a_stale_preparing_row() {
     let fx = fixture(json!({})).await;
     let claimed = EpisodeCacheRepo::claim_entry(
         &fx.app.repo(),
-        fx.alice.user.id,
+        Some(fx.alice.user.id),
         fx.ids[0],
         Uuid::now_v7(),
         &new_key(Some("wav")),
@@ -935,8 +935,13 @@ async fn startup_sweep_requeues_rematches_and_clears_tmp() {
         "cache_dir": fx.dir.0.display().to_string(),
     }))
     .unwrap();
-    let (restarted, status) =
-        EpisodeCache::from_config(&config, fx.app.db.clone(), fx.app.state.settings.clone()).await;
+    let (restarted, status) = EpisodeCache::from_config(
+        &config,
+        fx.app.db.clone(),
+        fx.app.state.settings.clone(),
+        None,
+    )
+    .await;
     assert!(restarted.is_some(), "{status:?}");
     assert!(!fx.dir.files("tmp").contains(&"leftover".to_string()));
 
@@ -968,7 +973,8 @@ async fn startup_sweep_when_off() {
     let settings = crate::settings::LiveSettings::load(&config, &fx.app.db)
         .await
         .unwrap();
-    let (restarted, status) = EpisodeCache::from_config(&config, fx.app.db.clone(), settings).await;
+    let (restarted, status) =
+        EpisodeCache::from_config(&config, fx.app.db.clone(), settings, None).await;
     let restarted = restarted.unwrap_or_else(|| panic!("{status:?}"));
 
     let failed = fx.entry_by_id(lost.id).await.unwrap();
@@ -1798,7 +1804,7 @@ async fn eviction_cleans_failed_rows() {
     for (id, used) in [(ids[0], now - Duration::days(2)), (ids[1], now)] {
         let ClaimOutcome::Claimed { entry, .. } = EpisodeCacheRepo::claim_entry(
             &repo,
-            user.user.id,
+            Some(user.user.id),
             id,
             Uuid::now_v7(),
             &new_key(Some("mp3")),
@@ -1810,9 +1816,15 @@ async fn eviction_cleans_failed_rows() {
         .unwrap() else {
             panic!("claimed");
         };
-        EpisodeCacheRepo::entry_failed(&repo, entry.id, &entry.storage_key, "download")
-            .await
-            .unwrap();
+        EpisodeCacheRepo::entry_failed(
+            &repo,
+            entry.id,
+            &entry.storage_key,
+            "download",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         EpisodeCacheRepo::touch_entry(&repo, entry.id, used)
             .await
             .unwrap();

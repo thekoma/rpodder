@@ -218,13 +218,15 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
 
     let live = settings::LiveSettings::load(&cfg, &db).await?;
     let db = Arc::new(db);
-    // Its startup sweep runs before any analysis job.
-    let (episode_cache, cache_status) =
-        cache::EpisodeCache::from_config(&cfg, db.clone(), live.clone()).await;
     // Awaited before the listener and the sync: no request and no sync sees
-    // a half-loaded registry.
+    // a half-loaded registry. Also before the cache, whose startup sweep
+    // re-queues interrupted plugin downloads (docs/specs/provider-media.md).
     let provider_registry =
         providers::Providers::start(&cfg, db.clone(), providers::Providers::builtins()).await;
+    // Its startup sweep runs before any analysis job.
+    let plugins = providers::media::PluginMediaHandle::new(provider_registry.clone(), db.clone());
+    let (episode_cache, cache_status) =
+        cache::EpisodeCache::from_config(&cfg, db.clone(), live.clone(), Some(plugins)).await;
     let state = AppState {
         db: db.clone(),
         config: Arc::new(cfg.clone()),
@@ -603,6 +605,10 @@ fn api_router(state: AppState) -> Router {
         // Provider podcasts the user can read, and their feed token
         .route("/api/2/me/providers", get(routes::providers::my_providers))
         .route(
+            "/api/2/me/providers/resolve",
+            post(routes::providers::resolve_url),
+        )
+        .route(
             "/api/2/me/feed-token",
             post(routes::providers::rotate_feed_token),
         )
@@ -725,7 +731,11 @@ fn api_router(state: AppState) -> Router {
         .route("/auth/sso/info", get(routes::oauth::sso_info))
         // Provider podcast feeds: authenticate on their own (token, session,
         // Basic)
-        .route("/feeds/{provider}/{feed}", get(providers::feed::feed));
+        .route("/feeds/{provider}/{feed}", get(providers::feed::feed))
+        .route(
+            "/feeds/{provider}/{podcast}/media/{episode}",
+            get(providers::feed::media),
+        );
 
     // Directory & search: public unless RPODDER_PUBLIC_DIRECTORY=false
     let directory = Router::new()

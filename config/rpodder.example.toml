@@ -79,3 +79,8 @@ registration = "open"
 # providers_dir = "./data/providers"
 # How often to look for new releases of plugins installed from GitHub, in hours (1 to 168)
 # providers_update_check_hours = 12
+# Plugins that fetch the audio themselves (episodes without a public link)
+# need the episode cache (cache_backend = "disk" or "s3"). How many of the
+# newest episodes of each followed podcast are downloaded ahead, 0 to 50
+# (0 = only when played); they count toward analysis_daily_mb.
+# cache_prefetch_episodes = 3

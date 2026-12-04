@@ -535,10 +535,10 @@ async fn map_podcast_and_mappings<R: Repo>(r: &R) {
     r.ensure_provider("fake", t0()).await.unwrap();
     let (p, q) = (podcast(r, 3).await, podcast(r, 0).await);
 
-    r.map_podcast("fake", "p1", q.id).await.unwrap();
+    r.map_podcast("fake", "p1", q.id, false).await.unwrap();
     // Upsert on (provider, external id): the mapping moves to p.
-    r.map_podcast("fake", "p1", p.id).await.unwrap();
-    r.map_podcast("fake", "p1", p.id).await.unwrap();
+    r.map_podcast("fake", "p1", p.id, false).await.unwrap();
+    r.map_podcast("fake", "p1", p.id, false).await.unwrap();
     let rows = r.provider_podcasts("fake").await.unwrap();
     assert_eq!(
         rows,
@@ -548,10 +548,16 @@ async fn map_podcast_and_mappings<R: Repo>(r: &R) {
             podcast_id: p.id,
             last_synced_at: None,
             subscribers: 3,
+            resolved: false,
         }]
     );
     let subscribers: i64 = rows[0].subscribers;
     assert_eq!(subscribers, 3);
+
+    // `resolved` is kept with OR: a later listing never clears it.
+    r.map_podcast("fake", "p1", p.id, true).await.unwrap();
+    r.map_podcast("fake", "p1", p.id, false).await.unwrap();
+    assert!(r.provider_podcasts("fake").await.unwrap()[0].resolved);
 
     assert_eq!(
         r.provider_for_podcast(p.id).await.unwrap().as_deref(),
@@ -615,10 +621,10 @@ async fn accessible_providers_need_podcasts<R: Repo>(r: &R) {
     for id in ["a", "b", "c"] {
         open_provider(r, id).await;
     }
-    r.map_podcast("a", "1", podcast(r, 0).await.id)
+    r.map_podcast("a", "1", podcast(r, 0).await.id, false)
         .await
         .unwrap();
-    r.map_podcast("c", "1", podcast(r, 0).await.id)
+    r.map_podcast("c", "1", podcast(r, 0).await.id, false)
         .await
         .unwrap();
     // c has a podcast but the user is not on its list.
@@ -723,7 +729,7 @@ async fn provider_podcast_urls_primary_url<R: Repo>(r: &R) {
     // An ordinary podcast is not listed.
     podcast(r, 0).await;
     r.ensure_provider("fake", t0()).await.unwrap();
-    r.map_podcast("fake", "p1", p.id).await.unwrap();
+    r.map_podcast("fake", "p1", p.id, false).await.unwrap();
     // A second URL has a higher order and is not the primary one.
     PodcastRepo::add_url(r, p.id, "https://feeds.test/alias.xml")
         .await
@@ -749,7 +755,7 @@ async fn rebase_feed_urls_rules<R: Repo>(r: &R) {
     for id in ["p2", "p10", "p3"] {
         let url = old.feed_url("fake", id);
         let p = podcast_at(r, &url, id, None, 0).await;
-        r.map_podcast("fake", id, p.id).await.unwrap();
+        r.map_podcast("fake", id, p.id, false).await.unwrap();
         pairs.push((url, new.feed_url("fake", id)));
         podcasts.push(p);
     }
@@ -787,14 +793,66 @@ async fn rebase_feed_urls_rules<R: Repo>(r: &R) {
         .unwrap();
     }
 
+    // An episode of p2 under an own media URL, with an action that names it,
+    // and one of p3 that the media moves leave alone (p3 has no move).
+    let media_url = old.media_url("fake", "p2", "e_1%");
+    let (media_ep, _) = EpisodeRepo::get_or_create_for_url(r, p2.id, &media_url)
+        .await
+        .unwrap();
+    EpisodeActionRepo::create(
+        r,
+        &EpisodeAction {
+            id: Uuid::now_v7(),
+            user_id: u,
+            device_id: Some(d),
+            episode_id: media_ep.id,
+            action: EpisodeActionType::Play,
+            podcast_ref_url: None,
+            episode_ref_url: Some(media_url.clone()),
+            started: None,
+            position: Some(1),
+            total: None,
+            timestamp: t0(),
+            created_at: t0(),
+        },
+    )
+    .await
+    .unwrap();
+    let p3_url = old.media_url("fake", "p3", "e1");
+    EpisodeRepo::get_or_create_for_url(r, podcasts[2].id, &p3_url)
+        .await
+        .unwrap();
+    let media = vec![MediaMove {
+        podcast_id: p2.id,
+        old_prefix: old.media_prefix("fake", "p2"),
+        new_prefix: new.media_prefix("fake", "p2"),
+    }];
+    let where_url = |table: &str, column: &str, url: &str| {
+        format!("SELECT COUNT(*) FROM {table} WHERE {column} = '{url}'")
+    };
+    let new_media_url = new.media_url("fake", "p2", "e_1%");
+    let media_state = || async {
+        (
+            r.count(where_url("episode_urls", "url", &media_url)).await,
+            r.count(where_url("episode_urls", "url", &new_media_url))
+                .await,
+            r.count(where_url(
+                "episode_actions",
+                "episode_ref_url",
+                &new_media_url,
+            ))
+            .await,
+            r.count(where_url("episode_urls", "url", &p3_url)).await,
+        )
+    };
+
     let counts = RebaseCounts {
         podcasts: 3,
         subscriptions: 1,
         subscription_changes: 1,
         episode_actions: 1,
-    };
-    let where_url = |table: &str, column: &str, url: &str| {
-        format!("SELECT COUNT(*) FROM {table} WHERE {column} = '{url}'")
+        episode_urls: 1,
+        episode_refs: 1,
     };
     let state = |url: String| async move {
         let mut v = Vec::new();
@@ -810,7 +868,11 @@ async fn rebase_feed_urls_rules<R: Repo>(r: &R) {
     };
 
     // The dry run counts and rolls back.
-    assert_eq!(r.rebase_feed_urls(&pairs, false).await.unwrap(), counts);
+    assert_eq!(
+        r.rebase_feed_urls(&pairs, &media, false).await.unwrap(),
+        counts
+    );
+    assert_eq!(media_state().await, (1, 0, 0, 1));
     assert_eq!(state(pairs[0].0.clone()).await, vec![1, 1, 1, 1]);
     assert_eq!(state(pairs[0].1.clone()).await, vec![0, 0, 0, 0]);
     assert_eq!(
@@ -822,7 +884,11 @@ async fn rebase_feed_urls_rules<R: Repo>(r: &R) {
     );
 
     // The real run changes the rows of the pairs only.
-    assert_eq!(r.rebase_feed_urls(&pairs, true).await.unwrap(), counts);
+    assert_eq!(
+        r.rebase_feed_urls(&pairs, &media, true).await.unwrap(),
+        counts
+    );
+    assert_eq!(media_state().await, (0, 1, 1, 1));
     assert_eq!(state(pairs[0].0.clone()).await, vec![0, 0, 0, 0]);
     assert_eq!(state(pairs[0].1.clone()).await, vec![1, 1, 1, 1]);
     for ((_, to), p) in pairs.iter().zip(&podcasts) {
@@ -834,11 +900,11 @@ async fn rebase_feed_urls_rules<R: Repo>(r: &R) {
     assert_eq!(state(other_url.to_string()).await, vec![1, 1, 1, 1]);
     // Run again: nothing left to change.
     assert_eq!(
-        r.rebase_feed_urls(&pairs, true).await.unwrap(),
+        r.rebase_feed_urls(&pairs, &media, true).await.unwrap(),
         RebaseCounts::default()
     );
     assert_eq!(
-        r.rebase_feed_urls(&[], true).await.unwrap(),
+        r.rebase_feed_urls(&[], &[], true).await.unwrap(),
         RebaseCounts::default()
     );
 
@@ -894,7 +960,9 @@ async fn toplist_and_search_leave_out_provider_podcasts<R: Repo>(r: &R) {
     )
     .await;
     r.ensure_provider("fake", t0()).await.unwrap();
-    r.map_podcast("fake", "p1", provider.id).await.unwrap();
+    r.map_podcast("fake", "p1", provider.id, false)
+        .await
+        .unwrap();
 
     let only_ordinary = vec!["Shell Ordinary".to_string()];
     assert_eq!(

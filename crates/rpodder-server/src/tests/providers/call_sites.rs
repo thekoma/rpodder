@@ -4,26 +4,26 @@
 use super::*;
 
 /// `fake`'s canonical feed URL for `external_id`.
-fn canon(external_id: &str) -> String {
+pub(super) fn canon(external_id: &str) -> String {
     base().feed_url("fake", external_id)
 }
 
 /// The same with a user's token, as podcast apps hold it.
-fn tokened(external_id: &str, token: &str) -> String {
+pub(super) fn tokened(external_id: &str, token: &str) -> String {
     format!("{}?token={token}", canon(external_id))
 }
 
-fn enc(s: &str) -> String {
+pub(super) fn enc(s: &str) -> String {
     urlencoding::encode(s).into_owned()
 }
 
-const CANONICAL: (&str, &str) = (CANONICAL_FEEDS_HEADER, "1");
+pub(super) const CANONICAL: (&str, &str) = (CANONICAL_FEEDS_HEADER, "1");
 const E1: &str = "https://media.test/p1/e1.mp3";
 const OTHER: &str = "https://feeds.test/other.xml";
 
 /// Any request: `cookie` (may be empty), extra `headers`, and a body sent
 /// as JSON when it is an object or array, as text when it is a string.
-async fn call(
+pub(super) async fn call(
     app: &TestApp,
     method: &str,
     cookie: &str,
@@ -59,7 +59,12 @@ async fn call(
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-async fn get_json(app: &TestApp, user: &TestUser, uri: &str, headers: &[(&str, &str)]) -> Value {
+pub(super) async fn get_json(
+    app: &TestApp,
+    user: &TestUser,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> Value {
     let (status, body) = call(app, "GET", &user.cookie, uri, headers, None).await;
     assert_eq!(status, StatusCode::OK, "{uri}: {body}");
     serde_json::from_str(&body).unwrap()
@@ -72,7 +77,7 @@ async fn get_text(app: &TestApp, user: &TestUser, uri: &str, headers: &[(&str, &
 }
 
 /// `POST /api/2/subscriptions/{user}/{device}.json`; returns the response.
-async fn upload(
+pub(super) async fn upload(
     app: &TestApp,
     user: &TestUser,
     device: &str,
@@ -391,7 +396,7 @@ async fn a_full_set_put_keeps_a_subscription_after_access_is_lost() {
 // 5. Episode actions and chapters
 // ---------------------------------------------------------------------------
 
-fn play(podcast: &str, episode: &str) -> Value {
+pub(super) fn play(podcast: &str, episode: &str) -> Value {
     json!({
         "podcast": podcast,
         "episode": episode,
@@ -403,13 +408,13 @@ fn play(podcast: &str, episode: &str) -> Value {
     })
 }
 
-async fn upload_actions(app: &TestApp, user: &TestUser, actions: Value) {
+pub(super) async fn upload_actions(app: &TestApp, user: &TestUser, actions: Value) {
     let uri = format!("/api/2/episodes/{}.json", user.user.username);
     let (status, body) = app.post_json(&user.cookie, &uri, actions).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-async fn actions_of(app: &TestApp, user: &TestUser) -> Vec<EpisodeAction> {
+pub(super) async fn actions_of(app: &TestApp, user: &TestUser) -> Vec<EpisodeAction> {
     EpisodeActionRepo::list(&app.repo(), user.user.id, None, None, None, None)
         .await
         .unwrap()
