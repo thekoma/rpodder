@@ -1168,6 +1168,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "html-escape"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d45ed4d99334da2a2f221504e8ffc8ad09baf2a452b154465a976bfde697b004"
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2173,11 +2179,12 @@ dependencies = [
 
 [[package]]
 name = "rpodder-provider-ilpost"
-version = "0.2.0"
-source = "git+https://github.com/thekoma/rpodder-provider-ilpost?tag=v0.2.0#020866012bd05f47d94f81905e547fd576226325"
+version = "0.2.1"
+source = "git+https://github.com/thekoma/rpodder-provider-ilpost?tag=v0.2.1#1509c92fe3819051d0b7d792f1ec024b3c0ca699"
 dependencies = [
  "async-trait",
  "chrono",
+ "html-escape",
  "reqwest",
  "rpodder-provider-sdk",
  "serde",
