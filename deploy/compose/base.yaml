@@ -1,7 +1,7 @@
 # rpodder with SQLite on a named volume. Each feature's env lines go in .env next to this file.
 services:
   rpodder:
-    image: ghcr.io/thekoma/rpodder:2026.12.0
+    image: ghcr.io/thekoma/rpodder:2026.12.1-rc.1
     restart: unless-stopped
     ports: ["3005:3005"]
     environment:

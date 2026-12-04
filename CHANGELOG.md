@@ -1,10 +1,22 @@
 # Changelog
 
-## Unreleased
+## 2026.12.1-rc.1 — 2026-12-04
 
 ### Added
+- **Provider plugins** — a plugin brings the podcasts of a service without a public feed to the users you choose: everyone, or named users, per plugin. Il Post is built in (Cargo feature `provider-ilpost`); other plugins are executable files in `RPODDER_PROVIDERS_DIR`, installed from a GitHub release or placed by hand, and speak JSON over stdin/stdout (the contract lives in [rpodder-provider-sdk](https://github.com/thekoma/rpodder-provider-sdk)). Admins set them up in Server settings: settings (secrets are never shown back), access, **Sync now**, **Update**, **Remove**, and a notice when a new release is out.
+- **Providers page and personal feed links** — users see the plugin podcasts they may read: **Subscribe** in rpodder, or **Copy feed link** for AntennaPod, Kasts or any podcast app. The link carries a personal key; **Reset my feed link** replaces it.
 - **Find provider podcasts in Discover** — search in Discover also lists the podcasts of the provider plugins you can use, matched by title or author, in a group named after the service ("From Il Post"). On the Providers page, a podcast opens its page before you subscribe. Only your browser session sees them; the public search, top list and suggestions still leave them out.
+- **Plugins that fetch their own audio** — when a plugin episode has no public audio link, rpodder asks the plugin for the file on first play, keeps it in the shared episode cache and serves it with Range requests; until the file is ready, podcast apps get 503 with `Retry-After`. The newest `RPODDER_CACHE_PREFETCH_EPISODES` (default 3) episodes of each followed plugin podcast download ahead, within the daily download cap and the cache limits. These episodes need the episode cache on.
+- **Add feed for a page** — paste the address of a page a plugin supports, such as a YouTube channel with the [yt-dlp plugin](https://github.com/thekoma/rpodder-provider-ytdlp), and rpodder turns it into a podcast that everyone with access to the plugin can follow (`POST /api/2/me/providers/resolve`, 20 pages an hour per user).
 - **Provider plugins on the Status page** — a lamp that says whether plugins work, what they need (a public base URL, a writable directory, a volume) and the Helm values. Chart 0.3.0 adds `persistence.plugins` for setups without the data volume. Saving a plugin's settings now clears its update notice even when you leave it off.
+
+### Changed
+- **`RPODDER_BASE_URL` is required for provider feeds and must stay the same once provider podcasts exist** — rpodder refuses to start when it is emptied or changed; `rpodder providers rebase` moves the feeds to a new address.
+- Database migrations 018–019 run at startup on PostgreSQL and SQLite.
+
+### Fixed
+- **Il Post titles with apostrophes** — the Il Post plugin 0.2.1 decodes HTML entities, so a title shows "L’importanza" instead of "L&#8217;importanza". Titles stored before are corrected at the first full read of the next UTC day, or right away with **Sync now** on the plugin's card.
+- **A cover that fails to load tries again** — after 2 s and 8 s, before the letter stays; before, one failed load kept the letter until the page was reloaded.
 
 ## 2026.12.0 — 2026-12-04
 

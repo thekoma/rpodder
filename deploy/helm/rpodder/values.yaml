@@ -9,7 +9,7 @@ controllers:
       main:
         image:
           repository: ghcr.io/thekoma/rpodder
-          tag: 2026.12.0
+          tag: 2026.12.1-rc.1
           pullPolicy: IfNotPresent
         env:
           # --- Database ---
