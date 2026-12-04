@@ -822,7 +822,7 @@ Bodies are JSON. Errors are `{"error":"<code>","message":"<text>"}`: `error` is 
 
 - `origin`: `builtin` for a built-in entry; for an external one, `github` when the row has `install_repo`, else `file`; `missing` for a row with no entry.
 - `health.status` is `ok` or a `ProviderError::kind()`.
-- `attention` is present exactly when `disabled_reason` is set. Only a successful PUT that results in `enabled = true` clears it.
+- `attention` is present exactly when `disabled_reason` is set. A successful PUT clears it, whether the plugin is saved enabled or not (the admin has seen the notice).
 - `users` holds usernames. The handler calls `UserRepo::list_all()` (`repo.rs:35`) once per request and maps the ids from `provider_users` to usernames. A PUT maps the given usernames back to ids with the same list, comparing them case-insensitively as the `{username}` path segment is; a name not in it gives 422 `unknown_user`.
 
 **Errors from inside the handlers**, so every path has one status:
@@ -842,7 +842,7 @@ Bodies are JSON. Errors are `{"error":"<code>","message":"<text>"}`: `error` is 
 - A key not in the schema: 422 `unknown_field`. `users` replaces the whole list, whatever `access` is; an unknown username: 422 `unknown_user`. With `access = "all"` the stored list is kept, unused, and applies again when `access` goes back to `"users"` (the user's decision).
 - When the result is `enabled = true` and a required field is absent from `effective_config` of the patched config: 422 `missing_config`, naming the keys. This covers re-enabling after a breaking update.
 - `retry` is true when the PUT turns `enabled` from false to true, or when its `config` holds at least one key (the web UI sends only the keys that changed, `formToConfig`). An edit of `access` or `users` alone, or a Save with nothing changed, has `retry` false.
-- `update_provider_settings(id, settings, clear_auth = retry, now)` writes the row and the user list in one transaction. When the result is `enabled = true`, it also clears `disabled_reason` and `disabled_detail`, and, when `clear_auth`, an `auth` health. Rejected credentials are thus sent to the service again only when the admin changes the config, enables the plugin again or presses Sync now; editing the access list does not lift the `auth` skip of `run_cycle`.
+- `update_provider_settings(id, settings, clear_auth = retry, now)` writes the row and the user list in one transaction. It clears `disabled_reason` and `disabled_detail`, and, when the result is `enabled = true` and `clear_auth`, an `auth` health. Rejected credentials are thus sent to the service again only when the admin changes the config, enables the plugin again or presses Sync now; editing the access list does not lift the `auth` skip of `run_cycle`.
 - After the write, when `retry` is true, the result is `enabled = true` and `state.feed_base` is set, the handler takes the lock with `providers.lock_current(&entry)` and, when it gets it, spawns `sync_provider` with the guard: with `all_due = true` when `enabled` went from false to true, else with `all_due = false`. With `retry` false no sync is spawned. The lock is taken before the response is built, so the returned `AdminProvider` already has `syncing: true`. When the lock is busy, nothing is spawned and the PUT still succeeds. Fixed credentials therefore show their health within seconds.
 
 **User**, in the `authenticated` router (`main.rs:402-519`):
@@ -916,7 +916,7 @@ New `AppConfig` fields (`config.rs`), parsed like `analysis_daily_mb`; the CLAUD
 
 | Env var | Field | Default | Notes |
 |---|---|---|---|
-| `RPODDER_PROVIDERS_DIR` | `providers_dir: String` | `./data/providers` | External plugin files. In the image this is `/app/data/providers`, created by the Dockerfile and owned by the `rpodder` user. It persists on `sqlite-data` (sqlite profile) or `providers-data` (release profile), and the Helm chart sets it to `/data/providers` on its PVC; a deployment without a volume there loses installed plugins when the container is recreated, and the admin guide says so. Created at startup with `create_dir_all` when missing |
+| `RPODDER_PROVIDERS_DIR` | `providers_dir: String` | `./data/providers` | External plugin files. In the image this is `/app/data/providers`, created by the Dockerfile and owned by the `rpodder` user. It persists on `sqlite-data` (sqlite profile) or `providers-data` (release profile), and the Helm chart sets it to `/app/data/providers`, on `persistence.data` or `persistence.plugins`; a deployment without a volume there loses installed plugins when the container is recreated, and the admin guide says so. Created at startup with `create_dir_all` when missing |
 | `RPODDER_PROVIDERS_GITHUB_API` | `providers_github_api: String` | `https://api.github.com` | For tests |
 | `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` | `providers_update_check_hours: u64` | `12` | Clamped to 1–168. Environment or config file, like every `AppConfig` field; not editable in Settings → Server |
 
@@ -1096,8 +1096,8 @@ fn list_providers(&self) -> Vec<ProviderRow>;
 fn get_provider(&self, id: &str) -> Option<ProviderRow>;
 fn ensure_provider(&self, id: &str, now: DateTime<Utc>) -> ProviderRow;           // INSERT … ON CONFLICT (id) DO NOTHING, then SELECT
 fn update_provider_settings(&self, id: &str, s: &ProviderSettings, clear_auth: bool, now: DateTime<Utc>) -> ();
-    // one transaction: the row, then DELETE + INSERT of provider_users; enabled = true also
-    // clears disabled_reason and disabled_detail, and health when it is 'auth' and clear_auth;
+    // one transaction: the row, then DELETE + INSERT of provider_users; clears disabled_reason
+    // and disabled_detail; with enabled = true and clear_auth, also health when it is 'auth';
     // always settings_rev = settings_rev + 1
 fn reconcile_provider(&self, id: &str, config: &str, plugin_version: &str, config_version: i64,
     disable_detail: Option<&str>, now: DateTime<Utc>) -> ();

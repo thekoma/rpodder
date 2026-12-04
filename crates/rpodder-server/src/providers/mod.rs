@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
@@ -49,6 +50,9 @@ pub mod sync;
 const STATE_DIR: &str = ".state";
 /// Prefix of an installer's temporary file (and of its state directory).
 const DOWNLOAD_PREFIX: &str = ".download-";
+/// The start-up write check. Under [`DOWNLOAD_PREFIX`], so a probe left by a
+/// crash goes with the other leftovers at the next start.
+const WRITE_PROBE: &str = ".download-write-probe";
 
 /// The loaded plugins, by id.
 pub struct Providers {
@@ -61,6 +65,9 @@ pub struct Providers {
     entries: RwLock<BTreeMap<String, Arc<Entry>>>,
     /// One install, update or remove at a time.
     install_lock: Mutex<()>,
+    /// False when the start-up check found the directory missing or not
+    /// writable (Status, "A writable directory").
+    dir_usable: AtomicBool,
 }
 
 /// One registered plugin.
@@ -119,6 +126,7 @@ impl Providers {
             builtins,
             entries: RwLock::new(BTreeMap::new()),
             install_lock: Mutex::new(()),
+            dir_usable: AtomicBool::new(true),
         })
     }
 
@@ -162,6 +170,17 @@ impl Providers {
     /// `RPODDER_PROVIDERS_DIR`.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// False when the start-up check found the directory missing or not
+    /// writable.
+    pub fn dir_usable(&self) -> bool {
+        self.dir_usable.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn set_dir_usable(&self, usable: bool) {
+        self.dir_usable.store(usable, Ordering::Relaxed);
     }
 
     /// The working directory of the plugin file named `file_name`.
@@ -269,13 +288,21 @@ impl Providers {
     /// replaces the built-in.
     pub async fn load_dir(&self, db: &Db) {
         if let Err(e) = std::fs::create_dir_all(&self.dir) {
+            self.dir_usable.store(false, Ordering::Relaxed);
             error!(dir = %self.dir.display(), error = %e, "providers: cannot create the providers directory");
             return;
         }
         remove_leftovers(&self.dir);
+        let usable = dir_is_usable(&self.dir);
+        self.dir_usable.store(usable, Ordering::Relaxed);
+        if !usable {
+            // Plugin files can still load from a read-only directory.
+            error!(dir = %self.dir.display(), "providers: the providers directory is not writable");
+        }
         let candidates = match candidate_files(&self.dir) {
             Ok(files) => files,
             Err(e) => {
+                self.dir_usable.store(false, Ordering::Relaxed);
                 error!(dir = %self.dir.display(), error = %e, "providers: cannot read the providers directory");
                 return;
             }
@@ -395,6 +422,19 @@ async fn reconcile_row(db: &Db, describe: &Describe) -> Result<(), AppError> {
         )
         .await
     })
+}
+
+/// True when `dir` is a directory this process can create a file in: writes
+/// `{dir}/.download-write-probe` and removes it again.
+pub(crate) fn dir_is_usable(dir: &Path) -> bool {
+    let probe = dir.join(WRITE_PROBE);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&probe)
+        .and_then(|_| std::fs::remove_file(&probe))
+        .is_ok()
 }
 
 /// Deletes the leftovers of an install that was interrupted: files

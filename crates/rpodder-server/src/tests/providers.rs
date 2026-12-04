@@ -2065,3 +2065,85 @@ async fn rebase_needs_a_base_url() {
     assert_eq!(e, "RPODDER_BASE_URL is empty or invalid");
     assert_eq!(rows_under(&app, "http://old.test").await, vec![2, 1, 1, 1]);
 }
+
+/// The plugins entry on Status (docs/specs/status-plugins.md): its state,
+/// reason and requirement `met` values, from the snapshot.
+async fn plugins_lamp(app: &TestApp) -> (crate::features::State, String, Vec<Option<bool>>) {
+    let snap = crate::features::snapshot(&app.state, Utc::now()).await;
+    let f = snap
+        .features
+        .into_iter()
+        .find(|f| f.id == crate::features::FeatureId::Plugins)
+        .unwrap();
+    let met = f.requirements.iter().map(|r| r.met).collect();
+    (f.state, f.reason, met)
+}
+
+/// P11: an external plugin whose process is down turns the lamp to
+/// attention.
+#[tokio::test]
+async fn plugins_lamp_sees_a_process_down() {
+    use crate::features::State;
+    let tmp = TempDir::new();
+    let (app, dir) = app_with_providers_dir(&tmp).await;
+    plugin_copy(&dir, "fake-provider", 0o755, &[]);
+    app.state.providers.load_dir(&app.state.db).await;
+    assert!(app.state.providers.dir_usable());
+    settings_of(
+        &app,
+        "fake-sh",
+        true,
+        ProviderAccess::All,
+        Vec::new(),
+        json!({"token": "t"}),
+    )
+    .await;
+    let (state, reason, _) = plugins_lamp(&app).await;
+    assert_eq!((state, reason.as_str()), (State::On, "Enabled: Fake (sh)"));
+
+    let entry = app.state.providers.entry("fake-sh").await.unwrap();
+    match &entry.origin {
+        Origin::External { process, .. } => process.shutdown().await,
+        Origin::BuiltIn => panic!("expected an external entry"),
+    }
+    let (state, reason, _) = plugins_lamp(&app).await;
+    assert_eq!(
+        (state, reason.as_str()),
+        (State::Attention, "Fake (sh): process down")
+    );
+
+    app.state.providers.unregister("fake-sh").await;
+}
+
+/// P12: a providers directory that cannot be created is an unmet "writable
+/// directory" on Status.
+#[tokio::test]
+async fn providers_dir_that_is_a_file_is_not_usable() {
+    let tmp = TempDir::new();
+    let path = tmp.0.join("providers");
+    std::fs::write(&path, "not a directory").unwrap();
+    let app = TestApp::with_config(json!({"providers_dir": path.display().to_string()})).await;
+    app.state.providers.load_dir(&app.state.db).await;
+    assert!(!app.state.providers.dir_usable());
+    let (_, _, met) = plugins_lamp(&app).await;
+    assert_eq!(met, vec![Some(true), Some(false), None]);
+}
+
+/// P13: a read-only providers directory is not usable. Skipped when the
+/// tests run as root, where the mode does not stop a write.
+#[tokio::test]
+async fn read_only_providers_dir_is_not_usable() {
+    let tmp = TempDir::new();
+    let (app, dir) = app_with_providers_dir(&tmp).await;
+    let mode = |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    if crate::providers::dir_is_usable(&dir) {
+        mode(0o755);
+        eprintln!("skipped: the directory is still writable (running as root)");
+        return;
+    }
+    app.state.providers.load_dir(&app.state.db).await;
+    let usable = app.state.providers.dir_usable();
+    mode(0o755);
+    assert!(!usable);
+}

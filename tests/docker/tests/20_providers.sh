@@ -62,6 +62,12 @@ admin_json=$(prov_admin)
 assert_json "providers: the stub was adopted" "$admin_json" \
   "$PROV_SELECT | .last_sync_report.episodes_adopted" "1"
 assert_json "providers: the token is not returned" "$admin_json" "$PROV_SELECT | .config.token" "null"
+# The Status lamp reads the same rows, on this database.
+features=$(http_body "${RPODDER_URL}/api/admin/features" -u "$AUTH_HEADER")
+PROV_LAMP='[.features[] | select(.id == "plugins")] | first'
+assert_json "providers: the plugins lamp is on" "$features" "$PROV_LAMP | .state" "on"
+assert_json "providers: the plugins lamp names the enabled plugins" "$features" \
+  "$PROV_LAMP | .reason | startswith(\"Enabled: \")" "true"
 body=$(http_body "${RPODDER_URL}/api/2/episodes/${RPODDER_USER}.json?since=0" -u "$AUTH_HEADER")
 assert_json "providers: the action keeps its podcast URL" "$body" \
   "[.actions[] | select(.episode == \"${PROV_STUB_EPISODE}\") | .podcast] | first" "$PROV_PRIVATE_FEED"

@@ -93,7 +93,7 @@
     </div>
   {/if}
 
-  <ProvidersAdmin />
+  <ProvidersAdmin onsaved={loadFeatures} />
 
   <UsersAdmin />
 </div>

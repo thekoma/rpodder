@@ -32,10 +32,12 @@ use crate::features::{
     fmt_bytes,
 };
 
+mod plugins;
+
 const URI: &str = "/api/admin/features";
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
-const IDS: [&str; 9] = [
+const IDS: [&str; 10] = [
     "cache",
     "analysis",
     "sso",
@@ -43,6 +45,7 @@ const IDS: [&str; 9] = [
     "registration",
     "directory",
     "podcast_index",
+    "plugins",
     "metrics",
     "web_ui",
 ];
@@ -790,7 +793,7 @@ async fn metric_one_state_per_feature() {
         .lines()
         .filter(|l| l.starts_with("rpodder_feature_state{"))
         .collect();
-    assert_eq!(lines.len(), 36, "{text}");
+    assert_eq!(lines.len(), 40, "{text}");
     for id in IDS {
         let prefix = format!("rpodder_feature_state{{feature=\"{id}\",");
         let ones = lines
@@ -833,6 +836,7 @@ fn catalogue_recipes() {
                 | FeatureId::Sso
                 | FeatureId::Email
                 | FeatureId::PodcastIndex
+                | FeatureId::Plugins
                 | FeatureId::Metrics
         );
         for recipe in feature.recipes {

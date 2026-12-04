@@ -19,8 +19,8 @@ controllers:
           #     valueFrom:
           #       secretKeyRef: { name: rpodder-db, key: url }
           RPODDER_DATABASE_URL: sqlite:///app/data/rpodder.db
-          # Installed provider plugins, on persistence.data so they survive a
-          # restart.
+          # Installed provider plugins, on persistence.plugins, or on
+          # persistence.data when plugins is off, so they survive a restart.
           RPODDER_PROVIDERS_DIR: /app/data/providers
           # Auto-run DB migrations on startup (default: true)
           # RPODDER_RUN_MIGRATIONS: "true"
@@ -174,8 +174,9 @@ ingress:
     #       - podcasts.example.com
 
 persistence:
-  # The SQLite database and the installed provider plugins. With PostgreSQL
-  # and no plugins you can turn it off.
+  # The SQLite database. Installed provider plugins (/app/data/providers) live
+  # on it too unless persistence.plugins is on. With PostgreSQL you can turn it
+  # off, and turn persistence.plugins on if you install plugins from GitHub.
   data:
     enabled: true
     type: persistentVolumeClaim
@@ -203,6 +204,21 @@ persistence:
     # existingClaim: ""
     globalMounts:
       - path: /app/data/cache
+  # Installed provider plugins (RPODDER_PROVIDERS_DIR). Turn it on when the
+  # data volume is off (PostgreSQL) and you install plugins from GitHub. With
+  # the data volume on, leave it off: it would mount an empty volume over the
+  # plugins already installed in /app/data/providers.
+  plugins:
+    enabled: false
+    type: persistentVolumeClaim
+    accessMode: ReadWriteOnce
+    size: 1Gi
+    # Always <release>-plugins, whether or not the data volume is on.
+    suffix: plugins
+    # storageClass: ""
+    # existingClaim: ""
+    globalMounts:
+      - path: /app/data/providers
 
 # Or let the chart create the Secret (its values then live in your values file),
 # and load it with envFrom: [{ secretRef: { identifier: main } }]:

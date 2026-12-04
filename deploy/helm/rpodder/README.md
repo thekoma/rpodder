@@ -31,7 +31,8 @@ kubectl exec deploy/rpodder -- rpodder user create <name> <password> --admin
   rpodder needs one process per database.
 - Service on port `3005`; ingress disabled by default.
 - Liveness/readiness/startup probes against `/health`.
-- Installed provider plugins on the data volume (`RPODDER_PROVIDERS_DIR=/app/data/providers`).
+- Installed provider plugins on the data volume, or on `persistence.plugins` when the data volume is off (`RPODDER_PROVIDERS_DIR=/app/data/providers`).
+  Their own volume (`persistence.plugins`, 1 Gi, mounted at `/app/data/providers`) is off.
 
 ## Turning features on
 
@@ -46,6 +47,8 @@ the same files, under **How to turn it on → Helm**.
 | `ci/email-values.yaml` | Email (SMTP) |
 | `ci/podcast-index-values.yaml` | Podcast Index search |
 | `ci/metrics-values.yaml` | Prometheus metrics on port 9091 |
+| `ci/plugins-values.yaml` | Provider plugins: the public base URL (the plugins stay on the data volume) |
+| `ci/plugins-volume-values.yaml` | Nothing to copy: CI renders the plugins volume with PostgreSQL and no data volume |
 | `ci/sqlite-values.yaml` | Nothing: the defaults |
 
 Secrets always come from a Secret you manage, through `valueFrom.secretKeyRef`.
@@ -55,7 +58,7 @@ You can also load a whole Secret of `RPODDER_*` keys with
 ## Checks
 
 The chart refuses to render when the values would lose data or leave the cache
-without storage:
+or the plugins without storage:
 
 1. `RPODDER_DATABASE_URL` points under `/data` (see "Upgrading from 0.1.0").
 2. SQLite without `persistence.data.enabled=true`.
@@ -65,6 +68,7 @@ without storage:
 5. `RPODDER_CACHE_BACKEND=s3` without `RPODDER_CACHE_S3_ENDPOINT` or
    `RPODDER_CACHE_S3_BUCKET`.
 6. `RPODDER_CACHE_BACKEND=s3` without both S3 keys, and no `envFrom`.
+7. `persistence.plugins` enabled while `RPODDER_PROVIDERS_DIR` names another path.
 
 The checks read `controllers.rpodder.containers.main.env`. Rules 1 and 2 cannot
 see a database URL that comes from a Secret (`valueFrom` or `envFrom`), so they
@@ -90,8 +94,17 @@ persistence:
 ```
 
 Without the data volume, provider plugins installed from GitHub are lost at
-every restart. Keep it enabled if you install any: with PostgreSQL it then
-holds only `/app/data/providers`.
+every restart. If you install any, keep it enabled (with PostgreSQL it then
+holds only `/app/data/providers`), or turn on `persistence.plugins`, a volume
+of their own at the same path.
+
+## Upgrading from 0.2.0
+
+Nothing to do: `persistence.plugins` is new and off. With the data volume on,
+your plugins already live on it. Turning `persistence.plugins` on later mounts
+an empty volume over `/app/data/providers` and hides them: Status then shows
+them as Not loaded. Install them again from Server settings, or copy the
+directory onto the new volume first.
 
 ## Upgrading from 0.1.0
 

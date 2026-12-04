@@ -62,6 +62,8 @@ export function fieldErrors(code: string | undefined, keys: string[], message: s
   }));
 }
 
+/** The same table as `health_label` in crates/rpodder-server/src/features/rules/plugins.rs (the plugins
+ *  reason on Status): keep them together. */
 const HEALTH_LABELS: Record<string, string> = {
   ok: 'OK',
   auth: 'Credentials rejected',

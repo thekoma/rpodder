@@ -1011,9 +1011,9 @@ pub trait ProviderRepo: Send + Sync {
         now: DateTime<Utc>,
     ) -> impl std::future::Future<Output = Result<ProviderRow>> + Send;
     /// One transaction: the row, then the `provider_users` list replaced.
-    /// `enabled = true` also clears `disabled_reason` and `disabled_detail`,
-    /// and `health` when it is `auth` and `clear_auth`. Always adds 1 to
-    /// `settings_rev`.
+    /// Clears `disabled_reason` and `disabled_detail` (the admin has seen the
+    /// update notice); with `enabled = true` and `clear_auth`, also `health`
+    /// when it is `auth`. Always adds 1 to `settings_rev`.
     fn update_provider_settings(
         &self,
         id: &str,

@@ -189,10 +189,16 @@ Keep it on persistent storage, or plugins you installed disappear when the conta
 | Docker image | `/app/data/providers`, created by the image and owned by the `rpodder` user | A volume at `/app/data` or `/app/data/providers` |
 | Compose, `sqlite` profile | `/app/data/providers` | The `sqlite-data` volume, mounted at `/app/data` |
 | Compose, `release` profile | `/app/data/providers` | The `providers-data` volume |
-| Helm chart | `/app/data/providers` (the chart sets `RPODDER_PROVIDERS_DIR`) | The data volume (`persistence.data`). With it disabled (PostgreSQL), installed plugins are lost at every restart |
+| Helm chart | `/app/data/providers` (the chart sets `RPODDER_PROVIDERS_DIR`) | The data volume (`persistence.data`), or `persistence.plugins` when the data volume is off (PostgreSQL). With neither, installed plugins are lost at every restart |
 | systemd (`config/rpodder.service`) | `/var/lib/rpodder/data/providers`: the default, relative to `WorkingDirectory=/var/lib/rpodder` | `/var/lib/rpodder` |
 
 **systemd.** The unit runs with `ProtectSystem=strict` and `ReadWritePaths=/var/lib/rpodder`, so rpodder can write only under `/var/lib/rpodder`. A custom `RPODDER_PROVIDERS_DIR` must sit inside it, or be added to `ReadWritePaths=`.
+
+### On the Status page
+
+The **Provider plugins** row of [Server Status](server-status.md#provider-plugins) has a lamp for the plugins as a whole. It turns **Failing** with "Not loaded: …" when a plugin installed from GitHub is enabled but did not load at start-up. On Kubernetes this usually means the plugin file was lost with the container: keep the data volume on, or turn on `persistence.plugins` when the data volume is off, then install the plugin again. Both Compose setups already keep the directory on a volume, so there "Not loaded" means a plugin that no longer starts: its card in Server settings says why and offers **Update**.
+
+The row also checks at start-up that this directory is writable, and lists a volume for it as "Not checked", because the server cannot tell a volume from the container's own disk. Its **How to turn it on** section shows the Helm values that set `RPODDER_BASE_URL`.
 
 ## Keeping the address stable
 

@@ -161,8 +161,7 @@ impl ProviderRepo for PgRepo {
         sqlx::query(
             "UPDATE providers SET enabled = $1, access = $2, config = $3,
                     settings_rev = settings_rev + 1, updated_at = $4,
-                    disabled_reason = CASE WHEN $1 THEN NULL ELSE disabled_reason END,
-                    disabled_detail = CASE WHEN $1 THEN NULL ELSE disabled_detail END,
+                    disabled_reason = NULL, disabled_detail = NULL,
                     health_message = CASE WHEN $1 AND $5 AND health = 'auth'
                                           THEN NULL ELSE health_message END,
                     health = CASE WHEN $1 AND $5 AND health = 'auth' THEN NULL ELSE health END

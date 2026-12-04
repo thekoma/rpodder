@@ -293,6 +293,36 @@ async fn provider_rows_and_settings<R: Repo>(r: &R) {
     );
     assert_eq!(disabled.config_version, Some(3));
 
+    // Saving clears disabled_* even when the row stays disabled: the admin
+    // has seen the notice (docs/specs/status-plugins.md, scope item 6).
+    r.update_provider_settings(
+        "fake",
+        &settings(false, ProviderAccess::All, vec![]),
+        false,
+        t0(),
+    )
+    .await
+    .unwrap();
+    let saved_off = row(r, "fake").await;
+    assert!(!saved_off.enabled);
+    assert_eq!(saved_off.disabled_reason, None);
+    assert_eq!(saved_off.disabled_detail, None);
+    r.reconcile_provider(
+        "fake",
+        r#"{"token":"x"}"#,
+        "1.3.0",
+        3,
+        Some("new required field: channels"),
+        t0(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        row(r, "fake").await.disabled_reason.as_deref(),
+        Some("config_changed"),
+        "the notice is back for the enabling case below"
+    );
+
     // Enabling clears disabled_*; an auth health is cleared only with
     // clear_auth, and only when the result is enabled.
     r.set_health("fake", "auth", Some("rejected"), t0(), None)

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Provider plugins on the Status page** — a lamp that says whether plugins work, what they need (a public base URL, a writable directory, a volume) and the Helm values. Chart 0.3.0 adds `persistence.plugins` for setups without the data volume. Saving a plugin's settings now clears its update notice even when you leave it off.
+
 ## 2026.12.0 — 2026-12-04
 
 ### Added

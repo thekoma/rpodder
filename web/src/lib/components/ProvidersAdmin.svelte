@@ -19,6 +19,9 @@
   } from '#lib/providers.js';
   import ProviderConfigForm from './ProviderConfigForm.svelte';
 
+  /** `onsaved`: after a call that changes a plugin, so the Status badge follows. */
+  let { onsaved }: { onsaved?: () => void } = $props();
+
   const POLL_MS = 3000;
   const POLL_MAX_MS = 2 * 60_000;
   const BUSY_TEXT = 'The plugin is syncing; try again in a few minutes.';
@@ -81,6 +84,13 @@
       else void refresh();
     }, POLL_MS);
     return () => clearInterval(timer);
+  });
+
+  // A sync's health and error land when it ends, after `onsaved` ran for its start.
+  let wasSyncing = false;
+  $effect(() => {
+    if (wasSyncing && !anySyncing) onsaved?.();
+    wasSyncing = anySyncing;
   });
 
   // Keeps "Last sync: N min ago" current.
@@ -200,6 +210,7 @@
       replaceCard(next);
       if (next.syncing) pollExpired = false;
       notify(`${next.name}: settings saved`);
+      onsaved?.();
     } catch (err) {
       const cur = cards[id];
       if (!cur) return;
@@ -239,6 +250,7 @@
         await deleteAdminProvider(id);
         notify(`${p.name} removed`);
       }
+      onsaved?.();
     } catch (err) {
       if (!handleAuth(err)) {
         const busy = kind !== 'sync' && err instanceof ApiError && err.code === 'busy';
@@ -267,6 +279,7 @@
       notify(`Installed ${p.name}`);
       repo = '';
       accepted = false;
+      onsaved?.();
     } catch (err) {
       if (handleAuth(err)) return;
       if (err instanceof ApiError && err.code === 'replaces_builtin') {
@@ -310,7 +323,7 @@
   </p>
 {/snippet}
 
-<section aria-labelledby="providers-heading" class="flex flex-col gap-3">
+<section id="providers" aria-labelledby="providers-heading" class="flex scroll-mt-20 flex-col gap-3">
   <h2 id="providers-heading" class="text-base font-bold">Providers</h2>
 
   {#if loadFailed}
@@ -321,7 +334,7 @@
     {#if !data.feeds_enabled}
       <div role="status" class="notice border-warning/40">
         <TriangleAlert class="w-5 h-5 text-warning shrink-0" aria-hidden="true" />
-        <p>Set <span class="data">RPODDER_BASE_URL</span> to serve provider feeds.</p>
+        <p>Set <span class="data">RPODDER_BASE_URL</span> to serve provider feeds. <a href="/status#plugins" class="font-semibold text-ink underline underline-offset-[3px]">How to set it</a></p>
       </div>
     {/if}
 

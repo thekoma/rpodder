@@ -55,7 +55,7 @@
   {#if feature.requirements.length > 0}
     <ul class="space-y-1">
       {#each feature.requirements as req (req.label)}
-        {@const g = GLYPH[requirementGlyph(req, feature.configured)]}
+        {@const g = GLYPH[requirementGlyph(req, feature.configured && feature.state !== 'off')]}
         {@const Icon = g.icon}
         <li class="flex items-start gap-2 text-[0.8125rem]">
           <Icon class="w-3.5 h-3.5 mt-[3px] shrink-0 {g.cls}" aria-hidden="true" />
@@ -94,7 +94,7 @@
           <ChevronRight class="chev w-4 h-4" aria-hidden="true" />{howTitle}
         </summary>
         {#if off}<div class="mt-3">{@render requirements()}</div>{/if}
-        <Recipe recipes={feature.recipes} initial={feature.current_recipe} docs={feature.docs} testable={feature.test !== null} />
+        <Recipe recipes={feature.recipes} initial={feature.current_recipe} docs={feature.docs} testable={feature.test !== null} feature={feature.id} />
       </details>
     {/if}
   </div>
