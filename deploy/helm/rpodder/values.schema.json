@@ -1,0 +1,31 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "rpodder chart values",
+  "description": "Checks only the two volumes rpodder owns. Every other bjw-s common value passes through.",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "persistence": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "data": { "$ref": "#/definitions/volume" },
+        "cache": { "$ref": "#/definitions/volume" }
+      }
+    }
+  },
+  "definitions": {
+    "volume": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "type": { "enum": ["persistentVolumeClaim", "emptyDir"] },
+        "accessMode": { "enum": ["ReadWriteOnce", "ReadWriteMany", "ReadWriteOncePod"] },
+        "size": { "type": "string" },
+        "storageClass": { "type": "string" },
+        "existingClaim": { "type": "string" }
+      }
+    }
+  }
+}

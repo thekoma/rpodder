@@ -1,0 +1,7 @@
+# Episode cache on its own volume. Put RPODDER_CACHE_BACKEND=disk (and RPODDER_CACHE_MAX_GB) in .env.
+services:
+  rpodder:
+    volumes:
+      - rpodder-cache:/app/data/cache
+volumes:
+  rpodder-cache:

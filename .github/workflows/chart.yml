@@ -1,0 +1,105 @@
+name: Chart
+
+# Checks that the chart and compose pin the release in Cargo.toml, lints and
+# renders the Helm chart, checks that every fail rule still fires, and validates
+# the compose files. CI / Release ignores the chart's own files (templates,
+# values, schema, fail cases), so this workflow is their only guard. It runs on
+# Cargo.toml too, so a release commit that forgets the pins fails here.
+# It publishes nothing and is not a required check.
+on:
+  push:
+    paths:
+      - 'deploy/**'
+      - 'Cargo.toml'
+      - '.github/workflows/chart.yml'
+  pull_request:
+    paths:
+      - 'deploy/**'
+      - 'Cargo.toml'
+      - '.github/workflows/chart.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chart-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chart:
+    name: Helm chart and compose
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Version pins match Cargo.toml
+        run: |
+          want=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\(.*\)"$/\1/p;}' Cargo.toml)
+          if [ -z "$want" ]; then
+            echo "::error file=Cargo.toml::no version under [workspace.package]"
+            exit 1
+          fi
+          rc=0
+          check() {
+            if [ "$2" = "$want" ]; then
+              echo "ok: $1 = $2"
+            else
+              echo "::error file=$1::$1 pins '$2', but Cargo.toml says '$want'"
+              rc=1
+            fi
+          }
+          image=$(yq '.services.rpodder.image' deploy/compose/base.yaml)
+          check deploy/helm/rpodder/values.yaml "$(yq '.controllers.rpodder.containers.main.image.tag' deploy/helm/rpodder/values.yaml)"
+          check deploy/helm/rpodder/Chart.yaml "$(yq '.appVersion' deploy/helm/rpodder/Chart.yaml)"
+          check deploy/compose/base.yaml "${image##*:}"
+          exit "$rc"
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+
+      - name: Fetch the chart dependency
+        run: helm dependency build deploy/helm/rpodder
+
+      - name: Lint
+        run: helm lint deploy/helm/rpodder
+
+      - name: Render every CI values file
+        run: |
+          for f in deploy/helm/rpodder/ci/*-values.yaml; do
+            echo "::group::$f"
+            helm template t deploy/helm/rpodder -f "$f" > /dev/null
+            echo "::endgroup::"
+          done
+
+      - name: Every fail case fails with its message
+        run: |
+          rc=0
+          for f in deploy/helm/fail-cases/*.yaml; do
+            expect=$(head -n 1 "$f" | sed -n 's/^# expect: //p')
+            if [ -z "$expect" ]; then
+              echo "::error file=$f::first line must be '# expect: <message substring>'"
+              rc=1
+              continue
+            fi
+            if err=$(helm template t deploy/helm/rpodder -f "$f" 2>&1 >/dev/null); then
+              echo "::error file=$f::rendered, but it should fail with: $expect"
+              rc=1
+            elif printf '%s' "$err" | grep -qF -- "$expect"; then
+              echo "ok: $f"
+            else
+              echo "::error file=$f::failed without '$expect'"
+              echo "$err"
+              rc=1
+            fi
+          done
+          exit "$rc"
+
+      - name: Validate the compose files
+        run: |
+          docker compose version
+          docker compose -f deploy/compose/base.yaml config -q
+          docker compose -f deploy/compose/base.yaml -f deploy/compose/cache-disk.yaml config -q

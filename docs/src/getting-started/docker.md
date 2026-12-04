@@ -34,6 +34,42 @@ Then point your podcast app at `http://<host>:3005`.
     The examples track `:latest`. For reproducible deployments pin a release tag,
     e.g. `ghcr.io/thekoma/rpodder:2026.05.1`.
 
+## Turning features on
+
+[`deploy/compose/`](https://github.com/thekoma/rpodder/tree/main/deploy/compose)
+holds the compose files the **Status** page refers to. They need **Docker Compose
+2.24 or newer**, for an optional `env_file`.
+
+| File | What it does |
+|------|--------------|
+| `base.yaml` | rpodder with SQLite on the `rpodder-data` volume, mounted at `/app/data`. Loads the `.env` file next to it, if there is one |
+| `cache-disk.yaml` | Adds the `rpodder-cache` volume at `/app/data/cache`, for the disk episode cache |
+
+Each feature is turned on with env lines in `.env`, next to `base.yaml`. The
+Status page shows them for each feature, under **How to turn it on → Env**. For
+example, the disk cache:
+
+```bash
+# deploy/compose/.env
+RPODDER_CACHE_BACKEND=disk
+RPODDER_CACHE_MAX_GB=20
+```
+
+```bash
+cd deploy/compose
+docker compose -f base.yaml -f cache-disk.yaml up -d
+docker compose -f base.yaml -f cache-disk.yaml exec rpodder \
+  rpodder user create <name> <password> --admin
+```
+
+Without the cache, start `base.yaml` alone.
+
+Every key lives in `.env` only. In Compose, `environment:` wins over `env_file:`,
+so `base.yaml` sets just one value: the database URL, read from `.env` with
+`sqlite:///app/data/rpodder.db` as the default. To use PostgreSQL, set
+`RPODDER_DATABASE_URL` in `.env`. Keep `.env` out of version control: it holds
+your passwords and keys.
+
 ## Docker Compose profiles
 
 !!! note "Development / from-source"
@@ -110,6 +146,7 @@ docker build \
 |--------|---------|---------|
 | `pgdata` | default, release | PostgreSQL data |
 | `sqlite-data` | sqlite | SQLite database file |
+| `release-cache` | release | Episode cache files (disk backend) |
 | `cargo-cache` | default (dev) | Rust dependency cache |
 | `target-cache` | default (dev) | Rust build cache |
 

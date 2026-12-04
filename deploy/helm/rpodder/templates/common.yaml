@@ -1,5 +1,6 @@
 ---
 {{- include "bjw-s.common.loader.init" . }}
+{{- include "rpodder.validate" . }}
 
 {{- define "rpodder.hardcodedValues" -}}
 {{ if not .Values.global.nameOverride }}

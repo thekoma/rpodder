@@ -1,0 +1,4 @@
+# expect: SQLite needs persistence.data.enabled=true
+persistence:
+  data:
+    enabled: false

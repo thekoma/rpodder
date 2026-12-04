@@ -67,6 +67,12 @@ Cleanup runs every 15 minutes:
 
 Space taken by downloads in progress (at most 2 at a time, plus up to 4 files waiting to be compared) isn't counted against the maximum. A single episode is limited by `RPODDER_ANALYSIS_MAX_EPISODE_MB`.
 
+### Sizing the volume
+
+Give the disk cache a volume of its own: `persistence.cache` in the [Helm chart](../getting-started/kubernetes.md#persistence-per-feature), or `cache-disk.yaml` with [compose](../getting-started/docker.md#turning-features-on). Make it `RPODDER_CACHE_MAX_GB` plus 5 GB: the 2 GB low-space margin and 3 GB of headroom for downloads in progress. With the default cap of 20 GB, that is a 25 GB volume. If you raise `RPODDER_CACHE_LOW_SPACE_GB`, add the difference.
+
+With the S3 backend, the cache directory holds only downloads in progress. A few GB is enough; in Kubernetes an `emptyDir` will do.
+
 ## In Settings
 
 **Settings → Server → Episode cache** (administrators only) shows the backend and where files are (or the problem), a bar of the space used against the maximum, the free disk space and the threshold kept free (disk backend), the number of cached episodes, how many are being prepared, the oldest use, the cleanup warning if there is one, and the form for the three limits with the same ↺ reset as the analysis limits. The Admin page shows the cache only when there is a problem or the disk is still low after a cleanup, with a link to Settings.

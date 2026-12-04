@@ -28,6 +28,9 @@ git tag, Docker image tag, Cargo version and npm version be byte-for-byte equal.
 | `Cargo.lock` | the four `rpodder-*` package entries | Update to match, or let `cargo build` regenerate |
 | `web/package.json` | `version` | |
 | `CHANGELOG.md` | top heading `## YYYY.M.N — DATE` | |
+| `deploy/helm/rpodder/values.yaml` | `controllers.rpodder.containers.main.image.tag` | The image the chart installs; `chart.yml` checks it against `Cargo.toml` |
+| `deploy/helm/rpodder/Chart.yaml` | `appVersion` | Quoted (`"YYYY.M.N"`); `chart.yml` checks it. The chart's own `version` moves only when the chart changes |
+| `deploy/compose/base.yaml` | `services.rpodder.image` tag | `ghcr.io/thekoma/rpodder:YYYY.M.N`; `chart.yml` checks it |
 | git tag / Docker image / `latest` | computed by CI | see below |
 
 At runtime, `GET /api/2/me/build` (and `/health` internals) reports two things:

@@ -1,0 +1,12 @@
+# Prometheus metrics on a separate port
+controllers:
+  rpodder:
+    containers:
+      main:
+        env:
+          RPODDER_METRICS_ENABLED: "true"
+service:
+  main:
+    ports:
+      metrics:
+        port: 9091

@@ -1,0 +1,7 @@
+# expect: now mounts at /app/data
+controllers:
+  rpodder:
+    containers:
+      main:
+        env:
+          RPODDER_DATABASE_URL: sqlite:/data/rpodder.db

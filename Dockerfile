@@ -36,6 +36,7 @@ ENV RPODDER_BUILD_SHA=${RPODDER_BUILD_SHA}
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY migrations/ migrations/
+COPY deploy/ deploy/
 COPY --from=frontend /web/dist/ web/dist/
 
 # Build with cargo cache mounts for registry + target dir
@@ -71,8 +72,9 @@ RUN groupadd --gid 1000 rpodder && \
 
 COPY --from=builder /usr/local/bin/rpodder /usr/local/bin/rpodder
 
-# Create data directory for SQLite mode (volume mount target)
-RUN mkdir -p /app/data && chown rpodder:rpodder /app/data
+# Create the data and episode cache directories (volume mount targets). A fresh
+# named volume at /app/data/cache copies this ownership, so the cache can write.
+RUN mkdir -p /app/data/cache && chown -R rpodder:rpodder /app/data
 
 # Logo for container management UIs (Portainer, Dockge, etc.)
 COPY --chown=rpodder:rpodder web/static/logo.svg /app/logo.svg

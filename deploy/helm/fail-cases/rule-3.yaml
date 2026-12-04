@@ -1,0 +1,7 @@
+# expect: RPODDER_CACHE_BACKEND=disk needs
+controllers:
+  rpodder:
+    containers:
+      main:
+        env:
+          RPODDER_CACHE_BACKEND: disk

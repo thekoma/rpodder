@@ -1,0 +1,12 @@
+# Podcast Index search and trending
+controllers:
+  rpodder:
+    containers:
+      main:
+        env:
+          RPODDER_PODCASTINDEX_KEY:
+            valueFrom:
+              secretKeyRef: { name: rpodder-podcastindex, key: key }
+          RPODDER_PODCASTINDEX_SECRET:
+            valueFrom:
+              secretKeyRef: { name: rpodder-podcastindex, key: secret }

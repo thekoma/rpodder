@@ -1,9 +1,11 @@
 name: CI / Release
 
-# Changes that never affect the built image — docs, deploy manifests
-# (Helm/TrueCharts values), CI config, license — are ignored, so they trigger
-# neither a build nor a release. Anything else (crates, web, migrations,
-# Cargo.*, Dockerfile, …) runs the full pipeline.
+# Changes that never affect the built image — docs, the Helm chart's own
+# files (chart.yml checks those), CI config, license — are ignored, so they
+# trigger neither a build nor a release. Anything else (crates, web,
+# migrations, Cargo.*, Dockerfile, …) runs the full pipeline. That includes
+# deploy/helm/rpodder/ci/** and deploy/compose/**: the server compiles them
+# in as the recipes on the Status page.
 on:
   push:
     branches: [main]
@@ -12,7 +14,10 @@ on:
       - '**.md'
       - 'docs/**'
       - 'mkdocs.yml'
-      - 'deploy/**'
+      - 'deploy/helm/rpodder/templates/**'
+      - 'deploy/helm/rpodder/*.yaml'
+      - 'deploy/helm/rpodder/values.schema.json'
+      - 'deploy/helm/fail-cases/**'
       - 'config/**'
       - '.github/**'
       - 'LICENSE'
@@ -22,7 +27,10 @@ on:
       - '**.md'
       - 'docs/**'
       - 'mkdocs.yml'
-      - 'deploy/**'
+      - 'deploy/helm/rpodder/templates/**'
+      - 'deploy/helm/rpodder/*.yaml'
+      - 'deploy/helm/rpodder/values.schema.json'
+      - 'deploy/helm/fail-cases/**'
       - 'config/**'
       - '.github/**'
       - 'LICENSE'

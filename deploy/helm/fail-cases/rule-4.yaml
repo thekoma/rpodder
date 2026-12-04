@@ -1,0 +1,4 @@
+# expect: persistence.cache is enabled but
+persistence:
+  cache:
+    enabled: true

@@ -1,0 +1,14 @@
+# Email (SMTP) for sign-up confirmations and password resets
+controllers:
+  rpodder:
+    containers:
+      main:
+        env:
+          RPODDER_SMTP_HOST: smtp.example.com
+          RPODDER_SMTP_PORT: "587"
+          RPODDER_SMTP_SECURITY: starttls
+          RPODDER_SMTP_USER: rpodder
+          RPODDER_SMTP_PASSWORD:
+            valueFrom:
+              secretKeyRef: { name: rpodder-smtp, key: password }
+          RPODDER_SMTP_FROM: rpodder@example.com

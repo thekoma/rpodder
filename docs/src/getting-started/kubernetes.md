@@ -29,8 +29,33 @@ Create the first admin user:
 kubectl exec -n rpodder deploy/rpodder -- rpodder user create <name> <password> --admin
 ```
 
-To use PostgreSQL instead of the bundled SQLite PVC, point the database URL at your
-database and disable the PVC:
+Any `RPODDER_*` setting works as a container env var, under
+`controllers.rpodder.containers.main.env`. See the
+[chart README](https://github.com/thekoma/rpodder/tree/main/deploy/helm/rpodder).
+
+### Persistence per feature
+
+The chart has one volume for each feature that keeps files. Both mount under
+`/app/data`, the image's data directory.
+
+| Value | Default | Mounted at | Holds |
+|-------|---------|------------|-------|
+| `persistence.data` | on, 2 Gi | `/app/data` | The SQLite database |
+| `persistence.cache` | off, 25 Gi | `/app/data/cache` | The episode cache (`RPODDER_CACHE_BACKEND=disk`) |
+
+- With PostgreSQL, turn `persistence.data` off.
+- Size the cache volume to `RPODDER_CACHE_MAX_GB` plus 5 Gi: the 2 GB low-space
+  margin and 3 GB of headroom. See [Episode cache](../admin-guide/episode-cache.md#sizing-the-volume).
+- With the S3 cache backend, make the cache volume an `emptyDir`
+  (`type: emptyDir`). It holds only downloads in progress.
+- The deployment uses `strategy: Recreate`: both volumes are ReadWriteOnce, so an
+  upgrade stops the old pod before the new one starts.
+- `fsGroup: 1000` makes new volumes writable by the image's `rpodder` user.
+
+The **Status** page in the web UI shows a values file for each feature, under
+**How to turn it on → Helm**. The same files are in
+[`deploy/helm/rpodder/ci/`](https://github.com/thekoma/rpodder/tree/main/deploy/helm/rpodder/ci).
+For example, the disk cache:
 
 ```yaml
 controllers:
@@ -38,14 +63,90 @@ controllers:
     containers:
       main:
         env:
-          RPODDER_DATABASE_URL: postgres://user:pass@my-postgres:5432/rpodder
+          RPODDER_CACHE_BACKEND: disk
+          RPODDER_CACHE_MAX_GB: "20"
+persistence:
+  cache:
+    enabled: true
+    size: 25Gi
+```
+
+### Checks at install time
+
+The chart stops `helm install` and `helm upgrade` with a message when the values
+would lose data or leave the cache without storage:
+
+- `RPODDER_DATABASE_URL` points under `/data`, where chart 0.1.0 mounted the volume
+  (see [Upgrading from chart 0.1.0](#upgrading-from-chart-010));
+- SQLite without `persistence.data`;
+- `RPODDER_CACHE_BACKEND=disk` without a persistent cache volume;
+- a cache volume, but no `disk` or `s3` backend;
+- the S3 backend without its endpoint, bucket or keys.
+
+The checks read `controllers.rpodder.containers.main.env`. A database URL that
+comes from a Secret is not checked. Set `RPODDER_CACHE_BACKEND` there as a plain
+value: the chart needs it to check the volumes.
+
+### PostgreSQL
+
+Take the database URL from a Secret and turn the data volume off:
+
+```bash
+kubectl create secret generic rpodder-db -n rpodder \
+  --from-literal=url='postgres://rpodder:change-me@my-postgres:5432/rpodder'
+```
+
+```yaml
+controllers:
+  rpodder:
+    containers:
+      main:
+        env:
+          RPODDER_DATABASE_URL:
+            valueFrom:
+              secretKeyRef: { name: rpodder-db, key: url }
 persistence:
   data:
     enabled: false
 ```
 
-Any `RPODDER_*` setting works as a container env var. See the
-[chart README](https://github.com/thekoma/rpodder/tree/main/deploy/helm/rpodder).
+### Secrets
+
+Keep passwords and keys out of your values file. Put them in a Secret, then use
+one of these:
+
+- One key at a time, with `valueFrom.secretKeyRef`. The Status page snippets do this.
+
+    ```yaml
+    RPODDER_SMTP_PASSWORD:
+      valueFrom:
+        secretKeyRef: { name: rpodder-smtp, key: password }
+    ```
+
+- A whole Secret of `RPODDER_*` keys, with `envFrom`:
+
+    ```yaml
+    controllers:
+      rpodder:
+        containers:
+          main:
+            envFrom:
+              - secretRef: { name: rpodder-secrets }
+    ```
+
+The chart can also create the Secret from `secrets.main.stringData`, but then
+the values sit in your values file.
+
+### Upgrading from chart 0.1.0
+
+Chart 0.2.0 mounts the data volume at `/app/data` instead of `/data`. The
+PersistentVolumeClaim is the same one, with the same name.
+
+- If you never set `RPODDER_DATABASE_URL`, the new default
+  `sqlite:///app/data/rpodder.db` is the same file on the same volume. Nothing to do.
+- If your values file sets `sqlite:///data/rpodder.db` (copied from 0.1.0), the
+  upgrade stops with a message. Change it to `sqlite:///app/data/rpodder.db`. The
+  data stays where it is.
 
 ## TrueCharts
 
@@ -436,7 +537,7 @@ controllers:
     containers:
       main:
         env:
-          RPODDER_DATABASE_URL: sqlite:///data/rpodder.db
+          RPODDER_DATABASE_URL: sqlite:///app/data/rpodder.db
 
 persistence:
   data:
@@ -444,7 +545,7 @@ persistence:
     accessMode: ReadWriteOnce
     size: 1Gi
     globalMounts:
-      - path: /data
+      - path: /app/data
 ```
 
 !!! note "readOnlyRootFilesystem"

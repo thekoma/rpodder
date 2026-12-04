@@ -1,0 +1,13 @@
+# expect: needs RPODDER_CACHE_S3_ACCESS_KEY
+controllers:
+  rpodder:
+    containers:
+      main:
+        env:
+          RPODDER_CACHE_BACKEND: s3
+          RPODDER_CACHE_S3_ENDPOINT: https://s3.example.com
+          RPODDER_CACHE_S3_BUCKET: b
+persistence:
+  cache:
+    enabled: true
+    type: emptyDir

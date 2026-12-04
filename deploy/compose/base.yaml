@@ -1,0 +1,16 @@
+# rpodder with SQLite on a named volume. Each feature's env lines go in .env next to this file.
+services:
+  rpodder:
+    image: ghcr.io/thekoma/rpodder:2026.12.0
+    restart: unless-stopped
+    ports: ["3005:3005"]
+    environment:
+      # A default only: set RPODDER_DATABASE_URL in .env to change it (Compose reads .env for ${…}).
+      RPODDER_DATABASE_URL: ${RPODDER_DATABASE_URL:-sqlite:///app/data/rpodder.db}
+    env_file:
+      - path: .env        # features' env lines (Status → Env tab); Docker Compose 2.24 or newer
+        required: false
+    volumes:
+      - rpodder-data:/app/data
+volumes:
+  rpodder-data:

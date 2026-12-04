@@ -1,0 +1,13 @@
+# Episode cache on its own disk volume
+controllers:
+  rpodder:
+    containers:
+      main:
+        env:
+          RPODDER_CACHE_BACKEND: disk
+          RPODDER_CACHE_MAX_GB: "20"
+persistence:
+  cache:
+    enabled: true
+    # size = RPODDER_CACHE_MAX_GB + the 2 GB low-space margin + 3 GB headroom
+    size: 25Gi

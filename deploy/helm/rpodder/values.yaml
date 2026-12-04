@@ -1,16 +1,23 @@
 controllers:
   rpodder:
+    # One pod. SQLite and the disk cache live on ReadWriteOnce volumes, so the
+    # old pod stops before the new one starts.
+    replicas: 1
+    strategy: Recreate
     containers:
       main:
         image:
           repository: ghcr.io/thekoma/rpodder
-          tag: 2026.11.1
+          tag: 2026.12.0
           pullPolicy: IfNotPresent
         env:
           # --- Database ---
-          # SQLite (default). For PostgreSQL use e.g.
-          # postgres://user:pass@host:5432/rpodder  (and disable the PVC below).
-          RPODDER_DATABASE_URL: sqlite:///data/rpodder.db
+          # SQLite (default), on persistence.data. For PostgreSQL, take the URL
+          # from a Secret and turn persistence.data off:
+          #   RPODDER_DATABASE_URL:
+          #     valueFrom:
+          #       secretKeyRef: { name: rpodder-db, key: url }
+          RPODDER_DATABASE_URL: sqlite:///app/data/rpodder.db
           # Auto-run DB migrations on startup (default: true)
           # RPODDER_RUN_MIGRATIONS: "true"
 
@@ -27,11 +34,19 @@ controllers:
           # Let feed fetches reach private/LAN addresses (default: false)
           # RPODDER_ALLOW_PRIVATE_FEEDS: "false"
 
+          # --- Secrets ---
+          # Keep secret values out of this file. Either point one variable at a
+          # key of a Secret you manage:
+          #   RPODDER_SMTP_PASSWORD:
+          #     valueFrom:
+          #       secretKeyRef: { name: rpodder-smtp, key: password }
+          # or load a whole Secret of RPODDER_* keys with envFrom (below).
+
           # --- SMTP (required for "invite" registration / password reset) ---
           # RPODDER_SMTP_HOST: smtp.example.com
           # RPODDER_SMTP_PORT: "25"
           # RPODDER_SMTP_USER: ""
-          # RPODDER_SMTP_PASSWORD: ""           # prefer a secret + envFrom for secrets
+          # RPODDER_SMTP_PASSWORD:      # from a Secret, see Secrets above
           # RPODDER_SMTP_FROM: rpodder@example.com
           # SMTP encryption: none | starttls | tls (default: none)
           # RPODDER_SMTP_SECURITY: none
@@ -39,7 +54,7 @@ controllers:
           # --- OAuth2 / OIDC SSO (e.g. Authentik, Keycloak, Google) ---
           # RPODDER_OAUTH_ISSUER_URL: https://auth.example.com/application/o/rpodder/
           # RPODDER_OAUTH_CLIENT_ID: ""
-          # RPODDER_OAUTH_CLIENT_SECRET: ""     # prefer a secret + envFrom for secrets
+          # RPODDER_OAUTH_CLIENT_SECRET: # from a Secret, see Secrets above
           # Label shown on the SSO login button (default: SSO)
           # RPODDER_OAUTH_PROVIDER_NAME: Authentik
           # OIDC group that grants the admin role (e.g. admins)
@@ -47,16 +62,33 @@ controllers:
 
           # --- Podcast Index API (optional, free key from podcastindex.org) ---
           # Enables podcast search/discovery in the directory.
-          # RPODDER_PODCASTINDEX_KEY: ""
-          # RPODDER_PODCASTINDEX_SECRET: ""     # prefer a secret + envFrom for secrets
+          # RPODDER_PODCASTINDEX_KEY:   # from a Secret, see Secrets above
+          # RPODDER_PODCASTINDEX_SECRET: # from a Secret, see Secrets above
 
           # --- Metrics (Prometheus) ---
-          # Enable a dedicated metrics server (default: false)
+          # Enable a dedicated metrics server (default: false). Also add the port
+          # to the service: service.main.ports.metrics.port: 9091
           # RPODDER_METRICS_ENABLED: "false"
           # RPODDER_METRICS_PORT: "9091"
 
+          # --- Episode cache ---
+          # Stores each episode once and plays it from this server.
+          # off | disk | s3 (default: off). disk needs persistence.cache below.
+          # RPODDER_CACHE_BACKEND: "off"
+          # Cached files (disk) and downloads in progress (both backends).
+          RPODDER_CACHE_DIR: /app/data/cache
+          # Size cap in GiB (default: 20). Size persistence.cache to this + 5Gi.
+          # RPODDER_CACHE_MAX_GB: "20"
+          # S3 backend: endpoint (path-style), bucket, region and a key for that bucket only.
+          # RPODDER_CACHE_S3_ENDPOINT: https://s3.example.com
+          # RPODDER_CACHE_S3_BUCKET: rpodder-cache
+          # RPODDER_CACHE_S3_REGION: us-east-1
+          # RPODDER_CACHE_S3_ACCESS_KEY: # from a Secret, see Secrets above
+          # RPODDER_CACHE_S3_SECRET_KEY: # from a Secret, see Secrets above
+
           # --- Audio analysis (recurring segments such as jingles) ---
-          # Downloads episode audio to fingerprint it; audio is never stored or served.
+          # Downloads episode audio to fingerprint it. It keeps only fingerprints;
+          # with the episode cache on, a re-analysis reads the stored copy.
           # RPODDER_AUDIO_ANALYSIS_ENABLED: "true"
           # Concurrent downloads and decodes, 1-8 (default: 1)
           # RPODDER_ANALYSIS_WORKERS: "1"
@@ -74,6 +106,9 @@ controllers:
           # RPODDER_ANALYSIS_MAX_EPISODE_MB: "512"
           # Background work starts 10 s plus a random 0..N min after startup (default: 60)
           # RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES: "60"
+        # Load every key of a Secret you manage as env vars (RPODDER_* names):
+        # envFrom:
+        #   - secretRef: { name: rpodder-secrets }
         probes:
           liveness:
             enabled: true
@@ -102,6 +137,13 @@ controllers:
               failureThreshold: 30
               periodSeconds: 5
 
+defaultPodOptions:
+  # The image runs as rpodder (uid and gid 1000). fsGroup makes new volumes
+  # writable by it; OnRootMismatch skips the walk when ownership is already right.
+  securityContext:
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
+
 service:
   main:
     controller: rpodder
@@ -127,14 +169,39 @@ ingress:
     #     hosts:
     #       - podcasts.example.com
 
-# SQLite persistence. For PostgreSQL, point RPODDER_DATABASE_URL at your DB
-# (e.g. an external chart or managed instance) and you can disable this PVC.
 persistence:
+  # The SQLite database. With PostgreSQL you can turn it off.
   data:
     enabled: true
     type: persistentVolumeClaim
     accessMode: ReadWriteOnce
     size: 2Gi
+    # Keep the claim's name as in chart 0.1.0 (the release name). Without
+    # this, turning the cache volume on would rename it and start a new, empty
+    # database volume.
+    forceRename: '{{ include "bjw-s.common.lib.chart.names.fullname" . }}'
     # storageClass: ""
+    # existingClaim: ""
     globalMounts:
-      - path: /data
+      - path: /app/data
+  # The episode cache (RPODDER_CACHE_BACKEND=disk). Size it to
+  # RPODDER_CACHE_MAX_GB + the 2 GB low-space margin + 3 GB headroom.
+  # With S3, use type: emptyDir instead: it holds downloads in progress only.
+  cache:
+    enabled: false
+    type: persistentVolumeClaim
+    accessMode: ReadWriteOnce
+    size: 25Gi
+    # Always <release>-cache, whether or not the data volume is on.
+    suffix: cache
+    # storageClass: ""
+    # existingClaim: ""
+    globalMounts:
+      - path: /app/data/cache
+
+# Or let the chart create the Secret (its values then live in your values file),
+# and load it with envFrom: [{ secretRef: { identifier: main } }]:
+# secrets:
+#   main:
+#     stringData:
+#       RPODDER_CACHE_S3_SECRET_KEY: change-me
