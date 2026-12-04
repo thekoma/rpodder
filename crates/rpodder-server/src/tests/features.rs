@@ -764,6 +764,7 @@ async fn sso_unmet_need_is_attention() {
     let app = TestApp::with_config(json!({
         "oauth_issuer_url": "https://auth.example.com/",
         "oauth_client_id": "rpodder",
+        "base_url": "",
     }))
     .await;
     let root = admin(&app, "root").await;

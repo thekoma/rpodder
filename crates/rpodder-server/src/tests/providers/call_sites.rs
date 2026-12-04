@@ -524,23 +524,29 @@ async fn episode_actions_and_chapters_follow_access() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-/// Test 5: `combined_updates` puts the caller's token on the added feed and
-/// on its actions' podcast, unless the web UI's header asks for canonical.
+/// Test 5: `combined_updates` puts the caller's token on the added podcast
+/// and on the podcast of its new episodes, unless the web UI's header asks
+/// for canonical.
 #[tokio::test]
-async fn combined_updates_link_feeds_and_actions() {
+async fn combined_updates_link_feeds_and_episodes() {
     let (app, u, _, _) = three_users().await;
     let link = tokened("p1", &feed_token(&app, &u).await);
     upload(&app, &u, "dev", &[&link], &[], &[]).await;
-    upload_actions(&app, &u, json!([play(&link, E1)])).await;
 
     let uri = "/api/2/updates/u/dev.json?since=0";
     let updates = get_json(&app, &u, uri, &[]).await;
-    assert_eq!(updates["add"], json!([link]));
-    assert_eq!(updates["updates"][0]["podcast"], json!(link));
-    assert_eq!(updates["updates"][0]["episode"], json!(E1));
+    assert_eq!(updates["add"][0]["url"], json!(link));
+    let episodes = updates["updates"].as_array().unwrap();
+    assert!(!episodes.is_empty(), "p1's episodes are in updates");
+    assert!(episodes.iter().all(|e| e["podcast_url"] == json!(link)));
     let updates = get_json(&app, &u, uri, &[CANONICAL]).await;
-    assert_eq!(updates["add"], json!([canon("p1")]));
-    assert_eq!(updates["updates"][0]["podcast"], json!(canon("p1")));
+    assert_eq!(updates["add"][0]["url"], json!(canon("p1")));
+    let episodes = updates["updates"].as_array().unwrap();
+    assert!(
+        episodes
+            .iter()
+            .all(|e| e["podcast_url"] == json!(canon("p1")))
+    );
 }
 
 // ---------------------------------------------------------------------------
