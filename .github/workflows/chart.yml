@@ -59,7 +59,7 @@ jobs:
 
       - uses: azure/setup-helm@v4
         with:
-          version: v3.19.0
+          version: v3.22.1
 
       - name: Fetch the chart dependency
         run: helm dependency build deploy/helm/rpodder
