@@ -247,6 +247,10 @@ pub async fn metrics(State(state): State<AppState>) -> Result<String, StatusCode
         }
     }
 
+    // --- Feature states (the Status page's lamps) ---
+    let features = crate::features::snapshot(&state, chrono::Utc::now()).await;
+    out.push_str(&crate::features::render_metric(&features));
+
     Ok(out)
 }
 

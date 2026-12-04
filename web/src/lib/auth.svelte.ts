@@ -32,11 +32,21 @@ let _episodeCache = $state<boolean>(
   browser ? localStorage.getItem(EPISODE_CACHE_KEY) === 'true' : false
 );
 
+// Admins only: features in attention or failing, for the Status badge. In memory: /api/2/me and the
+// Status page refresh it, so a stale count never outlives the page.
+let _attention = $state<number>(0);
+
 export const auth = {
   get username() { return _username; },
   get loggedIn() { return !!_username; },
   get isAdmin() { return _isAdmin; },
   get episodeCache() { return _episodeCache; },
+  get attention() { return _attention; },
+
+  /** From /api/2/me or the features snapshot; anything that is not a count reads as 0. */
+  setAttention(n: number | undefined) {
+    _attention = typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  },
 
   login(username: string, isAdmin: boolean = false) {
     // Logging in as someone else without logging out first ends the old session.
@@ -71,6 +81,7 @@ export const auth = {
     _username = null;
     _isAdmin = false;
     _episodeCache = false;
+    _attention = 0;
     // Only clear storage that is still ours: another tab may have logged in as someone else.
     if (browser && sameUser(localStorage.getItem('rpodder_user'), mine)) {
       localStorage.removeItem('rpodder_user');

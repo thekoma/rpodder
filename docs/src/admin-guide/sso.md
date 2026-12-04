@@ -64,7 +64,7 @@ A name alone never logs anyone into an existing account, so a provider user who 
 
 Accounts that signed in through SSO before 2026.12 are not linked yet. The upgrade gives each account with an unexpired SSO session a grace, which ends when its latest SSO session would expire (sessions last `RPODDER_SESSION_DURATION_DAYS`, 90 days by default). Until then the account is linked at its next SSO login, even if the user has logged out since. The grace is set once, at the upgrade, and never extended.
 
-An SSO user whose grace has ended, or who had no unexpired SSO session at the upgrade (for example one who had logged out everywhere), is refused. SSO accounts have no password they know, so an admin sets one (`POST /api/admin/users/{username}/password`, or the admin panel); the user signs in with it once, then opens `/auth/sso/login` in the same browser (the refusal page links it), which links the account.
+An SSO user whose grace has ended, or who had no unexpired SSO session at the upgrade (for example one who had logged out everywhere), is refused. SSO accounts have no password they know, so an admin sets one (`POST /api/admin/users/{username}/password`, or the Users list in Server settings); the user signs in with it once, then opens `/auth/sso/login` in the same browser (the refusal page links it), which links the account.
 
 The grace belongs to the account, not to one identity: until it ends, the first provider user who signs in with the account's name links it, as any provider user with that name could sign in to it before 2026.12. If you suspect that someone else's provider user signed in to an account, revoke its sessions before upgrading (set its password, or deactivate and reactivate it): the upgrade then gives it no grace, and it links only from a browser signed in with its password. Revoking sessions after the upgrade does not end the grace; to close it, link the account to its owner: set a password, they sign in with it and then use SSO in the same browser. A deactivated account does not link through the grace.
 
@@ -91,11 +91,11 @@ rpodder requests the `groups` scope when this setting is configured.
 SSO users are created with a random password hash (a UUID). They can:
 
 - **Log in via SSO only** — they don't need a local password
-- **Set a local password** — from the Settings page (`/settings`), they can set a password without providing the "old password" (since they never had one). This enables them to also log in with username/password or use podcast clients that require HTTP Basic Auth
-- **Have an admin set their password** — via the admin panel
+- **Set a local password** — from the Account page (`/account`), they can set a password without providing the "old password" (since they never had one). This enables them to also log in with username/password or use podcast clients that require HTTP Basic Auth
+- **Have an admin set their password** — from the Users list in Server settings (the gear in the top bar)
 
 !!! tip "Best practice for podcast apps"
-    If your users primarily authenticate via SSO but also need to use podcast apps (which require HTTP Basic Auth), have them set a local password from the Settings page after their first SSO login.
+    If your users primarily authenticate via SSO but also need to use podcast apps (which require HTTP Basic Auth), have them set a local password from the Account page after their first SSO login.
 
 ## SSO info endpoint
 

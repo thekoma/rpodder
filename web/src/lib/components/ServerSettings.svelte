@@ -1,8 +1,9 @@
-<!-- The instance settings on the Settings page, for administrators: the analysis limits and the
-     episode cache (its space, its cleanups and its limits). The environment is the default; a
-     value saved here is stored in the database and overrides it until Reset. -->
+<!-- The instance settings on the Server settings page, grouped by feature: the episode cache (its
+     space, its cleanups and its limits) and the analysis limits. The page shows a section only for
+     a feature that is configured. The environment is the default; a value saved here is stored in
+     the database and overrides it until Reset. -->
 <script lang="ts">
-  import { ShieldCheck, HardDrive, Cloud, RotateCcw, CircleAlert, TriangleAlert } from '@lucide/svelte';
+  import { HardDrive, Cloud, RotateCcw, CircleAlert, TriangleAlert } from '@lucide/svelte';
   import { tick } from 'svelte';
   import { browser } from '$app/env';
   import {
@@ -12,6 +13,9 @@
   import { notify, notifyError } from '#lib/toast.svelte.js';
   import { formatDate } from '#lib/format.js';
   import { cacheSwitchPatch, cacheWarningText, formatSize, usageFraction } from '#lib/cacheLogic.js';
+  import { scrollToHash } from '#lib/features.js';
+
+  let { showCache, showAnalysis, onsaved }: { showCache: boolean; showAnalysis: boolean; onsaved?: () => void } = $props();
 
   let settings = $state<AdminSettings | null>(null);
   let cache = $state<AdminCache | null>(null);
@@ -33,10 +37,9 @@
     loadFailed = s === null;
     applySettings(s);
     cache = c;
-    // A link from Admin (#server, #server-cache) arrives before these sections exist.
+    // A link from Status (#cache, #analysis) arrives before these sections exist.
     await tick();
-    const target = location.hash.length > 1 ? document.getElementById(location.hash.slice(1)) : null;
-    target?.scrollIntoView({ block: 'start' });
+    scrollToHash();
   }
 
   interface LimitMeta { name: string; label: string; unit: string; hint: string }
@@ -95,6 +98,7 @@
         applySettings(r.settings);
         notify(done);
         cache = await getAdminCache() ?? cache;
+        onsaved?.();
         return true;
       }
       if (r.field) fieldErrors = { ...fieldErrors, [r.field]: r.error };
@@ -212,34 +216,18 @@
   {/if}
 {/snippet}
 
+{#if showCache || showAnalysis}
 <div class="space-y-4">
-  <div>
-    <h2 id="server" class="flex items-center gap-2 text-lg font-bold scroll-mt-20">
-      <ShieldCheck class="w-5 h-5 text-brass" aria-hidden="true" /> Server
-    </h2>
-    <p class="text-sm text-ink-2 mt-1">For everyone on this instance. Only administrators see this part.</p>
-  </div>
-
   {#if loadFailed}
     <p class="text-sm text-danger" role="alert">Couldn't load the server settings. Reload the page to try again.</p>
   {:else if !settings}
     <div class="space-y-3" aria-busy="true"><div class="skeleton h-5 w-2/3"></div><div class="skeleton h-24 w-full"></div></div>
   {:else}
     <div class="divide-y divide-rule border-y border-rule">
-      <!-- Audio analysis -->
-      <section aria-labelledby="server-analysis" class="grid gap-4 md:grid-cols-[16rem_1fr] py-7">
-        {@render section('server-analysis', 'Audio analysis', 'How much the server downloads to find intros, outros and ads. A value set here replaces the configuration until you reset it.')}
-        <div class="space-y-4 min-w-0">
-          {#if settings.fixed.analysis_enabled === false}
-            <p class="text-sm text-ink-2">Audio analysis is turned off (RPODDER_AUDIO_ANALYSIS_ENABLED=false). These limits apply when it is on.</p>
-          {/if}
-          {@render limitsForm(settings, 'analysis', [], 'server-analysis')}
-        </div>
-      </section>
-
+      {#if showCache}
       <!-- Episode cache -->
-      <section aria-labelledby="server-cache" class="grid gap-4 md:grid-cols-[16rem_1fr] py-7">
-        {@render section('server-cache', 'Episode cache', 'The episodes the web player plays from this server, one copy shared by every user.')}
+      <section aria-labelledby="cache" class="grid gap-4 md:grid-cols-[16rem_1fr] py-7">
+        {@render section('cache', 'Episode cache', 'The episodes the web player plays from this server, one copy shared by every user.')}
         <div class="space-y-5 min-w-0">
           {#if cache?.problem}
             <div class="notice border-danger/40">
@@ -323,9 +311,24 @@
             {/if}
           {/if}
 
-          {@render limitsForm(settings, 'cache', cacheIsS3 ? ['low_space_gb'] : [], 'server-cache')}
+          {@render limitsForm(settings, 'cache', cacheIsS3 ? ['low_space_gb'] : [], 'cache')}
         </div>
       </section>
+      {/if}
+
+      {#if showAnalysis}
+      <!-- Audio analysis -->
+      <section aria-labelledby="analysis" class="grid gap-4 md:grid-cols-[16rem_1fr] py-7">
+        {@render section('analysis', 'Audio analysis', 'How much the server downloads to find intros, outros and ads. A value set here replaces the configuration until you reset it.')}
+        <div class="space-y-4 min-w-0">
+          {#if settings.fixed.analysis_enabled === false}
+            <p class="text-sm text-ink-2">Audio analysis is turned off (RPODDER_AUDIO_ANALYSIS_ENABLED=false). These limits apply when it is on.</p>
+          {/if}
+          {@render limitsForm(settings, 'analysis', [], 'analysis')}
+        </div>
+      </section>
+      {/if}
     </div>
   {/if}
 </div>
+{/if}

@@ -100,6 +100,7 @@ Exposed metrics include:
 - **Build info**: `rpodder_build_info` (labels: version, tag, sha, database)
 - **Process**: `rpodder_uptime_seconds`, `rpodder_available_cpus`, `process_resident_memory_bytes`, `process_virtual_memory_bytes`, `process_open_fds`, `process_max_fds`
 - **DB pool**: `rpodder_db_pool_size`, `rpodder_db_pool_idle`
+- **Features**: `rpodder_feature_state{feature,state}`, one series per feature and state, exactly one of them 1 (see [Server status](../admin-guide/server-status.md#the-metric))
 
 ### Audio analysis
 
@@ -117,8 +118,8 @@ rpodder can find recurring segments (intro and outro jingles, repeated sponsor r
 | `RPODDER_ANALYSIS_MAX_EPISODE_MB` | `512` | An episode larger than this is given up on |
 | `RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES` | `60` | After a start, background analysis waits 10 seconds plus a random delay of up to this many minutes, so restarts and upgrades don't all start downloading at once. The episode being played is analysed at once |
 
-!!! note "Editable in Settings"
-    The analysis limits above, except the on/off switch, the worker count and the start delay, can be changed by an administrator in **Settings → Server → Audio analysis** without a restart. The environment variable (or config file value) stays the default; a value saved there is stored in the database and overrides it until you reset it with the ↺ button next to the field.
+!!! note "Editable in Server settings"
+    The analysis limits above, except the on/off switch, the worker count and the start delay, can be changed by an administrator in **Server settings** (the gear in the top bar) without a restart. The environment variable (or config file value) stays the default; a value saved there is stored in the database and overrides it until you reset it with the ↺ button next to the field.
 
 ### Episode cache
 
@@ -127,17 +128,17 @@ An optional shared cache of episode files for the web player. See [Episode cache
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RPODDER_CACHE_BACKEND` | `off` | `off`, `disk` or `s3` |
-| `RPODDER_CACHE_ENABLED` | `true` | With a backend set: play episodes from the cache and keep new ones. `false`: nothing is read from or stored in the cache, and stored episodes are deleted as they expire. Editable in **Settings → Server** |
+| `RPODDER_CACHE_ENABLED` | `true` | With a backend set: play episodes from the cache and keep new ones. `false`: nothing is read from or stored in the cache, and stored episodes are deleted as they expire. Editable in **Server settings** (the gear in the top bar) |
 | `RPODDER_CACHE_DIR` | `./data/cache` (`/app/data/cache` in the Docker image) | Disk backend: cached files under `episodes/`. Both backends: `tmp/` for downloads in progress |
 | `RPODDER_CACHE_S3_ENDPOINT` | | S3 endpoint, path-style, for example `https://s3.example.com`. The browser loads presigned URLs from it, so it must be reachable from the browser |
 | `RPODDER_CACHE_S3_BUCKET` | | Bucket name |
 | `RPODDER_CACHE_S3_REGION` | `us-east-1` | Signing region |
 | `RPODDER_CACHE_S3_ACCESS_KEY`, `RPODDER_CACHE_S3_SECRET_KEY` | | Access key limited to the bucket. Never logged and never returned by an API |
-| `RPODDER_CACHE_RETENTION_DAYS` | `30` | Delete a file unused for this many days (1 to 365). Editable in **Settings → Server** |
-| `RPODDER_CACHE_MAX_GB` | `20` | Total size cap in GB (1 to 100000). Editable in **Settings → Server** |
-| `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend: keep at least this much free space on the cache directory's disk, in GB; `0` turns it off. Ignored for S3. Editable in **Settings → Server** |
+| `RPODDER_CACHE_RETENTION_DAYS` | `30` | Delete a file unused for this many days (1 to 365). Editable in **Server settings** (the gear in the top bar) |
+| `RPODDER_CACHE_MAX_GB` | `20` | Total size cap in GB (1 to 100000). Editable in **Server settings** (the gear in the top bar) |
+| `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend: keep at least this much free space on the cache directory's disk, in GB; `0` turns it off. Ignored for S3. Editable in **Server settings** (the gear in the top bar) |
 
-GB and MB mean 2^30 and 2^20 bytes. If the backend is `s3` and a setting is missing, or the cache directory can't be written, the server logs an error and runs with the cache off; **Settings → Server** shows why, and so does the Admin page.
+GB and MB mean 2^30 and 2^20 bytes. If the backend is `s3` and a setting is missing, or the cache directory can't be written, the server logs an error and runs with the cache off; **Server settings** shows why, and so does the [Status](../admin-guide/server-status.md) page.
 
 ### Podcast Index
 

@@ -737,19 +737,25 @@ pub async fn force_single_feed_update(
 }
 
 /// GET /api/2/me — current user info (authenticated), plus `episode_cache`:
-/// whether the web player goes through the instance's episode cache.
+/// whether the web player goes through the instance's episode cache. For
+/// admins only, `attention`: the features in attention or failing (the
+/// Status badge); a non-admin's body has no such key.
 pub async fn me(
     State(state): State<AppState>,
     Extension(auth_user): Extension<AuthUser>,
 ) -> impl IntoResponse {
     let u = &auth_user.0;
-    Json(serde_json::json!({
+    let mut body = serde_json::json!({
         "username": u.username,
         "email": u.email,
         "is_admin": u.is_admin,
         "is_active": u.is_active,
         "episode_cache": state.cache_on().is_some(),
-    }))
+    });
+    if u.is_admin {
+        body["attention"] = serde_json::json!(crate::features::attention_count(&state).await);
+    }
+    Json(body)
 }
 
 // ---------------------------------------------------------------------------

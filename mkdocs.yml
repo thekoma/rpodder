@@ -77,6 +77,7 @@ nav:
     - Sync Groups: user-guide/sync-groups.md
     - Subscriptions: user-guide/subscriptions.md
   - Admin Guide:
+    - Server Status: admin-guide/server-status.md
     - User Management: admin-guide/user-management.md
     - SSO / OAuth2: admin-guide/sso.md
     - Password Management: admin-guide/passwords.md

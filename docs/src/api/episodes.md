@@ -383,7 +383,7 @@ Looks up the entry without starting a download. Both parameters are required (`4
 GET /api/2/me/cache/{id}
 ```
 
-Returns the entry's current view (`ready`, `preparing` or `failed`). A ready entry counts as used; a stalled `preparing` entry is queued again, and if the queue is full it becomes `failed` with `busy`. A malformed or unknown id and an entry the user may not use give `404`. When the cache is off (no backend, or switched off in Settings → Server) the answer is `{"state": "off"}` for any id, so a player waiting on a download moves to the publisher.
+Returns the entry's current view (`ready`, `preparing` or `failed`). A ready entry counts as used; a stalled `preparing` entry is queued again, and if the queue is full it becomes `failed` with `busy`. A malformed or unknown id and an entry the user may not use give `404`. When the cache is off (no backend, or switched off in Server settings) the answer is `{"state": "off"}` for any id, so a player waiting on a download moves to the publisher.
 
 **Views**:
 
@@ -400,7 +400,7 @@ Returns the entry's current view (`ready`, `preparing` or `failed`). A ready ent
 | `ready` | `url` plays the file: a path on this server (disk backend) or a presigned S3 link, in which case `expires_at` is when it stops working (6 hours) and `GET /api/2/me/cache/{id}` returns a fresh one. `match` is `identical` (the same as the analysed copy), `aligned` (differs, aligned to it), `unmatched` (couldn't be aligned) or `pending` (not compared yet) |
 | `preparing` | Being downloaded. `received` is 0 while it waits in the queue; `total` is `null` when the publisher doesn't say |
 | `failed` | `error` is `too_large`, `download`, `store`, `busy` or `off` (the cache was switched off during the download). A later `POST` starts the download again |
-| `off` | The cache is off, misconfigured or switched off in Settings → Server, or this episode isn't cached (not analysable, or not from a feed read) |
+| `off` | The cache is off, misconfigured or switched off in Server settings, or this episode isn't cached (not analysable, or not from a feed read) |
 | `none` | Only for the `GET` lookup: no entry yet |
 
 Views never contain the publisher's address or who started the download.

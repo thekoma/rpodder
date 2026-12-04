@@ -9,7 +9,7 @@
 - **Subscribe**: search for a podcast in Discover, open it, then click **Subscribe**
 - **Add a feed by address**: **Add feed** in the Library (or paste the address into the Discover search box) subscribes to any RSS/Atom URL, including private feeds with a token
 - **Unsubscribe**: the bookmark button on a Library row; rpodder asks for confirmation and names the devices it removes the podcast from
-- **Export OPML**: **Export OPML** in the Library downloads every subscription, with podcast titles; **Devices** exports one device, and **Settings → Your data** also offers TXT and JSON
+- **Export OPML**: **Export OPML** in the Library downloads every subscription, with podcast titles; **Devices** exports one device, and **Account → Your data** also offers TXT and JSON
 
 ### Via a podcast app
 

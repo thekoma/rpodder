@@ -2,6 +2,7 @@ mod analysis;
 mod cache;
 mod config;
 mod email;
+mod features;
 mod feed_updater;
 mod middleware;
 mod podcast_index;
@@ -186,6 +187,7 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
         settings: live.clone(),
         cache: episode_cache,
         cache_status,
+        feature_tests: Arc::default(),
     };
     let app = api_router(state.clone());
 
@@ -585,6 +587,11 @@ fn api_router(state: AppState) -> Router {
             get(routes::admin_settings::get_settings).put(routes::admin_settings::put_settings),
         )
         .route("/api/admin/cache", get(routes::admin_settings::get_cache))
+        .route("/api/admin/features", get(routes::features::list))
+        .route(
+            "/api/admin/features/{id}/test",
+            post(routes::features::test),
+        )
         .route_layer(axum_mw::from_fn(middleware::auth::require_admin_layer()))
         .route_layer(axum_mw::from_fn(middleware::auth::require_auth_layer(
             state.clone(),

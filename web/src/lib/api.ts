@@ -194,6 +194,8 @@ export interface MeInfo {
   is_active: boolean;
   /** The instance's episode cache is on; absent on servers without it. */
   episode_cache?: boolean;
+  /** Admins only: how many features are in attention or failing (the Status badge). */
+  attention?: number;
 }
 
 /** `null` when the server can't answer; throws `ApiError` (401) when the session no longer holds. */
@@ -323,6 +325,69 @@ export async function getAdminStats(): Promise<AdminStats | null> {
   } catch {
     return null;
   }
+}
+
+// --- Server status: features, their lamps and their Test (admin only) ---
+
+export type FeatureState = 'off' | 'on' | 'attention' | 'failing';
+export type FeatureGroup = 'audio' | 'access' | 'integrations' | 'operations';
+export type TestOutcome = 'ok' | 'unreachable' | 'rejected' | 'misconfigured' | 'could_not_check';
+export interface FeatureRequirement { kind: 'needs' | 'better_with'; label: string; met: boolean | null }
+export interface FeatureRecipe { id: string; label: string; helm: string | null; compose: string | null; env: string }
+export interface FeatureTest { available: boolean; last: { outcome: TestOutcome; at: string } | null }
+export interface FeatureView {
+  id: string; group: FeatureGroup; label: string; summary: string;
+  in_build: boolean; configured: boolean; state: FeatureState; reason: string; since: string | null;
+  requirements: FeatureRequirement[]; settings: string | null;
+  /** null when the feature has no Test */
+  test: FeatureTest | null;
+  docs: string; recipes: FeatureRecipe[];
+  /** The recipe that matches the configuration (the cache's backend), else null */
+  current_recipe: string | null;
+}
+export interface FeaturesResponse { core: { database_path: string | null }; attention: number; features: FeatureView[] }
+
+function isFeaturesResponse(body: unknown): body is FeaturesResponse {
+  return isObject(body) && typeof body.attention === 'number' && Array.isArray(body.features) && isObject(body.core);
+}
+
+/** `null` when the server can't answer; throws `ApiError` (401/403) like `getMe`. */
+export async function getFeatures(): Promise<FeaturesResponse | null> {
+  let resp: Response;
+  try {
+    resp = await request('/api/admin/features');
+  } catch {
+    return null;
+  }
+  if (resp.status === 401 || resp.status === 403) throw new ApiError(resp.status);
+  if (!resp.ok) return null;
+  try {
+    const body: unknown = await resp.json();
+    return isFeaturesResponse(body) ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+export type TestResult =
+  | { ok: true; outcome: TestOutcome; at: string; feature: FeatureView }
+  | { ok: false; status: number; error: string };
+
+/** Runs a feature's Test. Never throws: a network failure is `{ ok: false, status: 0 }`. */
+export async function testFeature(id: string): Promise<TestResult> {
+  let resp: Response;
+  try {
+    resp = await request(`/api/admin/features/${encodeURIComponent(id)}/test`, { method: 'POST' });
+  } catch {
+    return { ok: false, status: 0, error: 'network' };
+  }
+  let body: unknown = null;
+  try { body = await resp.json(); } catch { /* an empty or non-JSON body */ }
+  if (resp.ok && isObject(body) && typeof body.outcome === 'string' && isObject(body.feature)) {
+    return { ok: true, outcome: body.outcome as TestOutcome, at: String(body.at), feature: body.feature as unknown as FeatureView };
+  }
+  const error = isObject(body) && typeof body.error === 'string' ? body.error : `HTTP ${resp.status}`;
+  return { ok: false, status: resp.ok ? 500 : resp.status, error };
 }
 
 export async function forceUpdateFeeds(): Promise<boolean> {

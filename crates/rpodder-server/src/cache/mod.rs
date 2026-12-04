@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::sync::{Notify, mpsc};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -72,7 +72,7 @@ const TOUCH_EVERY: Duration = Duration::from_secs(60);
 const TOUCHED_MAX: usize = 4096;
 /// Downloads in progress and S3 files waiting for the matcher, under the
 /// cache dir.
-const TMP_DIR: &str = "tmp";
+pub(crate) const TMP_DIR: &str = "tmp";
 
 /// The admin warning left by an eviction pass that deleted entries for space.
 pub const WARNING_KEY: &str = "state.cache_warning";
@@ -117,6 +117,14 @@ pub struct Progress {
     pub total: Option<u64>,
 }
 
+/// The outcome of the cache's last attempt to store a download, for the
+/// Server status lamp (docs/specs/server-status-settings.md, "Evidence").
+#[derive(Clone, Copy, Debug)]
+pub struct StoreEvent {
+    pub ok: bool,
+    pub at: DateTime<Utc>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum EnqueueError {
     /// The download queue is full.
@@ -147,6 +155,8 @@ pub struct EpisodeCache {
     evict_wake: Notify,
     /// One eviction pass at a time.
     evict_lock: tokio::sync::Mutex<()>,
+    /// The last store outcome since start-up.
+    store_health: Mutex<Option<StoreEvent>>,
     #[cfg(feature = "audio-analysis")]
     thread: analysis::thread::AnalysisThread,
     /// Matcher decodes, for tests.
@@ -279,6 +289,7 @@ impl EpisodeCache {
             touched: Mutex::default(),
             evict_wake: Notify::new(),
             evict_lock: tokio::sync::Mutex::new(()),
+            store_health: Mutex::new(None),
             #[cfg(feature = "audio-analysis")]
             thread: analysis::thread::AnalysisThread::spawn("rpodder-cache")
                 .context("cache analysis thread")?,
@@ -378,6 +389,7 @@ impl EpisodeCache {
     /// While off, a download-sourced analysis of `episode_id` ended: its ready
     /// entry, if any, is marked `pending`, so `resume()` re-matches it against
     /// the new analysis.
+    #[cfg_attr(not(feature = "audio-analysis"), allow(dead_code))]
     pub async fn mark_episode_pending(&self, episode_id: Uuid) {
         match with_repo!(&*self.db, |repo| {
             EpisodeCacheRepo::entry_for_episode(&repo, episode_id).await
@@ -390,6 +402,16 @@ impl EpisodeCache {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// The last store outcome since start-up, if any.
+    pub fn last_store(&self) -> Option<StoreEvent> {
+        *lock(&self.store_health)
+    }
+
+    /// Record a store outcome, now.
+    pub(crate) fn note_store(&self, ok: bool) {
+        *lock(&self.store_health) = Some(StoreEvent { ok, at: Utc::now() });
     }
 
     /// Queue a download of the entry (try_send: a full queue is `Busy`).

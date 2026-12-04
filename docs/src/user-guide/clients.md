@@ -63,7 +63,7 @@ Used by the web UI. After logging in, a `sessionid` cookie is set with a 365-day
 
 ### SSO / OAuth2
 
-Used by the web UI only. See the [SSO guide](../admin-guide/sso.md). After SSO login, a session cookie is set — podcast clients still use HTTP Basic Auth with a local password (which can be set from the Settings page).
+Used by the web UI only. See the [SSO guide](../admin-guide/sso.md). After SSO login, a session cookie is set — podcast clients still use HTTP Basic Auth with a local password (which can be set from the Account page).
 
 ## HTTPS
 

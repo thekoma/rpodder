@@ -12,10 +12,11 @@ The green bar at the top holds:
 - **Discover**: search, popular, trending and categories
 - **History**: every play, download and delete your apps reported, and how long you listened
 - **Devices**: your sync devices and sync groups
-- **Admin**: the admin panel (administrators only)
-- **Your username**: a menu with **Settings**, the documentation, the light/dark theme switch, and **Log out**
+- **Status**: the server's features and their state (administrators only)
+- **Gear** (administrators only): Server settings
+- **Your username**: a menu with **Account**, the documentation, the light/dark theme switch, and **Log out**
 
-On a phone the sections move to a tab bar at the bottom of the screen, and **Admin** moves into the account menu.
+On a phone the sections move to a tab bar at the bottom of the screen, and **Status** moves into the account menu.
 
 ## Pages
 
@@ -201,7 +202,7 @@ Administrators can turn the analysis off for the whole instance; see [Audio anal
 
 ### Syncing with your other devices
 
-The web player is a sync device called **Web player** (`rpodder-web`). In **Settings → Web player**:
+The web player is a sync device called **Web player** (`rpodder-web`). In **Account → Web player**:
 
 - **Sync listening positions**: when on, the player resumes where your phone stopped and your phone can resume where the browser stopped. When off, positions stay in this browser only.
 - **Sync group**: add the web player to one of your sync groups so it shares subscriptions with those devices. Joining merges subscriptions both ways and can't be undone.
@@ -231,26 +232,24 @@ Every device that synced with rpodder, with its id, type and number of subscript
 
 **Sync groups** keep the subscriptions of several devices identical. Create a group from two or more devices that aren't in a group yet, rename it, add or remove devices, or dissolve it. Dissolving keeps each device's current subscriptions.
 
-### Settings
+### Account
 
-![Settings](../assets/screenshots/settings.png)
+![Account](../assets/screenshots/settings.png)
 
 - **Account**: username, email and role.
 - **Appearance**: System (follows your operating system), Light or Dark. Saved in this browser only.
 - **Web player**: position sync and sync group, see above.
 - **Your data**: download all your subscriptions as OPML, a plain list of URLs, or JSON.
 - **Password**: change your password. Changing it signs out every other browser and app that uses a session. Leave "Current password" empty only if you signed in with single sign-on and never set one.
-- **Server** (administrators only): limits for the whole instance, under a shield icon. **Audio analysis** holds the download limits described in [Audio analysis](../admin-guide/audio-analysis.md); **Episode cache** shows the space used and holds the limits described in [Episode cache](../admin-guide/episode-cache.md).
+### Status and Server settings
 
-### Admin Panel
-
-See the [Admin Guide](../admin-guide/user-management.md) for details. The panel also has an **Audio analysis** card, described in [Audio analysis](../admin-guide/audio-analysis.md).
+For administrators only. **Status** shows which optional features are on, what each needs and how to turn it on; see [Server status](../admin-guide/server-status.md). **Server settings**, behind the gear in the top bar, holds the limits for the whole instance: **Audio analysis** (see [Audio analysis](../admin-guide/audio-analysis.md)), **Episode cache** (see [Episode cache](../admin-guide/episode-cache.md)) and the Users list (see [User Management](../admin-guide/user-management.md)).
 
 ## Themes
 
 ![Dark theme](../assets/screenshots/library-dark.png)
 
-The interface has a light and a dark theme. By default it follows your operating system; pick one in the account menu or in **Settings → Appearance**.
+The interface has a light and a dark theme. By default it follows your operating system; pick one in the account menu or in **Account → Appearance**.
 
 ## Mobile
 

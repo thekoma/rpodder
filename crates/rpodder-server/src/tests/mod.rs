@@ -8,6 +8,7 @@ mod auth_hardening;
 mod directory_access;
 mod episode_cache;
 mod episode_sync;
+mod features;
 mod feed_refresh;
 mod holdings;
 mod listening;
@@ -80,6 +81,7 @@ impl TestApp {
             settings,
             cache,
             cache_status,
+            feature_tests: Arc::default(),
         };
         let router = crate::api_router(state.clone());
         Self {

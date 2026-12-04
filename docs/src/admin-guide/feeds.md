@@ -42,7 +42,7 @@ Feeds with access tokens in the URL (detected by heuristics like `?token=`, `?ke
 
 ### All feeds
 
-From the admin panel, click **Force Feed Update**. This spawns a background task that immediately processes all feeds.
+On the [Status](server-status.md) page, click **Refresh all feeds**. This spawns a background task that immediately processes all feeds.
 
 API:
 

@@ -6,7 +6,7 @@ The feature is on by default and can be turned off with `RPODDER_AUDIO_ANALYSIS_
 
 ## What it does
 
-1. When a user subscribes to a podcast, rpodder queues the newest few analysable episodes (3 by default). Later, each new episode found by the feed updater is queued too. Podcasts nobody subscribes to are not analysed.
+1. When a user subscribes to a podcast, rpodder queues the newest few analysable episodes (10 by default). Later, each new episode found by the feed updater is queued too. Podcasts nobody subscribes to are not analysed.
 2. A worker downloads an episode and decodes it as it arrives, with the audio never written to disk. It keeps the fingerprint and a loudness track, and discards the rest.
 3. The fingerprint is matched against the podcast's other recent episodes and, for short repeated spots such as sponsor reads, against other podcasts on the same server.
 4. Once a podcast has three analysed episodes, segments are derived and stored. Until then the player shows "Learning this podcast".
@@ -133,11 +133,11 @@ On a small machine, leave `RPODDER_ANALYSIS_WORKERS` at 1. On a large PostgreSQL
 
 The same options are available in the TOML file in lower case (`analysis_workers`, and so on).
 
-**Editing in Settings.** All of them except the on/off switch, the worker count and the start delay are also editable in **Settings → Server → Audio analysis**, a part of the Settings page that only administrators see, and the change applies without a restart. Each field shows its unit, its allowed range and, when the value was set there, the configuration value; the ↺ button next to such a field goes back to the configuration value. Values saved there are stored in the database and override the environment. The cache limits have a form of their own, see [Episode cache](episode-cache.md). The same limits are available through the [Admin API](../api/admin.md#instance-settings). See [Configuration](../getting-started/configuration.md#audio-analysis).
+**Editing in Server settings.** All of them except the on/off switch, the worker count and the start delay are also editable in **Server settings → Audio analysis**, the page behind the gear in the top bar (administrators only), and the change applies without a restart. Each field shows its unit, its allowed range and, when the value was set there, the configuration value; the ↺ button next to such a field goes back to the configuration value. Values saved there are stored in the database and override the environment. The cache limits have a form of their own, see [Episode cache](episode-cache.md). The same limits are available through the [Admin API](../api/admin.md#instance-settings). See [Configuration](../getting-started/configuration.md#audio-analysis).
 
-## The Admin panel card
+## The Audio analysis card on Status
 
-**Admin → Audio analysis** shows:
+The **Audio analysis** row on the [Status](server-status.md) page shows its lamp (Attention when the daily cap is reached) and, when the feature is on, the queue:
 
 - the number of jobs queued, running, done, failed and unsupported;
 - the number of segments found, by kind (intro, outro, ad, other);
@@ -145,7 +145,7 @@ The same options are available in the TOML file in lower case (`analysis_workers
 - the ten most recent failures with episode, podcast and reason;
 - the ten most recently reported segments (see [Reports](#reports));
 - a field for a podcast feed URL and buttons **Re-analyse podcast**, **Re-analyse all**, **Purge podcast** and **Purge all**. Purge asks for confirmation. An unknown URL is rejected, never treated as "all";
-- a link to the limits in **Settings → Server**.
+- a link to the limits in **Server settings**.
 
 The same actions exist in the [Admin API](../api/admin.md#audio-analysis) and in the CLI.
 

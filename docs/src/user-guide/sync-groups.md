@@ -17,7 +17,7 @@ To sync subscriptions across devices, you group them into a **sync group**. When
 3. Create a group from two or more devices that aren't in a group yet, or add a device to an existing group
 4. Rename a group, remove a device from it, or dissolve it (each device keeps its current subscriptions)
 
-The browser's **Web player** is a device too: add it to a group from **Settings → Web player** so that subscribing from the web UI reaches the devices in that group. See [Web Interface](web-ui.md#syncing-with-your-other-devices).
+The browser's **Web player** is a device too: add it to a group from **Account → Web player** so that subscribing from the web UI reaches the devices in that group. See [Web Interface](web-ui.md#syncing-with-your-other-devices).
 
 ## Managing sync groups (API)
 

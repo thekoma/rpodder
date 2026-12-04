@@ -115,8 +115,10 @@ web/
       +layout.svelte  — main layout with nav
       discover/       — browse, toplist, trending, tags, podcast detail
       subscriptions/  — user's subscriptions with HTTPS upgrades
-      admin/          — admin panel
-      settings/       — user settings + password change
+      admin/          — redirect to status/
+      settings/       — server settings (admins)
+      status/         — feature map (admins)
+      account/        — user settings + password change
       reset-password/ — password reset flow
       login/          — login page
       register/       — registration page

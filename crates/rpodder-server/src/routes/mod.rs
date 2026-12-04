@@ -9,6 +9,7 @@ pub mod devices;
 pub mod directory;
 pub mod episodes;
 pub mod favorites;
+pub mod features;
 pub mod health;
 pub mod helpers;
 pub mod listening;

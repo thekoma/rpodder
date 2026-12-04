@@ -1,11 +1,17 @@
 //! SMTP email sender for account activation.
 
+use std::time::Duration;
+
 use lettre::message::header::ContentType;
+use lettre::transport::smtp::SmtpTransportBuilder;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message, SmtpTransport, Transport};
 use tracing::{error, info};
 
 use crate::config::AppConfig;
+
+/// Each step of the Test (connect, TLS, login, NOOP) gets this long.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Send an activation email with a confirmation link.
 pub fn send_activation_email(
@@ -120,6 +126,10 @@ pub fn send_password_reset_email(
 }
 
 fn build_transport(config: &AppConfig) -> Result<SmtpTransport, String> {
+    Ok(transport_builder(config)?.build())
+}
+
+fn transport_builder(config: &AppConfig) -> Result<SmtpTransportBuilder, String> {
     let builder = match config.smtp_security.as_str() {
         "tls" => {
             SmtpTransport::relay(&config.smtp_host).map_err(|e| format!("SMTP relay error: {e}"))?
@@ -140,5 +150,39 @@ fn build_transport(config: &AppConfig) -> Result<SmtpTransport, String> {
         builder
     };
 
-    Ok(builder.build())
+    Ok(builder)
+}
+
+/// Why the Server status Test of the SMTP server failed. No error text
+/// leaves this module: lettre's can name the host.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProbeError {
+    /// The transport could not be built (e.g. an invalid host).
+    Build,
+    /// A 5xx reply, such as 535 for refused credentials.
+    Permanent,
+    /// A 4xx reply, such as greylisting.
+    Transient,
+    Tls,
+    Other,
+}
+
+/// Connect, negotiate TLS per `smtp_security`, log in when `smtp_user` is
+/// set, then NOOP and QUIT. Blocking, with 8 s per step.
+pub(crate) fn test_connection(config: &AppConfig) -> Result<bool, ProbeError> {
+    let transport = transport_builder(config)
+        .map_err(|_| ProbeError::Build)?
+        .timeout(Some(PROBE_TIMEOUT))
+        .build();
+    transport.test_connection().map_err(|e| {
+        if e.is_permanent() {
+            ProbeError::Permanent
+        } else if e.is_transient() {
+            ProbeError::Transient
+        } else if e.is_tls() {
+            ProbeError::Tls
+        } else {
+            ProbeError::Other
+        }
+    })
 }

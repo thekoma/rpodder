@@ -17,6 +17,8 @@ use tokio::io::AsyncWriteExt;
 use tracing::warn;
 
 use super::store::Presence;
+use crate::features::TestOutcome;
+use crate::features::probe::http_outcome;
 
 /// shortcut: presigned URLs last 360 minutes.
 pub const PRESIGN_SECONDS: i64 = 6 * 3600;
@@ -268,6 +270,49 @@ impl S3Store {
         (url, now + chrono::Duration::seconds(PRESIGN_SECONDS))
     }
 
+    /// The Server status Test: write one byte to a temp file in `tmp_dir`,
+    /// PUT it under `episodes/.rpodder-probe-<uuid>` (the cache's own
+    /// prefix, so a policy scoped to it passes exactly when the cache works)
+    /// and DELETE it, once each with no retry, then remove the temp file
+    /// whatever happened. The cache needs both PutObject and DeleteObject, so
+    /// a refused DELETE is `rejected`.
+    pub(crate) async fn probe(&self, tmp_dir: &Path) -> TestOutcome {
+        let file = crate::features::probe::temp_file(tmp_dir);
+        let key = format!("episodes/.rpodder-probe-{}", uuid::Uuid::now_v7());
+        let outcome = self.probe_object(tmp_dir, &file, &key).await;
+        let _ = tokio::fs::remove_file(&file).await;
+        outcome
+    }
+
+    async fn probe_object(&self, tmp_dir: &Path, file: &Path, key: &str) -> TestOutcome {
+        let written = async {
+            tokio::fs::create_dir_all(tmp_dir).await?;
+            tokio::fs::write(file, b"x").await
+        };
+        if written.await.is_err() {
+            return TestOutcome::Rejected;
+        }
+        let upload = Upload {
+            path: file,
+            mime: "application/octet-stream",
+        };
+        // 401/403 are `rejected`, a 5xx `unreachable`, a 3xx (no redirect is
+        // followed) or another 4xx `misconfigured`.
+        match self.send(Method::PUT, key, Some(upload)).await {
+            Ok(r) => {
+                if let Some(refused) = http_outcome(r.status(), true) {
+                    return refused;
+                }
+            }
+            Err(e) => return probe_send_error(&e),
+        }
+        match self.send(Method::DELETE, key, None).await {
+            Ok(r) if r.status() == StatusCode::NOT_FOUND => TestOutcome::Ok,
+            Ok(r) => http_outcome(r.status(), true).unwrap_or(TestOutcome::Ok),
+            Err(e) => probe_send_error(&e),
+        }
+    }
+
     /// `/<prefix…>/<key…>`, each segment encoded on its own.
     fn canonical_uri(&self, key: &str) -> String {
         let mut uri = String::new();
@@ -345,6 +390,15 @@ where
             Step::Retry(e) if attempt >= ATTEMPTS => return Err(e),
             Step::Retry(_) => attempt += 1,
         }
+    }
+}
+
+/// A probe's request without a response: the network is `unreachable`, a
+/// local file error `rejected`.
+fn probe_send_error(e: &SendError) -> TestOutcome {
+    match e {
+        SendError::Network(_) => TestOutcome::Unreachable,
+        SendError::Local(_) => TestOutcome::Rejected,
     }
 }
 
@@ -472,8 +526,10 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Also the S3 stub of the Server status tests (`tests/features.rs`) and of
+/// the cache download tests (`tests/episode_cache.rs`).
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Arc, Mutex};
 
@@ -487,10 +543,10 @@ mod tests {
 
     use super::*;
 
-    const AK: &str = "AKIDFAKETEST0001";
-    const SK: &str = "fake/Secret+Key=0001";
-    const REGION: &str = "eu-south-1";
-    const BUCKET: &str = "cache-test";
+    pub(crate) const AK: &str = "AKIDFAKETEST0001";
+    pub(crate) const SK: &str = "fake/Secret+Key=0001";
+    pub(crate) const REGION: &str = "eu-south-1";
+    pub(crate) const BUCKET: &str = "cache-test";
 
     /// SigV4 written again from the AWS documentation (and the presign.py
     /// that was checked against rustfs), sharing no code with the module.
@@ -592,28 +648,28 @@ mod tests {
 
     /// An in-memory S3 that checks every signature with [`indep`].
     #[derive(Clone, Default)]
-    struct Fake(Arc<Mutex<FakeState>>);
+    pub(crate) struct Fake(Arc<Mutex<FakeState>>);
 
     #[derive(Default)]
-    struct FakeState {
+    pub(crate) struct FakeState {
         /// Path → (body, content type).
-        objects: HashMap<String, (Vec<u8>, String)>,
-        seen: Vec<(Method, String)>,
+        pub(crate) objects: HashMap<String, (Vec<u8>, String)>,
+        pub(crate) seen: Vec<(Method, String)>,
         /// Statuses answered to the next requests, before any check.
-        fail: VecDeque<u16>,
-        bad_auth: usize,
+        pub(crate) fail: VecDeque<u16>,
+        pub(crate) bad_auth: usize,
     }
 
     impl Fake {
-        fn state(&self) -> std::sync::MutexGuard<'_, FakeState> {
+        pub(crate) fn state(&self) -> std::sync::MutexGuard<'_, FakeState> {
             self.0.lock().unwrap()
         }
 
-        fn fail_next(&self, codes: &[u16]) {
+        pub(crate) fn fail_next(&self, codes: &[u16]) {
             self.state().fail.extend(codes);
         }
 
-        fn count(&self, method: Method) -> usize {
+        pub(crate) fn count(&self, method: Method) -> usize {
             self.state()
                 .seen
                 .iter()
@@ -759,7 +815,7 @@ mod tests {
         }
     }
 
-    async fn start_fake() -> (String, Fake) {
+    pub(crate) async fn start_fake() -> (String, Fake) {
         let fake = Fake::default();
         let app = Router::new()
             .fallback(fake_s3)
@@ -937,6 +993,49 @@ mod tests {
         assert_eq!(s3.head(KEY).await, Presence::Unknown);
         let err = s3.delete(KEY).await.unwrap_err();
         assert_clean(&err, &base, KEY);
+    }
+
+    #[tokio::test]
+    async fn s3_probe_puts_and_deletes_once() {
+        let (base, fake) = start_fake().await;
+        let s3 = store(&base);
+        let dir = TestDir::new();
+        let tmp = dir.0.join("tmp");
+
+        assert_eq!(s3.probe(&tmp).await, TestOutcome::Ok);
+        assert_eq!(fake.count(Method::PUT), 1);
+        assert_eq!(fake.count(Method::DELETE), 1);
+        {
+            let st = fake.state();
+            assert!(st.objects.is_empty(), "the probe object is deleted");
+            let (_, path) = &st.seen[0];
+            assert!(
+                path.starts_with(&format!("/{BUCKET}/episodes/.rpodder-probe-")),
+                "{path}"
+            );
+            assert_eq!(st.bad_auth, 0);
+        }
+        let left = std::fs::read_dir(&tmp).unwrap().count();
+        assert_eq!(left, 0, "the temp file is removed");
+
+        // A refused PUT removes the temp file too. The status branches are
+        // covered through the Test endpoint in tests/features.rs (12c).
+        fake.fail_next(&[403]);
+        assert_eq!(s3.probe(&tmp).await, TestOutcome::Rejected);
+        assert_eq!(fake.count(Method::PUT), 2, "no retry");
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+
+        // A temp dir that cannot be created: rejected, with no request.
+        let blocked = dir.file("blocked", b"a file, not a directory");
+        let seen = fake.state().seen.len();
+        assert_eq!(s3.probe(&blocked.join("tmp")).await, TestOutcome::Rejected);
+        assert_eq!(fake.state().seen.len(), seen);
+
+        // Nothing listens.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gone = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        assert_eq!(store(&gone).probe(&tmp).await, TestOutcome::Unreachable);
     }
 
     #[tokio::test]

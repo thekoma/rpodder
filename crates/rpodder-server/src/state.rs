@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::analysis::copy_queue::CopyQueue;
 use crate::cache::{CacheStatus, EpisodeCache};
 use crate::config::AppConfig;
+use crate::features::FeatureTests;
 use crate::settings::LiveSettings;
 use rpodder_db::Db;
 
@@ -19,6 +20,8 @@ pub struct AppState {
     pub cache: Option<Arc<EpisodeCache>>,
     /// The configured backend and its problem, for the admin card.
     pub cache_status: CacheStatus,
+    /// The last Server status Test of each feature, since start-up.
+    pub feature_tests: Arc<FeatureTests>,
 }
 
 impl AppState {

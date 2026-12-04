@@ -39,6 +39,9 @@ use rpodder_core::url::normalize_url;
 use rpodder_feed::FeedFetcher;
 
 use super::{TestApp, TestUser};
+use crate::cache::s3::tests::{
+    AK as S3_AK, BUCKET as S3_BUCKET, REGION as S3_REGION, SK as S3_SK, start_fake,
+};
 use crate::cache::store::{Store, new_key};
 use crate::cache::{EpisodeCache, PROBLEM_S3, read_warning};
 
@@ -802,6 +805,45 @@ async fn too_large_fails_then_a_post_starts_again() {
     assert_eq!(body["id"], id.as_str());
     fx.done(Uuid::parse_str(&id).unwrap()).await;
     assert_eq!(fx.site.hits(1), 2);
+}
+
+// Server status 12d: the store evidence comes from the real download path.
+#[tokio::test]
+async fn a_stored_episode_is_good_store_evidence() {
+    let fx = fixture(json!({})).await;
+    assert!(fx.cache().last_store().is_none());
+    fx.ready(&fx.alice, 1).await;
+    // Noted right after the entry turns ready.
+    let event = eventually("the store event", || async { fx.cache().last_store() }).await;
+    assert!(event.ok, "a disk store is good evidence");
+}
+
+// Server status 12d: an S3 PUT that keeps failing is failed store evidence.
+#[tokio::test]
+async fn a_failed_s3_upload_is_bad_store_evidence() {
+    let (endpoint, s3) = start_fake().await;
+    let tmp = TempDir::new();
+    let config = json!({
+        "cache_backend": "s3",
+        "cache_dir": tmp.0.display().to_string(),
+        "cache_s3_endpoint": endpoint,
+        "cache_s3_bucket": S3_BUCKET,
+        "cache_s3_region": S3_REGION,
+        "cache_s3_access_key": S3_AK,
+        "cache_s3_secret_key": S3_SK,
+    });
+    let fx = fixture_with(config, "", false).await;
+    // The PUT and its one retry.
+    s3.fail_next(&[500, 500]);
+    let (status, body) = fx.post(&fx.alice, 1).await;
+    assert_eq!(status, 202, "{body}");
+    let entry = fx.done(Uuid::parse_str(&id_of(&body)).unwrap()).await;
+    assert_eq!(entry.state, CacheState::Failed);
+    assert_eq!(s3.count(axum::http::Method::PUT), 2);
+    assert!(s3.state().objects.is_empty());
+    // Noted right after the entry is marked failed.
+    let event = eventually("the store event", || async { fx.cache().last_store() }).await;
+    assert!(!event.ok, "a failed upload is bad evidence");
 }
 
 #[tokio::test]

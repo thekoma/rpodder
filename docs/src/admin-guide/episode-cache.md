@@ -43,9 +43,10 @@ Notes:
 - rpodder uses path-style addresses (`https://s3.example.com/bucket/key`).
 - Presigned links are valid for 6 hours and name one object each. They go to the browser, so the endpoint must be reachable from the browser, over HTTPS when rpodder is served over HTTPS. Using one address for the server and another for the browser isn't supported.
 - Keep the secret key in a secret, not in a file in the repository. It is never logged and never returned by an API.
+- The **Test** button on the Status page writes and deletes one small object, `episodes/.rpodder-probe-<uuid>`. The key needs `PutObject` and `DeleteObject` under `episodes/`, which the cache needs anyway.
 - While a file is being fetched or waiting to be compared, it is also written under `RPODDER_CACHE_DIR/tmp/`, so that directory needs some disk space with the S3 backend too.
 
-If the backend is `s3` and the endpoint, bucket or key is missing, or the cache directory can't be created, rpodder logs an error and runs with the cache off. **Settings → Server → Episode cache** says which, and the Admin page shows the same notice.
+If the backend is `s3` and the endpoint, bucket or key is missing, or the cache directory can't be created, rpodder logs an error and runs with the cache off. **Server settings → Episode cache** (the gear in the top bar) says which, and so does the [Status](server-status.md) page, where the cache lamp is Failing.
 
 ## Limits and retention
 
@@ -55,13 +56,13 @@ If the backend is `s3` and the endpoint, bucket or key is missing, or the cache 
 | `RPODDER_CACHE_MAX_GB` | `20` | Total size cap in GB (1 to 100000) |
 | `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend only: keep at least this much free on the cache directory's disk; `0` turns it off |
 
-An administrator can change all three in **Settings → Server → Episode cache** without a restart (see [Configuration](../getting-started/configuration.md#episode-cache)). A change applies at the next cleanup pass: within 15 minutes, or sooner, because a pass also runs after a download finishes and after the analysis adds a file.
+An administrator can change all three in **Server settings → Episode cache** without a restart (see [Configuration](../getting-started/configuration.md#episode-cache)). A change applies at the next cleanup pass: within 15 minutes, or sooner, because a pass also runs after a download finishes and after the analysis adds a file.
 
 Cleanup runs every 15 minutes:
 
 1. Files unused past the retention are deleted, and so are files of episodes that no longer exist.
 2. While the total is over the maximum, or the free space is under the low-space threshold, the least recently used files are deleted. A file used in the last 10 minutes is never deleted for space, and at most 20 files are deleted per pass for low space.
-3. If anything was deleted for space, **Settings → Server → Episode cache** shows the last such pass: how many episodes, how much space, and whether the disk is still low. The Admin page shows it too while the disk is still low.
+3. If anything was deleted for space, **Server settings → Episode cache** shows the last such pass: how many episodes, how much space, and whether the disk is still low. The cache lamp on Status shows Attention for 24 hours after such a pass, and while the disk stays low.
 
 "Used" means a user played it or the analysis used it. An analysed episode enters the cache with its last-used time set to when it was analysed. So when the cache is at its maximum, files listened to long ago go before freshly analysed files that nobody has played yet, and an analysed episode nobody plays is among the first to go. If something other than rpodder fills the disk, low-space cleanup keeps freeing space, 20 files per pass, until the cache is empty.
 
@@ -73,9 +74,9 @@ Give the disk cache a volume of its own: `persistence.cache` in the [Helm chart]
 
 With the S3 backend, the cache directory holds only downloads in progress. A few GB is enough; in Kubernetes an `emptyDir` will do.
 
-## In Settings
+## In Server settings
 
-**Settings → Server → Episode cache** (administrators only) shows the backend and where files are (or the problem), a bar of the space used against the maximum, the free disk space and the threshold kept free (disk backend), the number of cached episodes, how many are being prepared, the oldest use, the cleanup warning if there is one, and the form for the three limits with the same ↺ reset as the analysis limits. The Admin page shows the cache only when there is a problem or the disk is still low after a cleanup, with a link to Settings.
+**Server settings → Episode cache** (the gear in the top bar, administrators only) shows the backend and where files are (or the problem), a bar of the space used against the maximum, the free disk space and the threshold kept free (disk backend), the number of cached episodes, how many are being prepared, the oldest use, the cleanup warning if there is one, and the form for the three limits with the same ↺ reset as the analysis limits. The cache row on [Status](server-status.md) shows its lamp and the reason, with a link to Server settings.
 
 ## Turning it off
 
@@ -127,4 +128,4 @@ Downloads the cache makes for a listener use the same User-Agent as rpodder's fe
 | A link near expiry | The player refreshes it by itself |
 | Episode not analysed yet | Plays the file; markers appear after the analysis |
 | No analysis possible, or the files can't be aligned | Plays the file with markers hidden |
-| Low disk space | Least recently used files are deleted; warning in Settings, and on the Admin page while the disk stays low |
+| Low disk space | Least recently used files are deleted; warning in Server settings, and Attention on Status |

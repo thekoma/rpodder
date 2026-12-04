@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
 use crate::config::AppConfig;
+use crate::features::TestOutcome;
+use crate::features::probe::{client, http_outcome};
 
 #[derive(Debug, Serialize, Clone)]
 pub struct ExternalPodcast {
@@ -156,6 +158,32 @@ pub async fn trending(config: &AppConfig, max: u32, lang: Option<&str>) -> Vec<E
     feeds_to_podcasts(body)
 }
 
+/// The search the Server status Test runs.
+const PROBE_URL: &str = "https://api.podcastindex.org/api/1.0/search/byterm";
+
+/// The Server status Test: one signed search for "rpodder", mapped by
+/// `http_outcome` with 401 and 403 as `rejected`; a 2xx is `ok`, a send
+/// error `unreachable`. Nothing is logged.
+pub(crate) async fn probe(config: &AppConfig) -> TestOutcome {
+    probe_at(config, PROBE_URL).await
+}
+
+async fn probe_at(config: &AppConfig, url: &str) -> TestOutcome {
+    let (key, epoch, auth_hash) = auth_headers(config);
+    let sent = client()
+        .get(url)
+        .query(&[("q", "rpodder"), ("max", "1")])
+        .header("X-Auth-Key", &key)
+        .header("X-Auth-Date", &epoch)
+        .header("Authorization", &auth_hash)
+        .send()
+        .await;
+    match sent {
+        Ok(r) => http_outcome(r.status(), true).unwrap_or(TestOutcome::Ok),
+        Err(_) => TestOutcome::Unreachable,
+    }
+}
+
 fn feeds_to_podcasts(body: PodcastIndexResponse) -> Vec<ExternalPodcast> {
     body.feeds
         .unwrap_or_default()
@@ -177,4 +205,57 @@ fn feeds_to_podcasts(body: PodcastIndexResponse) -> Vec<ExternalPodcast> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    use axum::{Router, extract::State, http::HeaderMap};
+    use reqwest::StatusCode;
+
+    use super::*;
+
+    /// A search endpoint that answers `status` when the request is signed.
+    async fn start(status: Arc<AtomicU16>) -> String {
+        async fn answer(State(status): State<Arc<AtomicU16>>, headers: HeaderMap) -> StatusCode {
+            if headers.get("x-auth-key").is_none() || headers.get("authorization").is_none() {
+                return StatusCode::BAD_REQUEST;
+            }
+            StatusCode::from_u16(status.load(Ordering::SeqCst)).unwrap()
+        }
+        let app = Router::new().fallback(answer).with_state(status);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/search", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    #[tokio::test]
+    async fn probe_maps_statuses() {
+        let config: AppConfig = serde_json::from_value(serde_json::json!({
+            "podcastindex_key": "key",
+            "podcastindex_secret": "secret",
+        }))
+        .unwrap();
+        let status = Arc::new(AtomicU16::new(200));
+        let url = start(status.clone()).await;
+        for (code, expected) in [
+            (200, TestOutcome::Ok),
+            (401, TestOutcome::Rejected),
+            (403, TestOutcome::Rejected),
+            (404, TestOutcome::Misconfigured),
+            (302, TestOutcome::Misconfigured),
+            (502, TestOutcome::Unreachable),
+        ] {
+            status.store(code, Ordering::SeqCst);
+            assert_eq!(probe_at(&config, &url).await, expected, "{code}");
+        }
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gone = format!("http://{}/search", closed.local_addr().unwrap());
+        drop(closed);
+        assert_eq!(probe_at(&config, &gone).await, TestOutcome::Unreachable);
+    }
 }

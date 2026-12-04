@@ -74,13 +74,15 @@ If you use Authentik, Keycloak, or another OIDC provider, rpodder can delegate a
 
 See the [SSO guide](../admin-guide/sso.md) for setup instructions.
 
-## 6. Explore the admin panel
+## 6. Explore Status and Server settings
 
-As an admin, you'll see an **Admin** link in the navigation bar. The admin panel shows:
+As an admin, you'll see a **Status** link in the navigation bar and a gear next to your account menu. **Status** ([details](../admin-guide/server-status.md)) shows:
 
 - **Server stats** — users, devices, subscriptions, podcasts, episode actions
-- **User management** — create, activate/deactivate, set admin role, set/reset passwords, delete
-- **Feed management** — force-refresh all feeds or a single feed
+- **Feed management** — force-refresh all feeds
+- **Features** — which optional features are on, what each needs, and how to turn one on
+
+The gear opens **Server settings**, with the cache and analysis limits and **user management** — create, activate/deactivate, set admin role, set/reset passwords, delete.
 
 ## What happens next
 

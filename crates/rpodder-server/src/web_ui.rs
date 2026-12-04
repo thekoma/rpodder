@@ -1,7 +1,7 @@
 //! Embedded web UI served from the Svelte build output.
 //!
-//! Only compiled when the `web-ui` feature is enabled.
-//! Can be disabled at runtime with RPODDER_SERVE_UI=false.
+//! Only compiled when the `web-ui` feature is enabled; an API-only build
+//! uses `--no-default-features`.
 
 use axum::{
     body::Body,

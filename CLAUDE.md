@@ -106,6 +106,7 @@ crates/
   rpodder-feed/     Feed fetching (reqwest + retry) & parsing (feed-rs), plus the media fetcher for audio analysis
   rpodder-audio/    Audio analysis: decode, Chromaprint fingerprints, matcher, recurring-segment derivation
   rpodder-server/   axum HTTP server, route handlers, auth, CLI, email, OAuth, web UI embed
+                    src/features/: feature catalogue (state rules), Test probes, recipes compiled from deploy/
 web/                Svelte 5 + SvelteKit + Tailwind v4 (adapter-static → dist/)
 migrations/
   postgresql/       Idempotent SQL migrations (IF NOT EXISTS, DO blocks)
@@ -127,6 +128,7 @@ config/             Example config, systemd service
 - **Feed updater**: Background loop every 30min. Each feed's next check follows its publishing rhythm (a quarter of the median gap between recent episodes, 1–24h; at most 6h from 10 subscribers, 1h from 100; weekly when nobody subscribes), retry with backoff, skips private feeds. Opening a podcast page (`episodes.json` page 0) re-reads a feed not checked for an hour (`feed_updater::refresh_if_stale`).
 - **Episode actions**: Accepts both `{"actions":[...]}` and bare `[...]` array (Kasts compat). Timestamp as string or integer.
 - **AppState**: `{ db: Arc<Db>, config: Arc<AppConfig> }`.
+- **Feature map**: `/status` (ex `/admin`, which redirects) lists the nine optional features from `crates/rpodder-server/src/features/` with a lamp (Off, On, Attention, Failing, Not in this build), requirements, a Test button where a probe exists, and recipes (Helm, compose, Env). Server settings (`/settings`, behind the gear in the bar, admins only) holds the limits by feature and the Users list; personal settings are `/account`. A brass count badge on the Status tab counts features in Attention or Failing (`attention` in `/api/2/me`, admins only), and `rpodder_feature_state{feature,state}` exports the same. The Helm and compose recipes are `include_str!`ed from `deploy/helm/rpodder/ci/` and `deploy/compose/`, so a change there is a binary change. Spec: `docs/specs/server-status-settings.md`.
 
 ## Configuration
 
@@ -161,17 +163,17 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_ANALYSIS_MAX_EPISODE_MB` | `512` | Abort an episode download above this size |
 | `RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES` | `60` | Background analysis starts 10 s plus a random 0..N minutes after startup |
 | `RPODDER_CACHE_BACKEND` | `off` | Shared episode cache: `off`, `disk` or `s3` |
-| `RPODDER_CACHE_ENABLED` | `true` | Episode cache switch: off reads and stores nothing, and eviction drains it; editable in Settings → Server |
+| `RPODDER_CACHE_ENABLED` | `true` | Episode cache switch: off reads and stores nothing, and eviction drains it; editable in Server settings |
 | `RPODDER_CACHE_DIR` | `./data/cache` | Disk backend: cached files; both backends: temporary downloads |
 | `RPODDER_CACHE_S3_ENDPOINT` | | S3 endpoint, path-style (e.g. `https://s3.example.com`); the browser loads presigned URLs from it |
 | `RPODDER_CACHE_S3_BUCKET` | | S3 bucket |
 | `RPODDER_CACHE_S3_REGION` | `us-east-1` | S3 signing region |
 | `RPODDER_CACHE_S3_ACCESS_KEY`, `RPODDER_CACHE_S3_SECRET_KEY` | | S3 key, dedicated to the bucket; never logged or returned by an API |
-| `RPODDER_CACHE_RETENTION_DAYS` | `30` | Delete an entry unused for this many days (1-365); editable in Settings → Server |
-| `RPODDER_CACHE_MAX_GB` | `20` | Cache size cap in GiB (1-100000); editable in Settings → Server |
-| `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend: keep this much free space in GiB, `0` = off; editable in Settings → Server |
+| `RPODDER_CACHE_RETENTION_DAYS` | `30` | Delete an entry unused for this many days (1-365); editable in Server settings |
+| `RPODDER_CACHE_MAX_GB` | `20` | Cache size cap in GiB (1-100000); editable in Server settings |
+| `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend: keep this much free space in GiB, `0` = off; editable in Server settings |
 
-The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`), the three cache limits and the cache switch can be overridden in Settings → Server (admins only; /admin links there); the env var is the default and a row in `instance_settings` overrides it.
+The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`), the three cache limits and the cache switch can be overridden in Server settings (the gear in the bar, admins only; /status links there); the env var is the default and a row in `instance_settings` overrides it.
 
 ## Gotchas / Known Issues
 

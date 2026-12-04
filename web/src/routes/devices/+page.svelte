@@ -372,7 +372,7 @@
         </p>
       {/if}
       {#if devices.some(d => d.id === WEB_DEVICE_ID)}
-        <p class="hint">The web player's sync group and position sync are set in <a href="/settings" class="underline hover:text-ink">Settings</a>.</p>
+        <p class="hint">The web player's sync group and position sync are set in <a href="/account" class="underline hover:text-ink">Account</a>.</p>
       {/if}
     </section>
   {/if}

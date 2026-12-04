@@ -294,6 +294,13 @@ Restrained, tactile, all one height.
 - **Tag:** 22px tall, 4px radius, 0.75rem 600. Variants: brass (brass-soft fill, brass ink) for Admin and drawer letters. Device tags in a card get a rule-strong border on panel when held, or a dashed rule border with ink-3 when not, led by a holdings mark.
 - **Stamp:** 20px tall, 1px border in currentColor, 3px radius, mono 600 uppercase at 0.6875rem. The tone is the text colour: success for Played, red for "N min left" and Marked new, primary for Played in history, brass for Downloaded, ink-3 for Deleted, danger for Inactive.
 
+### Lamp (state of a feature)
+A stamp led by a glyph, used on Status for the state of a feature: 1px border in currentColor, 3px radius, mono 600 uppercase at 0.6875rem. Five states, each with its own Lucide glyph and word: Off (`Circle`, ink-3), On (`CircleCheck`, success), Attention (`TriangleAlert`, warning on warning-soft), Failing (`OctagonX`, danger on danger-soft, never a solid red fill) and Not in this build (`CircleDashed`, ink-3).
+- **Colour is never the only signal.** The glyph is decorative and the word is always visible text.
+- **Dashed border means not held:** only Not in this build has one, as device tags do when a device doesn't hold a feed.
+- **Sizes:** `md` is a 22px stamp with a 14px glyph, on feature rows; `sm` is the 20px stamp with a 12px glyph, for compact lines. The lamp states a state only; the reason is plain text next to it, so lamps align in one column.
+- Component: `web/src/lib/components/Lamp.svelte`.
+
 ### Cards / Containers
 - **Catalog card:** panel fill, 1px rule border, a 3px Catalog Red top border, radius `0 0 6px 6px`. It is the head of the podcast page and the frame for auth, add-feed, admin forms and empty states. Card fields are a two-column definition list (field name in ink-3 600, value right), set under a card-rule hairline.
 - **Panel:** panel fill, 1px rule border, 6px radius. It holds row lists (divided by rule or card-rule hairlines), Continue-listening slips and the device lists.
@@ -309,6 +316,8 @@ Restrained, tactile, all one height.
 
 ### Navigation
 - **Shell bar:** sticky, 56px, shell green. Logo and the "rpodder" wordmark (1.0625rem 700) sit left, account menu right. Nav links are 0.875rem 600 in shell-ink-2, going to shell-ink on hover and when active. The active link has a 3px red rule on the bar's bottom edge with 2px top caps. The theme switch lives in the account menu (a popover panel with floating shadow), not in the bar.
+- **Gear (administrators only):** a 36px quiet icon button before the account button, with a 20px Lucide `Settings` glyph, opening Server settings. On `/settings` it carries the same 3px red rule on the bar's bottom edge and `aria-current="page"`. Its label, "Server settings", is an `aria-label` and a title.
+- **Count badge:** `.count-badge`, a brass-soft tag with brass mono 600 ink at 0.6875rem, 18px tall, 4px radius, always a number, never a bare dot. It sits after the Status tab's label and counts features in Attention or Failing. It is absent at zero, and on phones it moves to the account button.
 - **Sub-tabs (Discover):** same pattern on panel ground, ink-2 to ink, with the red rule sitting on the tab strip's hairline.
 - **Phone tab bar:** fixed bottom, panel fill, top hairline, four equal cells with a 20px Lucide icon over a 0.6875rem 600 label. Active is ink, with a 3px red rule on the top edge. Resting is ink-3.
 - **Theme switch:** a segmented control (panel-2 track, rule border, 6px). The selected segment is panel with rest lift.
@@ -344,5 +353,5 @@ Colour transitions run 150ms ease-out. Progress width runs 200ms ease-out. The p
 - **Don't** introduce a second display typeface or set headings, labels or prose in mono.
 - **Don't** use uppercase letter-spaced labels above headings. Uppercase belongs only to state stamps.
 - **Don't** use a stamp as a decorative or section label. Stamps record state.
-- **Don't** put the theme switch or other settings in the shell bar. The bar carries navigation only.
+- **Don't** put the theme switch or personal settings in the shell bar. The bar carries navigation, plus one gear for administrators that opens Server settings.
 - **Don't** show a dark album-art wall with a neon accent, or a grey admin-dashboard look. Covers are fixed-scale catalog thumbnails, not the layout.

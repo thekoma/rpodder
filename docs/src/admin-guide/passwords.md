@@ -4,7 +4,7 @@ rpodder provides multiple ways to manage passwords, designed to work with both l
 
 ## Self-service password change
 
-Any authenticated user can change their password from **Settings** (`/settings`):
+Any authenticated user can change their password from **Account** (`/account`):
 
 - **Local users**: provide the current password + new password
 - **SSO users**: leave "Current Password" blank, just enter the new password. This works only in a session opened through SSO; any other session gets 403 without the current password
@@ -43,7 +43,7 @@ Requires SMTP to be configured. See [Configuration](../getting-started/configura
 
 ## Admin password management
 
-Admins have two options in the admin panel:
+Admins have two options in the Users list at the bottom of Server settings (the gear in the top bar):
 
 ### Set password directly
 

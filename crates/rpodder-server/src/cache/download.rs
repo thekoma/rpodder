@@ -130,6 +130,7 @@ impl EpisodeCache {
             warn!(%entry_id, error = format!("{e:#}"), "cache: cannot store the download");
             remove(&tmp).await;
             self.fail(entry_id, &key, "store").await;
+            self.note_store(false);
             return;
         }
 
@@ -155,6 +156,7 @@ impl EpisodeCache {
             remove(&tmp).await;
             return;
         }
+        self.note_store(true);
         info!(%entry_id, bytes, "cache: episode stored");
 
         // 7. Hand over: the stored file on disk, the kept temp file on S3.

@@ -1,8 +1,9 @@
 <script lang="ts">
   import '../app.css';
   import {
-    LibraryBig, Compass, History, MonitorSmartphone, ShieldCheck, Settings, BookOpen, LogOut, ChevronDown, CircleUserRound,
+    LibraryBig, Compass, History, MonitorSmartphone, Activity, Settings, UserRound, BookOpen, LogOut, ChevronDown, CircleUserRound,
   } from '@lucide/svelte';
+  import { attentionLabel } from '#lib/features.js';
   import { auth, isAuthError, sessionExpired } from '#lib/auth.svelte.js';
   import { logout as apiLogout, getBuildInfo, getMe, type BuildInfo } from '#lib/api.js';
   import { goto } from '$app/navigation';
@@ -77,6 +78,7 @@
         if (!me) return;
         auth.setAdmin(me.is_admin);
         auth.setEpisodeCache(me.episode_cache === true);
+        auth.setAttention(me.attention ?? 0);
       }).catch((e) => {
         // Pages that swallow a 401 (the directory, when private) would otherwise show empty lists.
         if (isAuthError(e)) sessionExpired(username);
@@ -137,21 +139,35 @@
             </a>
           {/each}
           {#if auth.isAdmin}
-            {@const active = path.startsWith('/admin')}
-            <a href="/admin" aria-current={active ? 'page' : undefined}
-              class="relative flex items-center px-3 text-sm font-semibold transition-colors
+            {@const active = path.startsWith('/status')}
+            <a href="/status" aria-current={active ? 'page' : undefined}
+              aria-label={auth.attention > 0 ? `Status, ${attentionLabel(auth.attention)}` : undefined}
+              class="relative flex items-center gap-1.5 px-3 text-sm font-semibold transition-colors
                 {active ? 'text-shell-ink' : 'text-shell-ink-2 hover:text-shell-ink'}">
-              Admin
+              Status
+              {#if auth.attention > 0}<span aria-hidden="true" class="count-badge">{auth.attention}</span>{/if}
               {#if active}<span class="absolute left-3 right-3 bottom-0 h-[3px] bg-red rounded-t-[2px]"></span>{/if}
             </a>
           {/if}
         </nav>
 
-        <div class="ml-auto">
+        <div class="ml-auto self-stretch flex items-center gap-1">
+          {#if auth.isAdmin}
+            {@const active = path.startsWith('/settings')}
+            <a href="/settings" aria-label="Server settings" title="Server settings" aria-current={active ? 'page' : undefined}
+              class="relative self-stretch flex items-center transition-colors {active ? 'text-shell-ink' : 'text-shell-ink-2 hover:text-shell-ink'}">
+              <span class="w-9 h-9 flex items-center justify-center rounded-[6px] hover:bg-shell-2 transition-colors">
+                <Settings class="w-5 h-5" aria-hidden="true" />
+              </span>
+              {#if active}<span class="absolute left-1.5 right-1.5 bottom-0 h-[3px] bg-red rounded-t-[2px]"></span>{/if}
+            </a>
+          {/if}
           <button popovertarget="account-menu"
+            aria-label={auth.isAdmin && auth.attention > 0 ? `${auth.username}, ${attentionLabel(auth.attention)}` : undefined}
             class="flex items-center gap-2 h-9 pl-2 pr-2.5 rounded-[6px] text-sm font-semibold text-shell-ink hover:bg-shell-2 transition-colors cursor-pointer">
             <CircleUserRound class="w-5 h-5 text-shell-ink-2" />
             <span class="max-w-[10rem] truncate">{auth.username}</span>
+            {#if auth.isAdmin && auth.attention > 0}<span aria-hidden="true" class="count-badge md:hidden">{auth.attention}</span>{/if}
             <ChevronDown class="w-4 h-4 text-shell-ink-2" />
           </button>
         </div>
@@ -169,12 +185,13 @@
         <p class="text-xs text-ink-3">{auth.isAdmin ? 'Administrator' : 'Member'}</p>
       </div>
       <div class="p-1.5">
-        <a href="/settings" class="flex items-center gap-2.5 px-2.5 h-9 rounded-[4px] text-sm hover:bg-panel-2">
-          <Settings class="w-4 h-4 text-ink-2" /> Settings
+        <a href="/account" class="flex items-center gap-2.5 px-2.5 h-9 rounded-[4px] text-sm hover:bg-panel-2">
+          <UserRound class="w-4 h-4 text-ink-2" /> Account
         </a>
         {#if auth.isAdmin}
-          <a href="/admin" class="md:hidden flex items-center gap-2.5 px-2.5 h-9 rounded-[4px] text-sm hover:bg-panel-2">
-            <ShieldCheck class="w-4 h-4 text-ink-2" /> Admin
+          <a href="/status" class="md:hidden flex items-center gap-2.5 px-2.5 h-9 rounded-[4px] text-sm hover:bg-panel-2">
+            <Activity class="w-4 h-4 text-ink-2" /> Status
+            {#if auth.attention > 0}<span class="data font-semibold text-brass">· {auth.attention}</span>{/if}
           </a>
         {/if}
         <a href={DOCS_URL} target="_blank" rel="noopener noreferrer" class="flex items-center gap-2.5 px-2.5 h-9 rounded-[4px] text-sm hover:bg-panel-2">
