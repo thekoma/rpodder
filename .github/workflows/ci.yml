@@ -104,6 +104,7 @@ jobs:
     outputs:
       tag: ${{ steps.calculate_tag.outputs.tag }}
       is_release: ${{ steps.calculate_tag.outputs.is_release }}
+      prerelease: ${{ steps.calculate_tag.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -133,7 +134,7 @@ jobs:
             # numerically so legacy zero-padded tags (e.g. 2026.05.3) still count
             # and the sequence keeps incrementing across the format switch.
             LAST_SUFFIX=$(git tag --list "${YEAR}.*" \
-              | awk -F. -v m="$MONTH" 'NF==3 && ($2+0)==m {print $3+0}' \
+              | awk -F. -v m="$MONTH" 'NF==3 && ($2+0)==m && $3 ~ /^[0-9]+$/ {print $3+0}' \
               | sort -n | tail -n 1)
 
             if [ -z "$LAST_SUFFIX" ]; then
@@ -145,9 +146,17 @@ jobs:
             TAG="ci-${{ github.sha }}"
           fi
 
+          # A pushed tag with a dash (2026.12.1-rc.1) is a release candidate: a
+          # GitHub pre-release whose image does not move `latest`.
+          PRERELEASE="false"
+          if [[ "$IS_RELEASE" == "true" && "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
           echo "tag=$TAG" >> $GITHUB_OUTPUT
           echo "is_release=$IS_RELEASE" >> $GITHUB_OUTPUT
-          echo "Calculated tag: $TAG (release: $IS_RELEASE)"
+          echo "prerelease=$PRERELEASE" >> $GITHUB_OUTPUT
+          echo "Calculated tag: $TAG (release: $IS_RELEASE, prerelease: $PRERELEASE)"
 
   # -------------------------------------------------------------------------
   # Stage 1d: Build Docker image (amd64, reused by integration tests)
@@ -347,7 +356,7 @@ jobs:
           images: ${{ env.REGISTRY_IMAGE }}
           tags: |
             type=raw,value=${{ needs.release-tag.outputs.tag }}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ needs.release-tag.outputs.prerelease != 'true' }}
 
       - name: Create manifest list and push
         run: |
@@ -395,6 +404,8 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.release-tag.outputs.tag }}
+          prerelease: ${{ needs.release-tag.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.release-tag.outputs.prerelease != 'true' }}
           generate_release_notes: true
           append_body: true
           body_path: release-notes.md
