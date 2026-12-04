@@ -234,14 +234,17 @@ Every device that synced with rpodder, with its id, type and number of subscript
 
 ### Account
 
-![Account](../assets/screenshots/settings.png)
+![Account](../assets/screenshots/account.png)
 
 - **Account**: username, email and role.
 - **Appearance**: System (follows your operating system), Light or Dark. Saved in this browser only.
 - **Web player**: position sync and sync group, see above.
 - **Your data**: download all your subscriptions as OPML, a plain list of URLs, or JSON.
 - **Password**: change your password. Changing it signs out every other browser and app that uses a session. Leave "Current password" empty only if you signed in with single sign-on and never set one.
+
 ### Status and Server settings
+
+![Status](../assets/screenshots/status.png)
 
 For administrators only. **Status** shows which optional features are on, what each needs and how to turn it on; see [Server status](../admin-guide/server-status.md). **Server settings**, behind the gear in the top bar, holds the limits for the whole instance: **Audio analysis** (see [Audio analysis](../admin-guide/audio-analysis.md)), **Episode cache** (see [Episode cache](../admin-guide/episode-cache.md)) and the Users list (see [User Management](../admin-guide/user-management.md)).
 

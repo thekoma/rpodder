@@ -41,7 +41,7 @@ Sync your podcast subscriptions and episode progress across [AntennaPod](https:/
 - **Web player** — listen in the browser with a player bar that survives navigation and a full-screen view on phones; optional position sync as a gpodder device, so you resume where your phone stopped (and the phone where the browser stopped)
 - **Your data** — add any feed by URL (private feeds too), download episodes, export OPML/TXT/JSON for the account or a single device
 - **Fresh episodes** — feeds are checked at their own publishing rhythm (hourly for a news show, daily for a weekly one), and opening a podcast re-reads a feed that hasn't been checked for an hour
-- **Light and dark themes**, phone layout with a bottom tab bar, History by day, Devices and sync-group editor, admin panel
+- **Light and dark themes**, phone layout with a bottom tab bar, History by day, Devices and sync-group editor, a Status page and Server settings for administrators
 
 ### Accounts and security
 - **User roles** — admin/user, first user becomes admin, full user management panel

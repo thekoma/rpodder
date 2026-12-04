@@ -28,7 +28,7 @@ rpodder aims to be the gpodder.net you'd build today: fast, secure, self-hostabl
 ## Features at a glance
 
 - **Full gpodder.net API** — subscriptions, episode actions, devices, sync groups, settings, favorites, chapters, podcast lists
-- **Built-in web UI** — embedded in the binary, light and dark themes, works on phones. Library with what you were listening to and which device holds each podcast, Discover, History, Devices, Settings, admin panel
+- **Built-in web UI** — embedded in the binary, light and dark themes, works on phones. Library with what you were listening to and which device holds each podcast, Discover, History, Devices and Account, plus the Status page and Server settings for administrators
 - **Web player** — listen in the browser; optionally it syncs listening positions as a gpodder device, so you resume where your phone stopped (and vice versa)
 - **Your data, your way** — add any feed by URL (private feeds included), download episodes, export OPML for the account or a single device
 - **Fresh episodes** — every feed is checked at its own publishing rhythm (hourly for a news show, daily for a weekly one), and opening a podcast re-reads a feed that hasn't been checked for an hour
@@ -66,8 +66,8 @@ rpodder aims to be the gpodder.net you'd build today: fast, secure, self-hostabl
     <figcaption>Web player</figcaption>
   </figure>
   <figure>
-    <img src="assets/screenshots/admin-panel.png" alt="Admin panel" />
-    <figcaption>Admin panel</figcaption>
+    <img src="assets/screenshots/status.png" alt="Status page" />
+    <figcaption>Status</figcaption>
   </figure>
 </div>
 
