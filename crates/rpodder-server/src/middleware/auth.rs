@@ -51,26 +51,21 @@ async fn require_auth(state: AppState, mut req: Request, next: Next) -> Response
     }
 }
 
-/// The user a request authenticates as (session cookie, then HTTP Basic), if
-/// any. For public routes that do more for a logged-in caller.
+/// The user a request authenticates as, if any: HTTP Basic credentials when
+/// the request carries them (a wrong password is no user, whatever cookie
+/// comes along), otherwise the session cookie. Explicit credentials win, so
+/// logging in as someone else from a browser or client that still holds a
+/// session works. Also for public routes that do more for a logged-in caller.
 pub async fn authenticate(state: &AppState, headers: &axum::http::HeaderMap) -> Option<User> {
-    // 1. Try session cookie first
-    if let Some(user) = session_user(state, headers).await {
-        return Some(user);
-    }
-
-    // 2. Try HTTP Basic Auth
     if let Some((username, password)) = extract_basic_auth(headers) {
         return resolve_basic_auth(state, &username, &password).await;
     }
-
-    None
+    session_user(state, headers).await
 }
 
-/// The user of the request's session cookie, if any: the first step of
-/// [`authenticate`], without the HTTP Basic fallback. For fields only the web
-/// UI needs, so a gpodder client's Basic Auth on a public route costs no
-/// password check.
+/// The user of the request's session cookie, if any, without looking at HTTP
+/// Basic (see [`authenticate`]). For fields only the web UI needs, so a
+/// gpodder client's Basic Auth on a public route costs no password check.
 pub async fn session_user(state: &AppState, headers: &axum::http::HeaderMap) -> Option<User> {
     let token = session_token(headers)?;
     resolve_session(state, &token).await

@@ -12,6 +12,7 @@ mod feed_refresh;
 mod holdings;
 mod listening;
 mod opml_export;
+mod settings_scope;
 mod skips;
 mod subscription_sync;
 mod web_player;

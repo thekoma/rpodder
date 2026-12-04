@@ -164,6 +164,42 @@ impl repo::UserRepo for SqliteRepo {
         .map_err(|e| AppError::Internal(e.to_string()))?;
         Ok(row.map(|r| r.into()))
     }
+
+    async fn find_by_sso_subject(&self, subject: &str) -> Result<Option<User>> {
+        let row: Option<SqliteUserRow> = sqlx::query_as(
+            "SELECT id, username, password_hash, email, is_active, is_admin, created_at
+             FROM users WHERE sso_subject = ?",
+        )
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(row.map(|r| r.into()))
+    }
+
+    async fn sso_grace_open(&self, user_id: Uuid) -> Result<bool> {
+        // RFC 3339 text, compared as the sessions' `expires_at` it was copied from.
+        let now = Utc::now().to_rfc3339();
+        let found: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM users WHERE id = ? AND sso_grace_until > ?")
+                .bind(uuid_str(&user_id))
+                .bind(&now)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(found.is_some())
+    }
+
+    async fn link_sso_subject(&self, user_id: Uuid, subject: &str) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE users SET sso_subject = ? WHERE id = ? AND sso_subject IS NULL")
+                .bind(subject)
+                .bind(uuid_str(&user_id))
+                .execute(&self.pool)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(result.rows_affected() == 1)
+    }
 }
 
 #[derive(sqlx::FromRow)]

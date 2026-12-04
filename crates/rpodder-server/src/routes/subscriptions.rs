@@ -8,10 +8,13 @@ use axum::{
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
-use rpodder_core::repo::{DeviceRepo, EpisodeActionRepo, PodcastRepo, SubscriptionRepo};
-use rpodder_core::types::{EpisodeActionType, SubscriptionAction, SubscriptionChange};
+use rpodder_core::repo::{
+    DeviceRepo, EpisodeActionRepo, EpisodeRepo, PodcastRepo, SubscriptionRepo,
+};
+use rpodder_core::types::{Episode, EpisodeActionType, SubscriptionAction, SubscriptionChange};
 use rpodder_core::url::normalize_url;
 
+use super::directory::PodcastResponse;
 use crate::middleware::auth::AuthUser;
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
@@ -481,7 +484,7 @@ pub async fn upload_subscription_changes(
 /// even when the log holds a remove and a re-add within the requested window.
 /// A repeated unsubscribe is logged with an empty `ref_url`; it keeps the
 /// podcast's last known URL rather than replacing it.
-fn split_changes(changes: Vec<SubscriptionChange>) -> (Vec<String>, Vec<String>) {
+fn split_changes(changes: Vec<SubscriptionChange>) -> (Vec<(uuid::Uuid, String)>, Vec<String>) {
     let mut order: Vec<uuid::Uuid> = Vec::new();
     let mut latest: std::collections::HashMap<uuid::Uuid, (SubscriptionAction, String)> =
         std::collections::HashMap::new();
@@ -502,12 +505,15 @@ fn split_changes(changes: Vec<SubscriptionChange>) -> (Vec<String>, Vec<String>)
 
     let mut add = Vec::new();
     let mut remove = Vec::new();
-    for (action, url) in order.into_iter().filter_map(|id| latest.remove(&id)) {
+    for id in order {
+        let Some((action, url)) = latest.remove(&id) else {
+            continue;
+        };
         if url.is_empty() {
             continue;
         }
         match action {
-            SubscriptionAction::Subscribe => add.push(url),
+            SubscriptionAction::Subscribe => add.push((id, url)),
             SubscriptionAction::Unsubscribe => remove.push(url),
         }
     }
@@ -548,7 +554,7 @@ pub async fn download_subscription_changes(
     let (add, remove) = split_changes(changes);
 
     Ok(Json(DeltaResponse {
-        add,
+        add: add.into_iter().map(|(_, url)| url).collect(),
         remove,
         update_urls: vec![],
         timestamp,
@@ -561,25 +567,36 @@ pub async fn download_subscription_changes(
 
 #[derive(Debug, Serialize)]
 pub struct CombinedUpdatesResponse {
-    pub add: Vec<String>,
+    pub add: Vec<PodcastResponse>,
     pub remove: Vec<String>,
-    pub updates: Vec<EpisodeActionUpdate>,
+    /// The same list under the key gpodder.net's server sent (mygpo's
+    /// documentation says `remove`).
+    pub rem: Vec<String>,
+    pub updates: Vec<EpisodeUpdate>,
     pub timestamp: i64,
 }
 
+/// An episode in `updates`, as mygpo's `episode_data` plus `status`.
 #[derive(Debug, Serialize)]
-pub struct EpisodeActionUpdate {
-    pub podcast: String,
-    pub episode: String,
-    pub action: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub position: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub total: Option<i32>,
+pub struct EpisodeUpdate {
+    pub title: String,
+    pub url: String,
+    pub podcast_title: String,
+    pub podcast_url: String,
+    pub description: String,
+    pub website: Option<String>,
+    /// `%Y-%m-%dT%H:%M:%S`.
+    pub released: String,
+    /// The user's latest action on the episode (any device), or `new`.
+    pub status: String,
 }
 
+/// Newest episodes per podcast in `updates`, as in mygpo.
+const UPDATES_PER_PODCAST: i64 = 5;
+
+/// mygpo's "Get Device Updates": the device's subscription changes since
+/// `since` (`add` as podcast objects), and the episodes released after `since`
+/// in the podcasts the device subscribes to.
 pub async fn combined_updates(
     State(state): State<AppState>,
     Path((username, deviceid_raw)): Path<(String, String)>,
@@ -602,52 +619,105 @@ pub async fn combined_updates(
         .and_then(|ts| Utc.timestamp_opt(ts, 0).single())
         .unwrap_or_else(|| Utc.timestamp_opt(0, 0).single().unwrap());
 
-    // Subscription changes
     let changes = with_repo!(state, |repo| {
         SubscriptionRepo::changes_since(&repo, auth_user.0.id, device.id, since).await
     })
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (added, remove) = split_changes(changes);
 
-    let (add, remove) = split_changes(changes);
+    let mut add = Vec::with_capacity(added.len());
+    for (podcast_id, url) in added {
+        let podcast = with_repo!(state, |repo| PodcastRepo::find_by_id(&repo, podcast_id)
+            .await)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Some(podcast) = podcast {
+            add.push(super::directory::podcast_to_response(podcast, &url));
+        }
+    }
 
-    // Episode actions
-    let actions = with_repo!(state, |repo| {
-        EpisodeActionRepo::list(
-            &repo,
-            auth_user.0.id,
-            Some(device.id),
-            None,
-            Some(since),
-            None,
-        )
-        .await
-    })
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let updates: Vec<EpisodeActionUpdate> = actions
-        .into_iter()
-        .map(|a| EpisodeActionUpdate {
-            podcast: a.podcast_ref_url.unwrap_or_default(),
-            episode: a.episode_ref_url.unwrap_or_default(),
-            action: match a.action {
-                EpisodeActionType::Download => "download",
-                EpisodeActionType::Play => "play",
-                EpisodeActionType::Delete => "delete",
-                EpisodeActionType::New => "new",
-            }
-            .to_string(),
-            timestamp: Some(a.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string()),
-            position: a.position,
-            total: a.total,
-        })
-        .collect();
+    let updates = episode_updates(&state, auth_user.0.id, device.id, since).await?;
 
     Ok(Json(CombinedUpdatesResponse {
         add,
+        rem: remove.clone(),
         remove,
         updates,
         timestamp,
     }))
+}
+
+/// The episodes released after `since`, or found after it (a feed read late),
+/// in the podcasts `device_id` subscribes to: among the newest
+/// `UPDATES_PER_PODCAST` of each, newest first, as mygpo returns them. One query per subscribed podcast, as in mygpo; the
+/// user's actions are read only for podcasts with new episodes.
+async fn episode_updates(
+    state: &AppState,
+    user_id: uuid::Uuid,
+    device_id: uuid::Uuid,
+    since: chrono::DateTime<Utc>,
+) -> Result<Vec<EpisodeUpdate>, StatusCode> {
+    let internal = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    let subscriptions = with_repo!(state, |repo| {
+        SubscriptionRepo::list_for_device(&repo, user_id, device_id).await
+    })
+    .map_err(internal)?;
+    let ids: Vec<uuid::Uuid> = subscriptions.iter().map(|s| s.podcast_id).collect();
+    let titles = with_repo!(state, |repo| PodcastRepo::titles_by_ids(&repo, &ids).await)
+        .map_err(internal)?;
+
+    let mut updates = Vec::new();
+    for sub in subscriptions {
+        let episodes: Vec<Episode> = with_repo!(state, |repo| {
+            EpisodeRepo::list_for_podcast(&repo, sub.podcast_id, UPDATES_PER_PODCAST, 0).await
+        })
+        .map_err(internal)?
+        .into_iter()
+        .filter(|e| {
+            e.released
+                .is_some_and(|r| r > since || e.created_at > since)
+        })
+        .collect();
+        if episodes.is_empty() {
+            continue;
+        }
+        let episode_ids: Vec<uuid::Uuid> = episodes.iter().map(|e| e.id).collect();
+        let urls = with_repo!(state, |repo| EpisodeRepo::primary_urls(&repo, &episode_ids)
+            .await)
+        .map_err(internal)?;
+        let actions = with_repo!(state, |repo| {
+            EpisodeActionRepo::list(&repo, user_id, None, Some(sub.podcast_id), None, None).await
+        })
+        .map_err(internal)?;
+        let status: std::collections::HashMap<uuid::Uuid, EpisodeActionType> =
+            super::episodes::latest_per_episode(actions)
+                .into_iter()
+                .map(|a| (a.episode_id, a.action))
+                .collect();
+        let podcast_title = titles.get(&sub.podcast_id).cloned().unwrap_or_default();
+
+        for episode in episodes {
+            let Some(url) = urls.get(&episode.id) else {
+                continue;
+            };
+            updates.push(EpisodeUpdate {
+                title: episode.title,
+                url: url.clone(),
+                podcast_title: podcast_title.clone(),
+                podcast_url: sub.ref_url.clone(),
+                description: episode.description,
+                website: episode.link,
+                released: episode
+                    .released
+                    .map(|r| r.format("%Y-%m-%dT%H:%M:%S").to_string())
+                    .unwrap_or_default(),
+                status: status
+                    .get(&episode.id)
+                    .map_or("new", |a| super::episodes::action_type_str(*a))
+                    .to_string(),
+            });
+        }
+    }
+    Ok(updates)
 }
 
 // ---------------------------------------------------------------------------

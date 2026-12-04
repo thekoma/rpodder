@@ -174,6 +174,39 @@ impl repo::UserRepo for PgRepo {
         .map_err(db_err)?;
         Ok(row.map(Into::into))
     }
+
+    async fn find_by_sso_subject(&self, subject: &str) -> Result<Option<User>> {
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT id, username, password_hash, email, is_active, is_admin, created_at
+             FROM users WHERE sso_subject = $1",
+        )
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn sso_grace_open(&self, user_id: Uuid) -> Result<bool> {
+        let found: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM users WHERE id = $1 AND sso_grace_until > NOW()")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(found.is_some())
+    }
+
+    async fn link_sso_subject(&self, user_id: Uuid, subject: &str) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE users SET sso_subject = $1 WHERE id = $2 AND sso_subject IS NULL")
+                .bind(subject)
+                .bind(user_id)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(result.rows_affected() == 1)
+    }
 }
 
 // ---------------------------------------------------------------------------

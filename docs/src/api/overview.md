@@ -13,6 +13,8 @@ Most endpoints require authentication. rpodder supports:
 - **HTTP Basic Auth** — standard for podcast clients
 - **Session cookies** — used by the web UI after login
 
+A request that carries HTTP Basic credentials authenticates with them, even when it also sends a session cookie: a wrong password is 401. A reverse proxy that asks for its own HTTP Basic credentials and forwards the `Authorization` header must use the rpodder account's own, as the web sign-in and podcast clients already need, or stop forwarding the header.
+
 See [Authentication](auth.md) for details.
 
 ## Response format
@@ -27,6 +29,7 @@ All API responses use JSON. The `.json` suffix in endpoint paths is for gpodder.
 | [Subscriptions](subscriptions.md) | Yes | Subscribe, unsubscribe, sync changes |
 | [Episodes](episodes.md) | Yes | Upload/download episode actions |
 | [Devices](devices.md) | Yes | Device management, sync groups |
+| [Settings](settings.md) | Yes | Account, device, podcast and episode settings |
 | [Directory](directory.md) | No | Search, toplist, tags, trending |
 | [Admin](admin.md) | Admin only | User management, stats, feeds |
 

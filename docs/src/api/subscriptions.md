@@ -95,18 +95,44 @@ Download changes since the given timestamp.
 GET /api/2/updates/{username}/{deviceid}.json?since={timestamp}
 ```
 
-Returns both subscription changes and new episode actions in a single request. Useful for clients that want to minimize API calls.
+Returns the device's subscription changes and the new episodes of its podcasts in one request, as mygpo does. `since` defaults to 0, and an unknown device is created as on the other device routes.
+
+- `add`: the podcasts the device subscribed to since `since`, as podcast objects (the shape of the directory's results, with `url` the URL the device subscribed with).
+- `remove` and `rem`: the URLs the device unsubscribed from. mygpo documents `remove` and sends `rem`; rpodder sends both.
+- `updates`: for each podcast the device subscribes to, those of its 5 newest episodes released after `since`, or first seen by rpodder after it (an episode found when rpodder next read the feed). `status` is the user's latest action on the episode from any device (`download`, `play`, `delete`, `new`), or `new` when there is none. `released` is `YYYY-MM-DDTHH:MM:SS` in UTC (episodes without a release date are not listed), and `website` is `null` when the feed gives no link.
 
 **Response**:
 
 ```json
 {
-  "add": ["https://example.com/feed.xml"],
-  "remove": [],
-  "updates": [],
+  "add": [
+    {
+      "url": "https://example.com/feed.xml",
+      "title": "My Podcast",
+      "description": "…",
+      "website": "https://example.com",
+      "subscribers": 12
+    }
+  ],
+  "remove": ["https://example.com/old-feed.xml"],
+  "rem": ["https://example.com/old-feed.xml"],
+  "updates": [
+    {
+      "title": "Episode 6",
+      "url": "https://example.com/ep6.mp3",
+      "podcast_title": "My Podcast",
+      "podcast_url": "https://example.com/feed.xml",
+      "description": "…",
+      "website": "https://example.com/ep6",
+      "released": "2026-12-01T06:00:00",
+      "status": "new"
+    }
+  ],
   "timestamp": 1679001000
 }
 ```
+
+mygpo's `include_actions` parameter is ignored: mygpo itself never added the episode action it describes.
 
 ## Device sync propagation
 

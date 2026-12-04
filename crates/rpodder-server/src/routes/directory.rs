@@ -948,7 +948,10 @@ impl From<PodcastRow> for rpodder_core::types::Podcast {
     }
 }
 
-fn podcast_to_response(p: rpodder_core::types::Podcast, url_hint: &str) -> PodcastResponse {
+pub(crate) fn podcast_to_response(
+    p: rpodder_core::types::Podcast,
+    url_hint: &str,
+) -> PodcastResponse {
     PodcastResponse {
         url: if url_hint.is_empty() {
             String::new()

@@ -54,6 +54,25 @@ pub trait UserRepo: Send + Sync {
         &self,
         email: &str,
     ) -> impl std::future::Future<Output = Result<Option<User>>> + Send;
+    /// The account linked to this OIDC `sub`, if any.
+    fn find_by_sso_subject(
+        &self,
+        subject: &str,
+    ) -> impl std::future::Future<Output = Result<Option<User>>> + Send;
+    /// Whether the account's SSO grace (`users.sso_grace_until`, set by
+    /// migration 017 from its SSO sessions of before identities were linked)
+    /// has not passed.
+    fn sso_grace_open(
+        &self,
+        user_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    /// Links the account to this OIDC `sub` unless it is linked already.
+    /// False when it was (to this or another `sub`).
+    fn link_sso_subject(
+        &self,
+        user_id: Uuid,
+        subject: &str,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
 }
 
 // ---------------------------------------------------------------------------

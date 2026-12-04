@@ -5,11 +5,11 @@ rpodder supports Single Sign-On via any OpenID Connect (OIDC) provider. Tested w
 ## How it works
 
 1. User clicks **Sign in with {provider}** on the login page
-2. rpodder redirects to the OIDC provider's authorization endpoint
+2. rpodder redirects to the OIDC provider's authorization endpoint, with a PKCE challenge (S256) and a nonce
 3. User authenticates with the provider
 4. Provider redirects back to rpodder with an authorization code
-5. rpodder exchanges the code for tokens, extracts user info
-6. rpodder creates a local user (if new) or logs in the existing one
+5. rpodder exchanges the code (with the PKCE verifier) for tokens, checks the ID token and reads the user's claims
+6. rpodder logs in the account linked to the user's identity at the provider, or links or creates one (see [Accounts and identities](#accounts-and-identities))
 7. A session cookie is set and the user is redirected to the home page
 
 ## Configuration
@@ -47,6 +47,28 @@ The `BASE_URL` is critical — it's used to construct the OAuth callback URL: `{
 ### Other providers
 
 Any OIDC-compliant provider should work. rpodder uses the OIDC discovery endpoint (`{issuer}/.well-known/openid-configuration`) to find the authorization, token, and userinfo endpoints automatically.
+
+## Accounts and identities
+
+rpodder knows an SSO user by the provider's `sub` claim, the user's permanent id at the provider, and stores it on the account at the first SSO login. Later logins find the account by `sub`, so renaming the user at the provider changes nothing in rpodder.
+
+The account name is the `preferred_username` claim, or the `sub` when the provider sends none. At the first SSO login of an identity:
+
+- **No account has that name**: rpodder creates it and links it.
+- **An account with that name exists and is not linked yet**: rpodder links it only if the browser is signed in to that account, or the account is active and in its SSO grace (see [Upgrading from 2026.11](#upgrading-from-202611)). Otherwise the login is refused with a page that asks the user to sign in with the password in a new tab and then come back and sign in with SSO again (`/auth/sso/login`) in the same browser: that links the two.
+- **That account is linked to another identity**: the login is refused, with a page that says the account belongs to another provider account.
+
+A name alone never logs anyone into an existing account, so a provider user who happens to share the name of a local admin does not become that admin. A matching email address does not link either: rpodder does not verify the addresses accounts register with.
+
+### Upgrading from 2026.11
+
+Accounts that signed in through SSO before 2026.12 are not linked yet. The upgrade gives each account with an unexpired SSO session a grace, which ends when its latest SSO session would expire (sessions last `RPODDER_SESSION_DURATION_DAYS`, 90 days by default). Until then the account is linked at its next SSO login, even if the user has logged out since. The grace is set once, at the upgrade, and never extended.
+
+An SSO user whose grace has ended, or who had no unexpired SSO session at the upgrade (for example one who had logged out everywhere), is refused. SSO accounts have no password they know, so an admin sets one (`POST /api/admin/users/{username}/password`, or the admin panel); the user signs in with it once, then opens `/auth/sso/login` in the same browser (the refusal page links it), which links the account.
+
+The grace belongs to the account, not to one identity: until it ends, the first provider user who signs in with the account's name links it, as any provider user with that name could sign in to it before 2026.12. If you suspect that someone else's provider user signed in to an account, revoke its sessions before upgrading (set its password, or deactivate and reactivate it): the upgrade then gives it no grace, and it links only from a browser signed in with its password. Revoking sessions after the upgrade does not end the grace; to close it, link the account to its owner: set a password, they sign in with it and then use SSO in the same browser. A deactivated account does not link through the grace.
+
+The ID token from the token endpoint must name the provider as `iss` and the client id in `aud`, must not have expired (60 seconds of leeway), and must carry the nonce of the login. When the provider has a userinfo endpoint, its `sub` must match the ID token's. A login that fails one of these checks returns 401.
 
 ## Admin group mapping
 

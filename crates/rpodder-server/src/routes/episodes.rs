@@ -119,7 +119,7 @@ fn parse_action_type(s: &str) -> Option<EpisodeActionType> {
     }
 }
 
-fn action_type_str(a: EpisodeActionType) -> &'static str {
+pub(crate) fn action_type_str(a: EpisodeActionType) -> &'static str {
     match a {
         EpisodeActionType::Download => "download",
         EpisodeActionType::Play => "play",
@@ -385,7 +385,7 @@ pub async fn download_episode_actions(
 
 /// Keep only the most recent action (by client timestamp) for each episode,
 /// preserving the receive order of the survivors.
-fn latest_per_episode(actions: Vec<EpisodeAction>) -> Vec<EpisodeAction> {
+pub(crate) fn latest_per_episode(actions: Vec<EpisodeAction>) -> Vec<EpisodeAction> {
     let mut latest: HashMap<Uuid, usize> = HashMap::new();
     for (i, a) in actions.iter().enumerate() {
         let newer = latest

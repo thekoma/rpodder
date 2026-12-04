@@ -10,7 +10,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use rpodder_core::repo::{SessionRepo, UserRepo};
-use rpodder_core::types::Session;
+use rpodder_core::types::{Session, User};
 
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
@@ -30,10 +30,18 @@ macro_rules! with_repo {
     };
 }
 
-/// Cookie binding an SSO login to the browser that started it: `sso_login`
-/// stores the `state` it sends to the provider, `sso_callback` requires the
-/// provider to echo the same value back.
+/// Cookie binding an SSO login to the browser that started it, as
+/// `{state}.{PKCE verifier}`: `sso_login` sends the state (also the nonce) to
+/// the provider, `sso_callback` requires the provider to echo the same state
+/// back and sends the verifier with the code.
 const SSO_STATE_COOKIE: &str = "rpodder_sso_state";
+
+/// The PKCE S256 challenge of `verifier` (RFC 7636 4.2).
+fn pkce_challenge(verifier: &str) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier))
+}
 
 fn sso_state_cookie(value: &str, max_age: u32) -> String {
     format!("{SSO_STATE_COOKIE}={value}; Path=/auth/sso; HttpOnly; SameSite=Lax; Max-Age={max_age}")
@@ -131,7 +139,11 @@ pub async fn sso_login(
         .as_str()
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    // The state doubles as the OIDC nonce: random, single-use, and bound to
+    // this browser by the state cookie. The PKCE verifier stays in the cookie,
+    // never in a URL.
     let state_param = crate::routes::auth::generate_token();
+    let verifier = crate::routes::auth::generate_token();
 
     // Request groups scope if admin group mapping is configured
     let scope = if config.oauth_admin_group.is_empty() {
@@ -141,14 +153,17 @@ pub async fn sso_login(
     };
 
     let auth_url = format!(
-        "{}?response_type=code&client_id={}&redirect_uri={}&scope={scope}&state={state_param}",
+        "{}?response_type=code&client_id={}&redirect_uri={}&scope={scope}&state={state_param}\
+         &nonce={state_param}&code_challenge={}&code_challenge_method=S256",
         auth_endpoint,
         urlencoding::encode(&config.oauth_client_id),
         urlencoding::encode(&redirect_uri),
+        pkce_challenge(&verifier),
     );
 
+    let cookie = sso_state_cookie(&format!("{state_param}.{verifier}"), 600);
     Ok((
-        [(header::SET_COOKIE, sso_state_cookie(&state_param, 600))],
+        [(header::SET_COOKIE, cookie)],
         Redirect::temporary(&auth_url),
     )
         .into_response())
@@ -177,29 +192,52 @@ pub async fn sso_callback(
     // account (login CSRF). The state is single-use, so it is cleared on
     // every outcome.
     let clear_state = AppendHeaders([(header::SET_COOKIE, sso_state_cookie("", 0))]);
-    let expected = cookie_value(&headers, SSO_STATE_COOKIE);
-    let state_matches = matches!(
-        (&expected, &params.state),
-        (Some(expected), Some(got)) if !expected.is_empty() && expected == got
-    );
-    if !state_matches {
+    let cookie = cookie_value(&headers, SSO_STATE_COOKIE);
+    let login = cookie
+        .as_deref()
+        .and_then(|v| v.split_once('.'))
+        .filter(|(expected, verifier)| !expected.is_empty() && !verifier.is_empty());
+    let Some((nonce, verifier)) =
+        login.filter(|(expected, _)| params.state.as_deref() == Some(*expected))
+    else {
         tracing::warn!("SSO callback with missing or mismatched state");
         return (StatusCode::BAD_REQUEST, clear_state).into_response();
-    }
+    };
 
     let Some(code) = params.code.as_deref() else {
         tracing::warn!(error = ?params.error, "SSO provider returned no code");
         return (StatusCode::UNAUTHORIZED, clear_state).into_response();
     };
 
-    match complete_sso_login(&state, code).await {
+    let login = SsoLogin {
+        code,
+        nonce,
+        verifier,
+    };
+    match complete_sso_login(&state, &headers, login).await {
         Ok(resp) => (clear_state, resp).into_response(),
         Err(status) => (status, clear_state).into_response(),
     }
 }
 
-/// Exchange the authorization code, find or create the user and open a session.
-async fn complete_sso_login(state: &AppState, code: &str) -> Result<Response, StatusCode> {
+/// What the callback hands on: the provider's code, and the nonce and PKCE
+/// verifier of the login this browser started.
+struct SsoLogin<'a> {
+    code: &'a str,
+    nonce: &'a str,
+    verifier: &'a str,
+}
+
+/// Leeway for the IdP's clock when checking an ID token's `exp`.
+const ID_TOKEN_CLOCK_SKEW_SECS: i64 = 60;
+
+/// Exchange the authorization code, find, link or create the account of the
+/// IdP identity (`sub`) and open a session.
+async fn complete_sso_login(
+    state: &AppState,
+    headers: &HeaderMap,
+    login: SsoLogin<'_>,
+) -> Result<Response, StatusCode> {
     let config = &state.config;
 
     let base_url = if config.base_url.is_empty() {
@@ -229,16 +267,20 @@ async fn complete_sso_login(state: &AppState, code: &str) -> Result<Response, St
         .as_str()
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     let userinfo_endpoint = discovery["userinfo_endpoint"].as_str();
+    let issuer = discovery["issuer"]
+        .as_str()
+        .unwrap_or(&config.oauth_issuer_url);
 
     // Exchange code for token
     let token_resp: serde_json::Value = http_client
         .post(token_endpoint)
         .form(&[
             ("grant_type", "authorization_code"),
-            ("code", code),
+            ("code", login.code),
             ("redirect_uri", &redirect_uri),
             ("client_id", &config.oauth_client_id),
             ("client_secret", &config.oauth_client_secret),
+            ("code_verifier", login.verifier),
         ])
         .send()
         .await
@@ -250,13 +292,31 @@ async fn complete_sso_login(state: &AppState, code: &str) -> Result<Response, St
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let access_token = token_resp["access_token"].as_str().ok_or_else(|| {
-        tracing::error!(response = %token_resp, "no access_token in response");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    // The token response is never logged: it carries the tokens.
+    let Some(access_token) = token_resp["access_token"].as_str() else {
+        tracing::warn!(error = ?token_resp["error"].as_str(), "SSO token exchange refused");
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let id_claims = token_resp["id_token"]
+        .as_str()
+        .ok_or("missing")
+        .and_then(|t| {
+            checked_id_token(
+                t,
+                issuer,
+                &config.oauth_client_id,
+                login.nonce,
+                Utc::now().timestamp(),
+            )
+        })
+        .map_err(|reason| {
+            tracing::warn!(reason, "SSO id_token refused");
+            StatusCode::UNAUTHORIZED
+        })?;
 
-    // Get user info
-    let (username, email, groups) = if let Some(userinfo_url) = userinfo_endpoint {
+    // The claims: userinfo's when the provider has the endpoint (groups may
+    // live only there), for the same `sub` as the ID token (OIDC Core 5.3.2).
+    let claims = if let Some(userinfo_url) = userinfo_endpoint {
         let userinfo: serde_json::Value = http_client
             .get(userinfo_url)
             .bearer_auth(access_token)
@@ -266,85 +326,62 @@ async fn complete_sso_login(state: &AppState, code: &str) -> Result<Response, St
             .json()
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        let username = userinfo["preferred_username"]
-            .as_str()
-            .or_else(|| userinfo["name"].as_str())
-            .or_else(|| userinfo["sub"].as_str())
-            .unwrap_or("sso-user")
-            .to_string();
-
-        let email = userinfo["email"].as_str().map(|s| s.to_string());
-        let groups = extract_groups(&userinfo);
-
-        (username, email, groups)
-    } else {
-        // Decode ID token JWT payload (base64 middle part)
-        if let Some(id_token) = token_resp["id_token"].as_str() {
-            let parts: Vec<&str> = id_token.split('.').collect();
-            if parts.len() >= 2 {
-                use base64::Engine;
-                if let Ok(payload) =
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parts[1])
-                {
-                    if let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&payload) {
-                        let username = claims["preferred_username"]
-                            .as_str()
-                            .or_else(|| claims["sub"].as_str())
-                            .unwrap_or("sso-user")
-                            .to_string();
-                        let email = claims["email"].as_str().map(|s| s.to_string());
-                        let groups = extract_groups(&claims);
-                        (username, email, groups)
-                    } else {
-                        ("sso-user".to_string(), None, vec![])
-                    }
-                } else {
-                    ("sso-user".to_string(), None, vec![])
-                }
-            } else {
-                ("sso-user".to_string(), None, vec![])
-            }
-        } else {
-            ("sso-user".to_string(), None, vec![])
+        if userinfo["sub"] != id_claims["sub"] {
+            tracing::warn!("SSO userinfo sub differs from the id_token's");
+            return Err(StatusCode::UNAUTHORIZED);
         }
+        userinfo
+    } else {
+        id_claims
     };
+
+    let Some(subject) = claims["sub"].as_str().filter(|s| !s.is_empty()) else {
+        tracing::warn!("SSO claims without sub");
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let username = claims["preferred_username"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(subject);
+    let email = claims["email"].as_str();
+    let groups = extract_groups(&claims);
 
     // Determine if user should be admin based on group membership
     let should_be_admin = !config.oauth_admin_group.is_empty()
         && groups.iter().any(|g| g == &config.oauth_admin_group);
 
-    tracing::info!(username = %username, email = ?email, groups = ?groups, is_admin = should_be_admin, "SSO login");
-
-    // Find or create user
-    let user = with_repo!(state, |repo| {
-        UserRepo::find_by_username(&repo, &username).await
-    })
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let user = match user {
-        Some(u) => u,
-        None => {
-            // Auto-create user from SSO
-            let hash =
-                crate::middleware::auth::hash_password(&crate::routes::auth::generate_token())
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            with_repo!(state, |repo| {
-                UserRepo::create(&repo, &username, &hash, email.as_deref()).await
-            })
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    let account = SsoIdentity {
+        subject,
+        username,
+        email,
+    };
+    let user = match sso_account(state, headers, &account).await? {
+        Ok(user) => user,
+        Err(refusal) => {
+            let reason = match refusal {
+                SsoRefusal::Unproven => "an unlinked account has this name and no proof",
+                SsoRefusal::LinkedElsewhere => {
+                    "the account with this name is linked to another identity"
+                }
+            };
+            tracing::warn!(username = %username, reason, "SSO login refused");
+            return Ok((
+                StatusCode::FORBIDDEN,
+                axum::response::Html(sso_refused_html(username, refusal)),
+            )
+                .into_response());
         }
     };
+
+    if !user.is_active {
+        return Err(StatusCode::FORBIDDEN);
+    }
 
     // Update admin status based on SSO group membership (on every login)
     if !config.oauth_admin_group.is_empty() && user.is_admin != should_be_admin {
         let _ = with_repo!(state, |repo| {
             UserRepo::set_admin(&repo, user.id, should_be_admin).await
         });
-    }
-
-    if !user.is_active {
-        return Err(StatusCode::FORBIDDEN);
     }
 
     // Create session
@@ -382,11 +419,162 @@ async fn complete_sso_login(state: &AppState, code: &str) -> Result<Response, St
         user.is_admin
     };
 
+    tracing::info!(user_id = %user.id, is_admin = is_admin_now, "SSO login");
+
     Ok((
         [(header::SET_COOKIE, cookie)],
-        axum::response::Html(sso_redirect_html(&username, is_admin_now)),
+        axum::response::Html(sso_redirect_html(&user.username, is_admin_now)),
     )
         .into_response())
+}
+
+/// The payload of an ID token received straight from the token endpoint,
+/// once its `iss`, `aud`, `exp` and `nonce` hold; otherwise what failed. The
+/// signature is not checked: in the code flow OIDC Core 3.1.3.7 lets the TLS
+/// connection to the token endpoint stand in for it.
+fn checked_id_token(
+    id_token: &str,
+    issuer: &str,
+    client_id: &str,
+    nonce: &str,
+    now: i64,
+) -> Result<serde_json::Value, &'static str> {
+    use base64::Engine;
+    let payload = id_token.split('.').nth(1).ok_or("malformed")?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .map_err(|_| "malformed")?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "malformed")?;
+    if claims["iss"].as_str() != Some(issuer) {
+        return Err("iss");
+    }
+    let audience = match &claims["aud"] {
+        serde_json::Value::String(aud) => aud == client_id,
+        serde_json::Value::Array(auds) => auds.iter().any(|a| a.as_str() == Some(client_id)),
+        _ => false,
+    };
+    if !audience {
+        return Err("aud");
+    }
+    if claims["exp"]
+        .as_i64()
+        .is_none_or(|exp| exp + ID_TOKEN_CLOCK_SKEW_SECS <= now)
+    {
+        return Err("exp");
+    }
+    if claims["nonce"].as_str() != Some(nonce) {
+        return Err("nonce");
+    }
+    Ok(claims)
+}
+
+/// Who the IdP says signed in.
+struct SsoIdentity<'a> {
+    subject: &'a str,
+    username: &'a str,
+    email: Option<&'a str>,
+}
+
+/// Why an SSO login found no account.
+#[derive(Clone, Copy)]
+enum SsoRefusal {
+    /// An unlinked account has the IdP's name, and the login did not prove it
+    /// owns it.
+    Unproven,
+    /// The account with the IdP's name is linked to another identity.
+    LinkedElsewhere,
+}
+
+/// The account of the IdP identity: the one linked to its `sub`; else a new
+/// account named after it, linked; else the existing account of that name,
+/// linked now if this browser holds a session of it, or if the account is
+/// active and its SSO grace has not passed. A refusal when that account
+/// cannot be linked (no such proof, or it is linked to another identity).
+///
+/// The grace is for accounts that signed in through SSO before identities
+/// were linked: migration 017 set it, once, to the expiry of the account's
+/// latest SSO session, so it lasts one session lifetime whether or not the
+/// user logs out. An email address is no proof: an account's address is not
+/// verified, so anyone could register a colleague's name and address ahead
+/// of them.
+async fn sso_account(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &SsoIdentity<'_>,
+) -> Result<Result<User, SsoRefusal>, StatusCode> {
+    let internal = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    let linked = with_repo!(state, |repo| {
+        UserRepo::find_by_sso_subject(&repo, id.subject).await
+    })
+    .map_err(internal)?;
+    if let Some(user) = linked {
+        return Ok(Ok(user));
+    }
+
+    let existing = with_repo!(state, |repo| {
+        UserRepo::find_by_username(&repo, id.username).await
+    })
+    .map_err(internal)?;
+    let user = match existing {
+        None => {
+            let hash =
+                crate::middleware::auth::hash_password(&crate::routes::auth::generate_token())
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            with_repo!(state, |repo| {
+                UserRepo::create(&repo, id.username, &hash, id.email).await
+            })
+            .map_err(internal)?
+        }
+        Some(user) => {
+            let browser_session = crate::middleware::auth::session_user(state, headers)
+                .await
+                .is_some_and(|u| u.id == user.id);
+            let grace = user.is_active
+                && with_repo!(state, |repo| {
+                    UserRepo::sso_grace_open(&repo, user.id).await
+                })
+                .map_err(internal)?;
+            if !browser_session && !grace {
+                return Ok(Err(SsoRefusal::Unproven));
+            }
+            user
+        }
+    };
+
+    let linked = with_repo!(state, |repo| {
+        UserRepo::link_sso_subject(&repo, user.id, id.subject).await
+    })
+    .map_err(internal)?;
+    if linked {
+        return Ok(Ok(user));
+    }
+    // Already linked: by a concurrent login of this identity, or to another.
+    let user = with_repo!(state, |repo| {
+        UserRepo::find_by_sso_subject(&repo, id.subject).await
+    })
+    .map_err(internal)?;
+    Ok(user.ok_or(SsoRefusal::LinkedElsewhere))
+}
+
+/// The page of a refused SSO login: an account has the IdP's name, and this
+/// sign-in could not prove it owns it, or it is linked to another identity.
+fn sso_refused_html(username: &str, refusal: SsoRefusal) -> String {
+    let name = username
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let body = match refusal {
+        SsoRefusal::Unproven => format!(
+            r#"<p>An rpodder account named <b>{name}</b> already exists and is not linked to this sign-in.</p><ol><li><a href="/login" target="_blank" rel="noopener">Open the sign-in page in a new tab</a> and sign in to <b>{name}</b> with its password. No password? Ask an administrator to set one.</li><li>Come back to this tab and <a href="/auth/sso/login">sign in with SSO again</a>: that links the two.</li></ol>"#
+        ),
+        SsoRefusal::LinkedElsewhere => format!(
+            r#"<p>The rpodder account named <b>{name}</b> is linked to another account at your sign-in provider, so this sign-in cannot open it. Sign in with the provider account it is linked to.</p>"#
+        ),
+    };
+    format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>Sign-in not linked</title></head><body><h1>This sign-in is not linked to an account</h1>{body}</body></html>"#
+    )
 }
 
 /// Small HTML page that stores the username in localStorage before going to /.

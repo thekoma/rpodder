@@ -432,6 +432,7 @@ const MIGRATIONS: &[Migration] = migrations![
     "014_instance_settings",
     "015_cache_entries",
     "016_up_next",
+    "017_sso_subject",
 ];
 
 /// Database backend, determined from the connection URL.
@@ -732,6 +733,7 @@ mod tests {
         assert_eq!(sqlite_jobs(&pool, &episodes).await, shifted());
 
         for down in [
+            include_str!("../../../migrations/sqlite/017_sso_subject.down.sql"),
             include_str!("../../../migrations/sqlite/016_up_next.down.sql"),
             include_str!("../../../migrations/sqlite/015_cache_entries.down.sql"),
             include_str!("../../../migrations/sqlite/014_instance_settings.down.sql"),

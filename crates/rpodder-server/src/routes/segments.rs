@@ -487,13 +487,24 @@ pub(crate) async fn find_episode(
     podcast_url: &str,
     episode_url: &str,
 ) -> Result<(Podcast, Episode), StatusCode> {
-    let podcast = with_repo!(state, |repo| {
-        PodcastRepo::find_by_url(&repo, &normalize_url(podcast_url)).await
+    let podcast = find_podcast(state, user_id, podcast_url).await?;
+    let episode = with_repo!(state, |repo| {
+        EpisodeRepo::find_by_url(&repo, podcast.id, &normalize_url(episode_url)).await
     })
     .map_err(internal)?
     .ok_or(StatusCode::NOT_FOUND)?;
-    let episode = with_repo!(state, |repo| {
-        EpisodeRepo::find_by_url(&repo, podcast.id, &normalize_url(episode_url)).await
+    Ok((podcast, episode))
+}
+
+/// The podcast the request names. An unknown one is 404, and so is a private
+/// feed (by any of its addresses) the user doesn't subscribe to.
+pub(crate) async fn find_podcast(
+    state: &AppState,
+    user_id: Uuid,
+    podcast_url: &str,
+) -> Result<Podcast, StatusCode> {
+    let podcast = with_repo!(state, |repo| {
+        PodcastRepo::find_by_url(&repo, &normalize_url(podcast_url)).await
     })
     .map_err(internal)?
     .ok_or(StatusCode::NOT_FOUND)?;
@@ -510,7 +521,7 @@ pub(crate) async fn find_episode(
             return Err(StatusCode::NOT_FOUND);
         }
     }
-    Ok((podcast, episode))
+    Ok(podcast)
 }
 
 /// The episode `episode_id` and its podcast, for a request by `user_id`.

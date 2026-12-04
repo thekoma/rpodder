@@ -16,9 +16,17 @@
 
 ### Changed
 - **Audio analysis is on by default** — the server downloads the new episodes of every podcast with at least one subscriber, private feeds included (their cuts show only to subscribers), and the 10 newest when a podcast is added. It sends the User-Agent `rpodder-skipbot`, at most 2 MB/s, and starts 10 s to 60 min after startup. Turn it off with `RPODDER_AUDIO_ANALYSIS_ENABLED=false`, or build without the `audio-analysis` feature.
-- **Database migrations 006–016** run at startup on PostgreSQL and SQLite.
+- **Database migrations 006–017** run at startup on PostgreSQL and SQLite.
 - **Request logs record paths without query strings.**
 - **The standalone frontend compose profile is gone** (`web/Dockerfile`, `web/nginx.conf`): rpodder serves the web UI itself. The API-only build (`--no-default-features`) stays.
+
+### Security
+- **SSO accounts follow the provider's identity** — rpodder links an account to the provider's `sub` at its first SSO login and finds it by `sub` afterwards. A provider user named like an existing account no longer logs into it: that account is linked only from a session of it in the same browser; otherwise the login is refused with a page that explains how to link. SSO logins use PKCE and a nonce, and the ID token's issuer, audience, expiry and nonce are checked. **Upgrading:** an SSO account with an unexpired SSO session at the upgrade is linked at its next SSO login, even after a logout, until that session would expire; after that, an admin sets a password, the user signs in with it once and then uses SSO in the same browser (see the SSO guide).
+- **HTTP Basic credentials win over a session cookie** — a request with Basic Auth for another user, or with a wrong password, no longer authenticates as the user of the cookie it also carries. A reverse proxy that adds its own HTTP Basic auth and forwards the `Authorization` header must use the rpodder account's credentials, or stop forwarding the header.
+
+### Fixed
+- **Device, podcast and episode settings are kept per object** — `/api/2/settings/{username}/{scope}.json` reads `?device=`, `?podcast=` and `?episode=` as gpodder.net does, instead of keeping one set of values per scope. Values saved under these scopes before are not carried over.
+- **`/api/2/updates` returns gpodder.net's shape** — `add` holds podcast objects, `updates` the new episodes of the device's podcasts with the user's status for each, and the removed URLs come under both `remove` and `rem`.
 
 ## 2026.11.1 — 2026-11-03
 

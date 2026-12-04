@@ -90,6 +90,7 @@ nav:
     - Subscriptions: api/subscriptions.md
     - Episodes: api/episodes.md
     - Devices: api/devices.md
+    - Settings: api/settings.md
     - Directory & Search: api/directory.md
     - Admin API: api/admin.md
   - Architecture:

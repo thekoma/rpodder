@@ -1,6 +1,6 @@
 use axum::{
     Extension,
-    extract::{Json, Path, State},
+    extract::{Json, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
 };
@@ -44,17 +44,63 @@ fn parse_scope(s: &str) -> Option<SettingsScope> {
     }
 }
 
+/// The object a device, podcast or episode setting belongs to, as in mygpo.
+#[derive(Deserialize)]
+pub struct ScopeQuery {
+    pub device: Option<String>,
+    pub podcast: Option<String>,
+    pub episode: Option<String>,
+}
+
+/// The id of the object `query` names for `scope` (none for the account).
+/// A missing parameter is 400; an unknown podcast or episode is 404, and so
+/// is a private feed the user doesn't subscribe to. A device is created on
+/// first use, as on the other device routes.
+async fn scope_id(
+    state: &AppState,
+    user_id: Uuid,
+    scope: SettingsScope,
+    query: &ScopeQuery,
+) -> Result<Option<Uuid>, StatusCode> {
+    fn param(p: &Option<String>) -> Result<&str, StatusCode> {
+        p.as_deref()
+            .filter(|v| !v.is_empty())
+            .ok_or(StatusCode::BAD_REQUEST)
+    }
+    Ok(Some(match scope {
+        SettingsScope::Account => return Ok(None),
+        SettingsScope::Device => {
+            super::helpers::find_or_create_device(state, user_id, param(&query.device)?)
+                .await?
+                .id
+        }
+        SettingsScope::Podcast => {
+            super::segments::find_podcast(state, user_id, param(&query.podcast)?)
+                .await?
+                .id
+        }
+        SettingsScope::Episode => {
+            let (podcast, episode) = (param(&query.podcast)?, param(&query.episode)?);
+            super::segments::find_episode(state, user_id, podcast, episode)
+                .await?
+                .1
+                .id
+        }
+    }))
+}
+
 #[derive(Deserialize)]
 pub struct SettingsUpdateRequest {
     pub set: Option<serde_json::Map<String, serde_json::Value>>,
     pub remove: Option<Vec<String>>,
 }
 
-/// GET /api/2/settings/{username}/{scope}.json
+/// GET /api/2/settings/{username}/{scope}.json[?device=|?podcast=[&episode=]]
 pub async fn get_settings(
     State(state): State<AppState>,
     Path((username, scope_json)): Path<(String, String)>,
     Extension(auth_user): Extension<AuthUser>,
+    Query(query): Query<ScopeQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
     if auth_user.0.username.to_lowercase() != username.to_lowercase() {
         return Err(StatusCode::FORBIDDEN);
@@ -62,9 +108,10 @@ pub async fn get_settings(
 
     let scope_str = strip_json(&scope_json);
     let scope = parse_scope(scope_str).ok_or(StatusCode::BAD_REQUEST)?;
+    let scope_id = scope_id(&state, auth_user.0.id, scope, &query).await?;
 
     let settings = with_repo!(state, |repo| {
-        SettingsRepo::get(&repo, auth_user.0.id, scope, None).await
+        SettingsRepo::get(&repo, auth_user.0.id, scope, scope_id).await
     })
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -74,11 +121,12 @@ pub async fn get_settings(
     }
 }
 
-/// POST /api/2/settings/{username}/{scope}.json
+/// POST /api/2/settings/{username}/{scope}.json[?device=|?podcast=[&episode=]]
 pub async fn update_settings(
     State(state): State<AppState>,
     Path((username, scope_json)): Path<(String, String)>,
     Extension(auth_user): Extension<AuthUser>,
+    Query(query): Query<ScopeQuery>,
     Json(body): Json<SettingsUpdateRequest>,
 ) -> Result<impl IntoResponse, StatusCode> {
     if auth_user.0.username.to_lowercase() != username.to_lowercase() {
@@ -87,10 +135,11 @@ pub async fn update_settings(
 
     let scope_str = strip_json(&scope_json);
     let scope = parse_scope(scope_str).ok_or(StatusCode::BAD_REQUEST)?;
+    let scope_id = scope_id(&state, auth_user.0.id, scope, &query).await?;
 
     // Get existing settings or create empty
     let existing = with_repo!(state, |repo| {
-        SettingsRepo::get(&repo, auth_user.0.id, scope, None).await
+        SettingsRepo::get(&repo, auth_user.0.id, scope, scope_id).await
     })
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -117,7 +166,7 @@ pub async fn update_settings(
         id: existing.map(|s| s.id).unwrap_or_else(Uuid::now_v7),
         user_id: auth_user.0.id,
         scope,
-        scope_id: None,
+        scope_id,
         settings: serde_json::Value::Object(current.clone()),
         updated_at: Utc::now(),
     };
