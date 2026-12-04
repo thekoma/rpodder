@@ -154,12 +154,36 @@ pub async fn search_external(
 pub struct CombinedSearchResponse {
     pub local: Vec<PodcastResponse>,
     pub external: Vec<crate::podcast_index::ExternalPodcast>,
+    /// The provider podcasts the caller can read that match, by provider
+    /// (docs/specs/provider-search.md); empty for an anonymous caller.
+    pub providers: Vec<crate::routes::providers::SearchProvider>,
 }
 
 pub async fn search_all(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
     Query(params): Query<SearchQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
+    // The caller as `analysis_caller` finds it: the user a layer set (the
+    // private directory accepts a session or Basic), otherwise the session
+    // cookie only, so a public search never pays an argon2 check.
+    let caller = match auth_user {
+        Some(Extension(AuthUser(user))) => Some(user),
+        None => crate::middleware::auth::session_user(&state, &headers).await,
+    };
+    let providers_future = async {
+        let Some(user) = caller else {
+            return Vec::new();
+        };
+        crate::routes::providers::search(&state, user.id, &params.q)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "provider search failed");
+                Vec::new()
+            })
+    };
+
     // Run local and external search in parallel
     let local_future = async {
         let podcasts = with_repo!(state, |repo| {
@@ -175,7 +199,8 @@ pub async fn search_all(
     let query = params.q.clone();
     let external_future = async move { crate::podcast_index::search(&config, &query).await };
 
-    let (local, external) = tokio::join!(local_future, external_future);
+    let (local, external, providers) =
+        tokio::join!(local_future, external_future, providers_future);
 
     // Filter out external results that already exist locally
     let local_urls: std::collections::HashSet<&str> =
@@ -185,7 +210,18 @@ pub async fn search_all(
         .filter(|e| !local_urls.contains(e.url.as_str()))
         .collect();
 
-    Ok(Json(CombinedSearchResponse { local, external }))
+    // The body depends on the caller (the providers group).
+    Ok((
+        [(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, no-store"),
+        )],
+        Json(CombinedSearchResponse {
+            local,
+            external,
+            providers,
+        }),
+    ))
 }
 
 // ---------------------------------------------------------------------------

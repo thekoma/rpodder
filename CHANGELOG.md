@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- **Find provider podcasts in Discover** — search in Discover also lists the podcasts of the provider plugins you can use, matched by title or author, in a group named after the service ("From Il Post"). On the Providers page, a podcast opens its page before you subscribe. Only your browser session sees them; the public search, top list and suggestions still leave them out.
 - **Provider plugins on the Status page** — a lamp that says whether plugins work, what they need (a public base URL, a writable directory, a volume) and the Helm values. Chart 0.3.0 adds `persistence.plugins` for setups without the data volume. Saving a plugin's settings now clears its update notice even when you leave it off.
 
 ## 2026.12.0 — 2026-12-04

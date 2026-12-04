@@ -123,15 +123,18 @@
         <ul class="panel divide-y divide-rule">
           {#each group.podcasts as podcast (podcast.url)}
             {@const description = plainText(podcast.description)}
-            <li class="grid grid-cols-[3.5rem_minmax(0,1fr)] sm:grid-cols-[3.5rem_minmax(0,1fr)_auto] gap-x-3 sm:gap-x-4 gap-y-2 items-start sm:items-center px-3 sm:px-4 py-3">
-              <Cover src={podcast.logo_url} title={podcast.title} size="md" class="row-span-2 sm:row-span-1" />
-              <div class="min-w-0">
-                <p class="font-semibold leading-snug">{podcast.title}</p>
-                {#if description}<p class="text-sm text-ink-2 mt-0.5 line-clamp-2">{description}</p>{/if}
-              </div>
-              <div class="col-start-2 sm:col-start-3 sm:row-start-1 flex flex-wrap items-center gap-2">
+            {@const href = `/discover/podcast?url=${encodeURIComponent(podcast.url)}`}
+            <li class="grid grid-cols-[minmax(0,1fr)] sm:grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-2 items-center px-3 sm:px-4 py-3 hover:bg-panel-2 transition-colors">
+              <a {href} class="group flex gap-3 sm:gap-4 items-start sm:items-center min-w-0">
+                <Cover src={podcast.logo_url} title={podcast.title} size="md" />
+                <span class="block min-w-0">
+                  <span class="block font-semibold leading-snug group-hover:underline">{podcast.title}</span>
+                  {#if description}<span class="text-sm text-ink-2 mt-0.5 line-clamp-2">{description}</span>{/if}
+                </span>
+              </a>
+              <div class="pl-[4.25rem] sm:pl-0 flex flex-wrap items-center gap-2">
                 {#if podcast.subscribed}
-                  <a href="/discover/podcast?url={encodeURIComponent(podcast.url)}" class="btn btn-secondary btn-sm sm:min-w-[7.375rem]">
+                  <a {href} class="btn btn-secondary btn-sm sm:min-w-[7.375rem]">
                     <BookmarkCheck class="w-4 h-4 text-primary" aria-hidden="true" /> Subscribed
                   </a>
                 {:else}

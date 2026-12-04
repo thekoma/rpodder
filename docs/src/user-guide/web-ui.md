@@ -63,7 +63,7 @@ Three tabs:
 
 ### Providers
 
-Your administrator can connect services that publish podcasts only to subscribers, such as Il Post, through a [provider plugin](../admin-guide/providers.md), and choose who can use each one. When you can use one, the **Providers** page lists its podcasts, grouped by service, with cover, title and description. For each podcast:
+Your administrator can connect services that publish podcasts only to subscribers, such as Il Post, through a [provider plugin](../admin-guide/providers.md), and choose who can use each one. When you can use one, the **Providers** page lists its podcasts, grouped by service, with cover, title and description. Click a podcast to open its page and look at the episodes before you subscribe. Search in **Discover** finds these podcasts too, by title or author, in a group named after the service ("From Il Post"), above the podcasts on this server. For each podcast:
 
 - **Subscribe** adds it to your library, like a subscription from Discover. Once you are subscribed, the button reads **Subscribed** and opens the podcast's page.
 - **Copy feed link** copies your personal link for podcast apps. Paste it in AntennaPod, Kasts or any other app. It contains your personal key, so don't share it.

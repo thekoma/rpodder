@@ -1656,6 +1656,140 @@ async fn my_providers_lists_accessible_podcasts_with_the_token() {
     );
 }
 
+/// GET /api/2/search/all?q=… as the given request (cookie, Basic or none).
+async fn search_all(
+    app: &TestApp,
+    q: &str,
+    auth: Option<(HeaderName, String)>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut req = Request::builder().uri(format!("/api/2/search/all?q={q}"));
+    if let Some((name, value)) = auth {
+        req = req.header(name, value);
+    }
+    app.send_full(req.body(Body::empty()).unwrap()).await
+}
+
+/// docs/specs/provider-search.md, Verification 1-4: the combined search lists
+/// the provider podcasts a session user can read, matched on title or author,
+/// without a token; nothing for Basic only, anonymous callers or users
+/// without access.
+#[tokio::test]
+async fn search_all_lists_provider_podcasts_to_session_users_with_access() {
+    let app = TestApp::new().await;
+    synced_fake(&app, json!({"token": "t"})).await;
+    let u = app.create_user("u").await;
+    let p1 = stored_podcast(&app, "p1").await;
+    let p2 = stored_podcast(&app, "p2").await;
+    let repo = app.repo();
+    let dev = device(&app, u.user.id, "dev").await;
+    SubscriptionRepo::subscribe(&repo, u.user.id, dev, p1.id, &base().feed_url("fake", "p1"))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE podcasts SET author = ? WHERE id = ?")
+        .bind("Studio Esempio")
+        .bind(p2.id.to_string())
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+    let cookie = Some((header::COOKIE, u.cookie.clone()));
+
+    // 1. Title match, canonical URL, no token, private cache header.
+    let (status, headers, body) = search_all(&app, "two", cookie.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(body["providers"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["providers"][0]["id"], "fake");
+    assert_eq!(body["providers"][0]["name"], "Fake");
+    let hits = body["providers"][0]["podcasts"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{body}");
+    assert_eq!(hits[0]["title"], "Fake Two");
+    assert_eq!(hits[0]["url"], base().feed_url("fake", "p2").as_str());
+    assert_eq!(hits[0]["subscribed"], false);
+    assert!(!body.to_string().contains("token="), "{body}");
+    assert!(
+        body["local"].as_array().unwrap().is_empty(),
+        "local leaves provider podcasts out: {body}"
+    );
+
+    // Case-insensitive, subscribed flag, author match, no match, blank query.
+    let (_, _, one) = search_all(&app, "ONE", cookie.clone()).await;
+    assert_eq!(one["providers"][0]["podcasts"][0]["title"], "Fake <One>");
+    assert_eq!(one["providers"][0]["podcasts"][0]["subscribed"], true);
+    let (_, _, by_author) = search_all(&app, "esempio", cookie.clone()).await;
+    let titles: Vec<&str> = by_author["providers"][0]["podcasts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["Fake Two"]);
+    assert_eq!(
+        search_all(&app, "nothing", cookie.clone()).await.2["providers"],
+        json!([])
+    );
+    assert_eq!(
+        search_all(&app, "%20", cookie.clone()).await.2["providers"],
+        json!([])
+    );
+
+    // 2. Basic Auth only, on the public directory: nothing from providers.
+    use base64::Engine;
+    let basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("u:pass")
+    );
+    let (status, _, body) = search_all(&app, "two", Some((header::AUTHORIZATION, basic))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["providers"], json!([]));
+
+    // 3. Anonymous.
+    let (status, headers, body) = search_all(&app, "two", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(body["providers"], json!([]));
+    assert!(
+        body["local"].is_array() && body["external"].is_array(),
+        "{body}"
+    );
+
+    // 4. Access limited to u: x gets nothing, u still finds it.
+    let x = app.create_user("x").await;
+    settings(
+        &app,
+        ProviderAccess::Users,
+        vec![u.user.id],
+        json!({"token": "t"}),
+    )
+    .await;
+    let x_cookie = Some((header::COOKIE, x.cookie.clone()));
+    assert_eq!(
+        search_all(&app, "two", x_cookie).await.2["providers"],
+        json!([])
+    );
+    let (_, _, body) = search_all(&app, "two", cookie).await;
+    assert_eq!(body["providers"][0]["podcasts"][0]["title"], "Fake Two");
+}
+
+/// On a private directory the auth layer accepts Basic, and the combined
+/// search lists provider podcasts to that caller too.
+#[tokio::test]
+async fn search_all_on_a_private_directory_answers_basic_auth() {
+    let app = TestApp::with_config(json!({ "public_directory": false })).await;
+    synced_fake(&app, json!({"token": "t"})).await;
+    app.create_user("u").await;
+    use base64::Engine;
+    let basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("u:pass")
+    );
+    let (status, _, body) = search_all(&app, "two", Some((header::AUTHORIZATION, basic))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["providers"][0]["podcasts"][0]["title"], "Fake Two",
+        "{body}"
+    );
+}
+
 /// `FeedLinks` (the call sites of step 3.7 use it): a token only when an own
 /// feed URL is among the URLs, none with the canonical header.
 #[tokio::test]

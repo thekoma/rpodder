@@ -37,6 +37,8 @@ GET /api/2/search/all?q={query}
 
 Searches both the local database and Podcast Index in parallel. Deduplicates results (external podcasts that already exist locally are filtered out).
 
+`providers` lists the [provider](../admin-guide/providers.md) podcasts that the caller can read and whose title or author contains the query (case-insensitive), grouped by provider, at most 20 per provider in title order. It is filled only for a request with a session cookie (the web UI), or for any authenticated request when the directory is private (`RPODDER_PUBLIC_DIRECTORY=false`); otherwise it is `[]`. Each `url` is the podcast's canonical feed URL, without a token: the web UI subscribes and opens the podcast page with it. Provider podcasts never appear in `local`. Every response carries `Cache-Control: private, no-store`.
+
 **Response**:
 
 ```json
@@ -46,6 +48,11 @@ Searches both the local database and Podcast Index in parallel. Deduplicates res
   ],
   "external": [
     {"url": "...", "title": "...", "source": "podcastindex", ...}
+  ],
+  "providers": [
+    {"id": "ilpost", "name": "Il Post", "podcasts": [
+      {"url": "https://rpodder.example/feeds/ilpost/123.xml", "title": "...", "description": "...", "author": null, "logo_url": "...", "subscribed": false}
+    ]}
   ]
 }
 ```

@@ -113,6 +113,21 @@ assert_json "providers: changes return the tokened link" "$body" \
 body=$(http_body "${RPODDER_URL}/search.json?q=Shell")
 assert_json "providers: search does not list provider podcasts" "$body" \
   "[.[] | select(.url | startswith(\"${CANON}\"))] | length" "0"
+# The combined search lists them to a session that can read them, never anonymously
+# (docs/specs/provider-search.md).
+PROV_JAR=$(mktemp)
+status=$(http_post_status "${RPODDER_URL}/api/2/auth/${RPODDER_USER}/login.json" \
+  -u "$AUTH_HEADER" -c "$PROV_JAR")
+assert_status "providers: cookie login" "200" "$status"
+body=$(http_body "${RPODDER_URL}/api/2/search/all?q=Shell" -b "$PROV_JAR")
+assert_json "providers: combined search lists the provider podcast to the session" "$body" \
+  "[.providers[] | select(.id == \"${PROV_ID}\") | .podcasts[] | select(.url == \"${CANON}\")] | length" "1"
+assert_json "providers: combined search never carries a token" "$body" \
+  "[.. | strings | select(contains(\"token=\"))] | length" "0"
+body=$(http_body "${RPODDER_URL}/api/2/search/all?q=Shell")
+assert_json "providers: anonymous combined search lists no provider podcast" "$body" \
+  ".providers | length" "0"
+rm -f "$PROV_JAR"
 
 # --- 6. OPML and txt, with and without the canonical header ---
 opml=$(curl -s -u "$AUTH_HEADER" "${RPODDER_URL}/subscriptions/${RPODDER_USER}/${PROV_DEVICE}.opml" 2>/dev/null)

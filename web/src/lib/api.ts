@@ -455,9 +455,28 @@ export interface ExternalPodcast {
   source: string;
 }
 
+/** A provider podcast the signed-in user can read that matches a search. */
+export interface SearchProviderPodcast {
+  /** The canonical feed URL: subscribe and open the podcast page with it. */
+  url: string;
+  title: string;
+  description: string;
+  author: string | null;
+  logo_url: string | null;
+  subscribed: boolean;
+}
+
+export interface SearchProvider {
+  id: string;
+  name: string;
+  podcasts: SearchProviderPodcast[];
+}
+
 export interface CombinedSearchResult {
   local: PodcastInfo[];
   external: ExternalPodcast[];
+  /** Empty unless the browser's session can read a matching provider podcast. */
+  providers: SearchProvider[];
 }
 
 export async function getTrending(lang?: string, max: number = 20): Promise<ExternalPodcast[]> {
@@ -470,7 +489,7 @@ export async function getTrending(lang?: string, max: number = 20): Promise<Exte
 
 export async function searchAll(query: string): Promise<CombinedSearchResult> {
   const resp = await request(`/api/2/search/all?q=${encodeURIComponent(query)}`);
-  if (!resp.ok) return { local: [], external: [] };
+  if (!resp.ok) return { local: [], external: [], providers: [] };
   return resp.json();
 }
 
