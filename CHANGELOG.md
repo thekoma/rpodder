@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026.12.0 — 2026-12-03
+## 2026.12.0 — 2026-12-04
 
 ### Added
 - **The web player skips intros, outros and recurring ads** — the server listens to each episode once (Chromaprint fingerprints, pure Rust, no ffmpeg) and finds the jingles and ad spots that come back across episodes, or in another podcast. The web player skips them and shows a toast with **Undo**; after you seek it offers a skip button instead. **Skip jingles** and **Skip ads** are on by default, in Settings and per podcast. The cuts show on the seek bar and in the chapters API. rpodder never edits the audio: it plays the publisher's file and jumps.
