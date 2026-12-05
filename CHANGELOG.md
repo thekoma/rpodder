@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026.12.1-rc.2 — 2026-12-05
+
+### Changed
+- **The Providers page, one card per service** — each service shows its icon, or its first letter, and how many podcasts it has. The podcasts you follow sit on top; the whole catalogue opens behind **All N podcasts**, 20 at a time and filed A to Z, with a letter bar to jump. A filter above the cards looks through every service by title or author. A service whose plugin takes page addresses (YouTube, with the yt-dlp plugin) has its own **Add from …** box. A catalogue of thousands no longer loads in one piece: `GET /api/2/me/providers` now returns one summary per service (`total`, `followed`, `strip`) instead of every podcast, and `GET /api/2/me/providers/{id}/podcasts` returns the pages.
+- **Plugin icons** — a plugin can declare a PNG or WebP icon ([rpodder-provider-sdk](https://github.com/thekoma/rpodder-provider-sdk) 0.3.0), served by `GET /api/2/me/providers/{id}/icon`; the Il Post plugin 0.3.0 has one. In the Library the icon follows the title, and the podcast page reads "From Il Post", a link to its card. `podcast.json` and `episodes.json` name the plugin of a provider podcast in `provider`.
+- Discover lists provider matches in the same A to Z order.
+
 ## 2026.12.1-rc.1 — 2026-12-04
 
 ### Added

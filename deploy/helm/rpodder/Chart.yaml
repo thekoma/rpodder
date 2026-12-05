@@ -4,7 +4,7 @@ name: rpodder
 description: A modern, self-hostable gpodder.net replacement written in Rust
 type: application
 version: 0.3.0
-appVersion: "2026.12.1-rc.1"
+appVersion: "2026.12.1-rc.2"
 kubeVersion: ">=1.23.0-0"
 home: https://thekoma.github.io/rpodder/
 sources:
