@@ -15,6 +15,7 @@ pub mod helpers;
 pub mod listening;
 pub mod lists;
 pub mod oauth;
+pub mod providers;
 pub mod registration;
 pub mod segment_reports;
 pub mod segments;

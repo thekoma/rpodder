@@ -55,6 +55,7 @@ const BY_EXTENSION: &[(&str, &str)] = &[
     ("wav", "audio/wav"),
     ("flac", "audio/flac"),
     ("webm", "video/webm"),
+    ("weba", "audio/webm"),
     ("mov", "video/quicktime"),
 ];
 
@@ -72,6 +73,16 @@ pub fn safe_mime(content_type: Option<&str>, ext: &str) -> &'static str {
     by_type
         .or_else(|| lookup(BY_EXTENSION, &ext.to_ascii_lowercase()))
         .unwrap_or(OCTET_STREAM)
+}
+
+/// The file extension for a served type: the first known extension with that
+/// type, else `bin`. Names the download of a file stored with the default
+/// extension (a plugin's).
+pub fn ext_for(mime: &str) -> &'static str {
+    BY_EXTENSION
+        .iter()
+        .find(|(_, m)| *m == mime)
+        .map_or("bin", |(ext, _)| *ext)
 }
 
 fn lookup(table: &[(&str, &'static str)], name: &str) -> Option<&'static str> {
@@ -121,6 +132,20 @@ mod tests {
         assert_eq!(safe_mime(Some("audio/x-unknown"), "bin"), OCTET_STREAM);
         for (ext, mime) in BY_EXTENSION {
             assert_eq!(safe_mime(None, ext), *mime, "{ext}");
+        }
+    }
+
+    #[test]
+    fn ext_for_names_files_stored_without_an_extension() {
+        assert_eq!(ext_for("audio/mpeg"), "mp3");
+        assert_eq!(ext_for("audio/mp4"), "m4a");
+        assert_eq!(ext_for("audio/webm"), "weba");
+        assert_eq!(ext_for("audio/opus"), "opus");
+        assert_eq!(ext_for(OCTET_STREAM), "bin");
+        for (_, mime) in BY_CONTENT_TYPE {
+            if mime.starts_with("audio/") {
+                assert_ne!(ext_for(mime), "bin", "{mime}");
+            }
         }
     }
 

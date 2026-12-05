@@ -8,6 +8,7 @@
   import { page } from '$app/state';
   import PlayButton from '#lib/components/PlayButton.svelte';
   import Cover from '#lib/components/Cover.svelte';
+  import ProviderMark from '#lib/components/ProviderMark.svelte';
   import EpisodeMenu from '#lib/components/EpisodeMenu.svelte';
   import AnalysisMark from '#lib/components/AnalysisMark.svelte';
   import EpisodeCutMap from '#lib/components/EpisodeCutMap.svelte';
@@ -376,6 +377,11 @@
           <div>
             <h1 class="text-[1.625rem] sm:text-[1.875rem] font-bold tracking-[-0.02em] leading-tight">{podcast.title}</h1>
             {#if podcast.author}<p class="text-ink-2 mt-1">{podcast.author}</p>{/if}
+            {#if podcast.provider}
+              <a href="/providers#provider-{podcast.provider.id}" class="mt-1.5 inline-flex items-center gap-2 text-sm text-ink-2 hover:text-ink hover:underline underline-offset-[3px]">
+                <ProviderMark provider={podcast.provider} size="line" /> From {podcast.provider.name}
+              </a>
+            {/if}
           </div>
 
           <div class="flex flex-wrap items-center gap-2">

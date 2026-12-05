@@ -4,8 +4,10 @@ mod config;
 mod email;
 mod features;
 mod feed_updater;
+mod filing;
 mod middleware;
 mod podcast_index;
+mod providers;
 mod routes;
 mod settings;
 mod state;
@@ -19,7 +21,7 @@ use std::sync::Arc;
 
 use axum::{
     Router, middleware as axum_mw,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use clap::{Parser, Subcommand};
 use tower::limit::ConcurrencyLimitLayer;
@@ -63,6 +65,24 @@ enum Commands {
     Analysis {
         #[command(subcommand)]
         action: AnalysisAction,
+    },
+
+    /// Provider plugins
+    Providers {
+        #[command(subcommand)]
+        action: ProvidersAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProvidersAction {
+    /// Move the provider feeds to the current RPODDER_BASE_URL. Run it with
+    /// rpodder stopped; podcast apps must add the feeds again. Without --yes
+    /// it only counts what would change
+    Rebase {
+        /// Apply the changes
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -127,6 +147,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = config::AppConfig::load(cli.config.as_deref())?;
+    // Before any subcommand: core code that has no state (privacy, podcast
+    // keys, the feed updater guard) recognises rpodder's own feed URLs by it.
+    rpodder_core::own_feeds::set_feed_base(rpodder_core::own_feeds::FeedBase::new(&cfg.base_url));
 
     match cli.command {
         Commands::Serve => cmd_serve(cfg).await,
@@ -137,6 +160,7 @@ async fn main() -> anyhow::Result<()> {
             db.repair().await
         }
         Commands::Analysis { action } => cmd_analysis(cfg, action).await,
+        Commands::Providers { action } => cmd_providers(cfg, action).await,
     }
 }
 
@@ -165,6 +189,24 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
         db.migrate().await?;
     }
 
+    // Provider feeds (docs/specs/provider-plugins.md). The guard runs before
+    // the registry and the listener: provider podcasts are private only
+    // while their URLs parse against this base.
+    let feed_base = rpodder_core::own_feeds::FeedBase::new(&cfg.base_url);
+    if let Err(e) = providers::startup_guard(&db, feed_base.as_ref()).await {
+        tracing::error!("{e}");
+        return Err(e);
+    }
+    if feed_base.is_none() {
+        if cfg.base_url.trim().is_empty() {
+            tracing::info!("providers: RPODDER_BASE_URL is not set, provider feeds are off");
+        } else {
+            tracing::warn!(
+                "providers: RPODDER_BASE_URL is not an http(s) URL without query or fragment, provider feeds are off"
+            );
+        }
+    }
+
     tracing::info!(
         registration = cfg.registration,
         smtp = cfg.smtp_configured(),
@@ -177,9 +219,15 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
 
     let live = settings::LiveSettings::load(&cfg, &db).await?;
     let db = Arc::new(db);
+    // Awaited before the listener and the sync: no request and no sync sees
+    // a half-loaded registry. Also before the cache, whose startup sweep
+    // re-queues interrupted plugin downloads (docs/specs/provider-media.md).
+    let provider_registry =
+        providers::Providers::start(&cfg, db.clone(), providers::Providers::builtins()).await;
     // Its startup sweep runs before any analysis job.
+    let plugins = providers::media::PluginMediaHandle::new(provider_registry.clone(), db.clone());
     let (episode_cache, cache_status) =
-        cache::EpisodeCache::from_config(&cfg, db.clone(), live.clone()).await;
+        cache::EpisodeCache::from_config(&cfg, db.clone(), live.clone(), Some(plugins)).await;
     let state = AppState {
         db: db.clone(),
         config: Arc::new(cfg.clone()),
@@ -188,8 +236,15 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
         cache: episode_cache,
         cache_status,
         feature_tests: Arc::default(),
+        providers: provider_registry,
+        feed_base: feed_base.clone(),
     };
     let app = api_router(state.clone());
+
+    if state.feed_base.is_some() {
+        providers::sync::spawn(state.clone());
+    }
+    providers::install::spawn_update_loop(state.clone());
 
     // Spawn background feed updater (every 30 minutes)
     let db_for_updater = db.clone();
@@ -303,6 +358,24 @@ async fn analysis_scope(
         Scope::Unknown => anyhow::bail!("unknown podcast"),
         known => Ok(known),
     }
+}
+
+/// `rpodder providers …`. A refusal is printed and exits with code 1.
+async fn cmd_providers(cfg: config::AppConfig, action: ProvidersAction) -> anyhow::Result<()> {
+    let db = Db::connect(&cfg.database_url).await?;
+    if cfg.run_migrations {
+        db.migrate().await?;
+    }
+    match action {
+        ProvidersAction::Rebase { yes } => match providers::rebase::run(&db, &cfg, yes).await {
+            Ok(report) => providers::rebase::print(&report),
+            Err(e) => {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+        },
+    }
+    Ok(())
 }
 
 async fn cmd_migrate(cfg: config::AppConfig) -> anyhow::Result<()> {
@@ -530,6 +603,24 @@ fn api_router(state: AppState) -> Router {
             "/api/2/me/upgrades",
             get(routes::admin::subscription_upgrades),
         )
+        // Provider podcasts the user can read, and their feed token
+        .route("/api/2/me/providers", get(routes::providers::my_providers))
+        .route(
+            "/api/2/me/providers/{id}/podcasts",
+            get(routes::providers::provider_podcasts),
+        )
+        .route(
+            "/api/2/me/providers/{id}/icon",
+            get(routes::providers::provider_icon),
+        )
+        .route(
+            "/api/2/me/providers/resolve",
+            post(routes::providers::resolve_url),
+        )
+        .route(
+            "/api/2/me/feed-token",
+            post(routes::providers::rotate_feed_token),
+        )
         .route_layer(axum_mw::from_fn(middleware::auth::require_auth_layer(
             state.clone(),
         )));
@@ -592,6 +683,32 @@ fn api_router(state: AppState) -> Router {
             "/api/admin/features/{id}/test",
             post(routes::features::test),
         )
+        // Provider plugins: the static paths before `{id}`.
+        .route(
+            "/api/admin/providers",
+            get(routes::providers::admin_providers),
+        )
+        .route(
+            "/api/admin/providers/install",
+            post(routes::providers::install_provider),
+        )
+        .route(
+            "/api/admin/providers/github-token",
+            put(routes::providers::set_github_token),
+        )
+        .route(
+            "/api/admin/providers/{id}",
+            put(routes::providers::update_provider_settings)
+                .delete(routes::providers::remove_provider),
+        )
+        .route(
+            "/api/admin/providers/{id}/sync",
+            post(routes::providers::sync_provider_now),
+        )
+        .route(
+            "/api/admin/providers/{id}/update",
+            post(routes::providers::update_provider),
+        )
         .route_layer(axum_mw::from_fn(middleware::auth::require_admin_layer()))
         .route_layer(axum_mw::from_fn(middleware::auth::require_auth_layer(
             state.clone(),
@@ -620,7 +737,14 @@ fn api_router(state: AppState) -> Router {
         // SSO/OAuth2 (public)
         .route("/auth/sso/login", get(routes::oauth::sso_login))
         .route("/auth/sso/callback", get(routes::oauth::sso_callback))
-        .route("/auth/sso/info", get(routes::oauth::sso_info));
+        .route("/auth/sso/info", get(routes::oauth::sso_info))
+        // Provider podcast feeds: authenticate on their own (token, session,
+        // Basic)
+        .route("/feeds/{provider}/{feed}", get(providers::feed::feed))
+        .route(
+            "/feeds/{provider}/{podcast}/media/{episode}",
+            get(providers::feed::media),
+        );
 
     // Directory & search: public unless RPODDER_PUBLIC_DIRECTORY=false
     let directory = Router::new()

@@ -262,7 +262,8 @@
       border-color 150ms ease-out,
       color 150ms ease-out;
   }
-  .btn:disabled {
+  .btn:disabled,
+  .btn[aria-disabled='true'] {
     cursor: not-allowed;
     opacity: 0.55;
   }
@@ -306,7 +307,7 @@
     border-color: color-mix(in srgb, var(--danger) 45%, var(--rule));
     color: var(--danger);
   }
-  .btn-danger:not(:disabled):hover {
+  .btn-danger:not(:disabled):not([aria-disabled='true']):hover {
     background: var(--danger-soft);
   }
 

@@ -218,3 +218,185 @@ GET /api/admin/cache
 ```
 
 `problem` is `null` or says why the cache is off despite being configured: incomplete S3 settings, invalid S3 endpoint or bucket ("S3 settings invalid: …"), a cache directory that can't be written, or an unknown backend (reported as `backend: "off"`). `where` is the directory or bucket, never a key. `free_bytes` is `null` for S3 and when the cache is off. `warning` is the last cleanup that deleted files for space, or `null` (always `null` when the cache is off); `reason` is `max_gb` or `low_space`. All admin routes need an admin account (`401`, `403`).
+
+## Provider plugins
+
+Configure, install and remove [provider plugins](../admin-guide/providers.md). Errors from these endpoints have a body `{"error": "<code>", "message": "<text>"}`: `error` is a fixed code, `message` a text for people. The `422` codes `invalid_value`, `missing_config` and `unknown_field` add `"fields": ["<key>", …]`, the setting keys they are about. A database error is `500` `internal`, with a generic message.
+
+### List
+
+```
+GET /api/admin/providers
+```
+
+```json
+{
+  "feeds_enabled": true,
+  "dir": "./data/providers",
+  "github_token_set": false,
+  "providers": [
+    {
+      "id": "ilpost",
+      "name": "Il Post",
+      "version": "0.1.0",
+      "origin": "builtin",
+      "repo": null,
+      "installed_tag": null,
+      "latest_tag": null,
+      "update_available": false,
+      "process": null,
+      "process_message": null,
+      "config_version": 1,
+      "enabled": true,
+      "access": "users",
+      "users": ["alice"],
+      "attention": null,
+      "config_fields": [
+        {"key": "email", "label": "Email", "kind": "text", "required": true, "help": null, "default": null, "options": []},
+        {"key": "password", "label": "Password", "kind": "secret", "required": true, "help": null, "default": null, "options": []}
+      ],
+      "config": {"email": "user@example.com", "password": null},
+      "secrets_set": ["password"],
+      "health": {"status": "ok", "message": null, "checked_at": "2026-12-03T09:00:12Z"},
+      "syncing": false,
+      "last_sync_at": "2026-12-03T09:01:40Z",
+      "last_sync_error": null,
+      "last_sync_report": {"podcasts": 63, "podcasts_invalid": 0, "episodes_new": 12, "episodes_adopted": 0,
+                           "episodes_skipped_no_media": 0, "episodes_skipped_foreign": 3},
+      "podcasts": 63
+    }
+  ]
+}
+```
+
+- `feeds_enabled` is `false` when `RPODDER_BASE_URL` is not set: plugins can be configured, but nothing syncs and the feeds answer `404`. `dir` is `RPODDER_PROVIDERS_DIR`. `github_token_set` says whether a GitHub token is saved; the token itself is never returned.
+- `providers` has one entry per plugin rpodder has registered, sorted by `id`, including plugins whose file is gone.
+- `origin` is `builtin`, `file` (a file in the providers directory), `github` (installed from `repo`), or `missing` (no plugin is loaded for this row). For a missing plugin, `name` is the id, `version` and `config_version` are `null`, `config_fields`, `secrets_set` and `config` are empty, and `syncing` is `false`.
+- `installed_tag` is the release installed from GitHub, `latest_tag` the newest release the update check found. `update_available` is `true` when both are set and differ.
+- `process` is `running` or `down` for an external plugin, `null` for a built-in; `process_message` is the last error of a process that is down.
+- `config` has one key per field of `config_fields`, with the value in effect: the saved value, else the field's default, else `null`. A secret is always `null`; `secrets_set` lists the secrets that have a value.
+- `attention` is set when an update disabled the plugin, for example `{"reason": "config_changed", "detail": "channels: needs a value"}`. Only a successful `PUT` that leaves the plugin enabled clears it.
+- `health.status` is `ok`, or the kind of the last error: `unsupported`, `auth`, `limited`, `blocked`, `bad_request`, `internal`, `timeout`, `crashed` or `incompatible`. `health` is `null` before the first check.
+- `syncing` is `true` while a sync of this plugin runs.
+- `last_sync_report` counts what the last sync did: podcasts listed and podcasts skipped for an invalid id, new and adopted episodes, and episodes skipped because they have no audio link or belong to another podcast. It is `null` before a sync got that far.
+- `podcasts` counts the plugin's podcasts, listed in the last sync or not.
+
+Each item of `config_fields` has `key`, `label`, `kind`, `required`, `help`, `default` and `options` (a list of `{"value", "label"}`, for `select` only). The value of a setting has the JSON type of its kind:
+
+| `kind` | JSON value | Rules |
+|--------|------------|-------|
+| `text` | string | At most 2048 characters; when required, not empty after trimming |
+| `secret` | string | At most 4096 characters; when required, not empty |
+| `number` | number | Finite |
+| `bool` | boolean | |
+| `select` | string | One of the `options` values |
+| `text_list` | array of strings | At most 500 items, each 1 to 2048 characters after trimming; when required, at least one item |
+
+### Change settings
+
+```
+PUT /api/admin/providers/{id}
+```
+
+```json
+{"enabled": true, "access": "users", "users": ["alice"], "config": {"email": "user@example.com", "password": "<password>"}}
+```
+
+Every key is optional. Returns `200` with the plugin's entry, as in the list.
+
+- **`config`**: a key that is left out stays as it is. For a `secret`, `null` keeps the saved value, `""` clears it, and any other string sets it. For other kinds, `null` removes the saved value, so the default applies again, and any other value must fit its kind.
+- **`access`** is `all` or `users`. **`users`** holds usernames, compared without regard to case, and replaces the whole list whatever `access` is. With `access` set to `all` the list is kept, unused, and applies again when `access` goes back to `users`.
+- **Retry and sync.** When the plugin ends up enabled, a request that turned `enabled` from `false` to `true`, or whose `config` holds at least one key, clears an `auth` health and, when `RPODDER_BASE_URL` is set, starts a sync: reading every episode when it enabled the plugin, recent episodes otherwise. The response then already has `syncing: true`. When a sync is already running, none is started and the request still succeeds. A request that changes only `access` or `users` starts no sync and leaves an `auth` health in place.
+- A request that leaves the plugin enabled clears `attention`.
+
+| Status | Meaning |
+|--------|---------|
+| `404` `not_found` | No plugin with this id |
+| `409` `not_loaded` | The plugin is missing, and the body has `config` or `enabled: true` |
+| `422` `unknown_field` | A `config` key the plugin doesn't declare (in `fields`) |
+| `422` `invalid_value` | A value that doesn't fit its kind (in `fields`) |
+| `422` `missing_config` | The plugin would be enabled with a required setting that has no value (in `fields`). This is also the answer when a plugin disabled by an update is enabled again before the new setting is filled in |
+| `422` `unknown_user` | A username in `users` that doesn't exist |
+
+### Sync now
+
+```
+POST /api/admin/providers/{id}/sync
+```
+
+Starts a sync that reads every episode, and returns `202` with the plugin's entry and `syncing: true`. Poll the list until `syncing` is `false`.
+
+| Status | Meaning |
+|--------|---------|
+| `503` `no_base_url` | `RPODDER_BASE_URL` is not set; checked before the id |
+| `404` `not_found` | No plugin with this id |
+| `409` `not_loaded` | The plugin is missing |
+| `409` `disabled` | The plugin is not enabled |
+| `409` `busy` | A sync is already running, or the plugin was just updated or removed |
+
+### Install from GitHub
+
+```
+POST /api/admin/providers/install
+```
+
+```json
+{"repo": "owner/rpodder-provider-example", "accept": true}
+```
+
+Downloads the asset `<repo name>-<os>-<arch>` of the repository's latest release, checks it against the SHA-256 digest GitHub publishes, starts it once to read its description, then installs and starts it. `accept: true` confirms that the administrator installs the plugin at their own risk. `replace_builtin: true` confirms that the plugin may replace a built-in plugin with the same id. Returns `200` with the new plugin's entry.
+
+| Status | Meaning |
+|--------|---------|
+| `400` `accept_required` | `accept` is not `true` |
+| `400` `invalid_repo` | `repo` is not `owner/name` |
+| `404` `release_not_found` | The repository has no release |
+| `409` `busy` | Another install, update or removal is running, or the plugin with this id is syncing |
+| `409` `replaces_builtin` | The plugin's id is a built-in's and `replace_builtin` is not `true`. The message names the built-in and says that settings the new plugin does not declare are deleted |
+| `422` `no_asset` | No asset for this system, or one larger than 100 MiB. The message names the expected asset |
+| `422` `no_digest` | The asset has no SHA-256 digest (assets uploaded before June 2025); upload it again |
+| `422` `checksum_mismatch` | The download doesn't match the digest. Nothing is installed |
+| `422` `incompatible` | The file doesn't start, or isn't a valid plugin for this rpodder |
+| `422` `id_conflict` | The id is installed from another repository, provided by a file placed by hand, or a file with that name is already in the providers directory |
+| `429` `github_rate_limited` | GitHub's API rate limit; save a GitHub token |
+| `502` `github_error` | Another error from the GitHub API |
+| `502` `download_failed` | The download failed or went to a host that isn't allowed, or a file in the providers directory couldn't be written, renamed or deleted |
+
+The first download URL must be on `github.com` (or the API's own host), and every redirect must use HTTPS or stay on the API's own origin. The GitHub token, when saved, goes only to the API call, never to the download.
+
+### Update
+
+```
+POST /api/admin/providers/{id}/update
+```
+
+Installs the latest release of the repository the plugin was installed from, with the same answers as an install. The new file must report the same id (`422` `id_conflict` otherwise). `404` `not_found` for an unknown id; `409` `not_installed` when the plugin wasn't installed from GitHub; `409` `busy` while it syncs. A new version that can't start is caught before the old file is replaced, and the old version keeps running.
+
+### Remove
+
+```
+DELETE /api/admin/providers/{id}
+```
+
+Stops the plugin and deletes its file and its state directory. Its settings, podcasts and feeds stay; the feeds keep serving the stored episodes. If a built-in plugin has the same id, it is registered again, and its settings are checked as after an update. Returns `204`.
+
+| Status | Meaning |
+|--------|---------|
+| `404` `not_found` | No plugin with this id |
+| `409` `busy` | The plugin is syncing, or an install, update or removal is running |
+| `409` `builtin` | Built-in plugins can't be removed; disable them instead |
+| `409` `not_loaded` | The plugin is missing |
+| `422` `incompatible` | The built-in plugin with the same id couldn't be registered again |
+| `502` `download_failed` | The plugin file couldn't be deleted. The plugin keeps running, now listed as a file rather than a GitHub install; send `DELETE` again. A state directory that can't be deleted is only logged |
+
+### GitHub token
+
+```
+PUT /api/admin/providers/github-token
+```
+
+```json
+{"token": "<github token>"}
+```
+
+Saves the token used for GitHub API calls, to raise its rate limit; `{"token": null}` or a blank token removes it. Returns `204`. The token is write-only: the list only says whether one is saved.

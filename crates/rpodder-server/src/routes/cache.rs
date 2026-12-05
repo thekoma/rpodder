@@ -22,16 +22,17 @@ use tower::Service;
 use tower_http::services::ServeFile;
 use uuid::Uuid;
 
+use rpodder_core::own_feeds::parse_own_media;
 use rpodder_core::repo::{EpisodeCacheRepo, EpisodeRepo};
-use rpodder_core::types::{CacheEntry, CacheState, ClaimOutcome, Episode, Podcast};
+use rpodder_core::types::{CacheEntry, CacheState, Episode, Podcast, is_analysable};
 use rpodder_core::url::normalize_url;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
-use crate::analysis::{self, pipeline::url_extension};
-use crate::cache::store::{Playback, Presence, new_key};
-use crate::cache::{EpisodeCache, MAX_PREPARING_PER_USER};
+use crate::analysis;
+use crate::cache::store::{Playback, Presence};
+use crate::cache::{Claim, EpisodeCache, MAX_PREPARING_PER_USER, mime, store};
 use crate::middleware::auth::AuthUser;
-use crate::routes::segments::{episode_access, episode_is_analysable, find_episode};
+use crate::routes::segments::{episode_access, find_episode};
 use crate::state::AppState;
 
 macro_rules! with_repo {
@@ -147,50 +148,33 @@ fn respond(status: StatusCode, cache: &EpisodeCache, entry: &CacheEntry) -> Resp
     }
 }
 
-/// The cache, when it exists, its switch is on, and the episode may go
-/// through it: from a feed read and analysable audio (by its primary URL,
-/// else `episode_url`).
+/// The cache and the episode's primary URL (else `episode_url`
+/// normalised), when the cache exists, its switch is on, and the episode may
+/// go through it: from a feed read, and either fetched through its plugin (an
+/// own media URL) or analysable audio.
 async fn usable(
     state: &AppState,
     podcast: &Podcast,
     episode: &Episode,
     episode_url: &str,
-) -> Result<Option<Arc<EpisodeCache>>, StatusCode> {
+) -> Result<Option<(Arc<EpisodeCache>, String)>, StatusCode> {
     let Some(cache) = state.cache_on() else {
         return Ok(None);
     };
     if !analysis::from_feed(podcast, episode) {
         return Ok(None);
     }
-    let analysable = episode_is_analysable(state, episode, episode_url).await?;
-    Ok(analysable.then_some(cache))
-}
-
-async fn touch(state: &AppState, entry_id: Uuid) {
-    let now = Utc::now();
-    let touched = with_repo!(state, |repo| EpisodeCacheRepo::touch_entry(
-        &repo, entry_id, now
+    let primary = with_repo!(state, |repo| EpisodeRepo::primary_urls(
+        &repo,
+        &[episode.id]
     )
-    .await);
-    if let Err(e) = touched {
-        tracing::warn!(%entry_id, error = %e, "cache: cannot touch the entry");
-    }
-}
-
-/// Queue the entry's download. A full queue marks it `failed: busy`.
-async fn enqueue(state: &AppState, cache: &EpisodeCache, entry: &CacheEntry) -> bool {
-    if cache.enqueue(entry.id).is_ok() {
-        return true;
-    }
-    let (id, key) = (entry.id, entry.storage_key.as_str());
-    let failed = with_repo!(state, |repo| EpisodeCacheRepo::entry_failed(
-        &repo, id, key, "busy"
-    )
-    .await);
-    if let Err(e) = failed {
-        tracing::warn!(entry_id = %id, error = %e, "cache: cannot mark the entry busy");
-    }
-    false
+    .await)
+    .map_err(internal_status)?
+    .remove(&episode.id)
+    .unwrap_or_else(|| normalize_url(episode_url));
+    let through_plugin = parse_own_media(&primary).is_some();
+    let ok = through_plugin || is_analysable(episode.mimetype.as_deref(), Some(&primary));
+    Ok(ok.then_some((cache, primary)))
 }
 
 /// POST /api/2/me/cache `{"podcast": "<feed URL>", "episode": "<episode URL>"}`:
@@ -212,77 +196,25 @@ pub async fn prepare(
             Ok(found) => found,
             Err(status) => return from_status(status),
         };
-    let cache = match usable(&state, &podcast, &episode, &target.episode).await {
-        Ok(Some(cache)) => cache,
+    let (cache, primary) = match usable(&state, &podcast, &episode, &target.episode).await {
+        Ok(Some(found)) => found,
         Ok(None) => return off(),
         Err(status) => return from_status(status),
     };
-
-    // A ready entry whose file is definitely gone is downloaded again.
-    let existing = with_repo!(state, |repo| EpisodeCacheRepo::entry_for_episode(
-        &repo, episode.id
-    )
-    .await);
-    let existing = match existing {
-        Ok(existing) => existing,
-        Err(e) => return internal(e),
-    };
-    let reset_ready = match &existing {
-        Some(e) if e.state == CacheState::Ready => {
-            cache.store().presence(&e.storage_key).await == Presence::Absent
-        }
-        _ => false,
-    };
-    let primary = with_repo!(state, |repo| EpisodeRepo::primary_urls(
-        &repo,
-        &[episode.id]
-    )
-    .await);
-    let primary = match primary {
-        Ok(mut urls) => urls
-            .remove(&episode.id)
-            .unwrap_or_else(|| normalize_url(&target.episode)),
-        Err(e) => return internal(e),
-    };
-    let key = new_key(url_extension(&primary).as_deref());
-    let now = Utc::now();
-    let claimed = with_repo!(state, |repo| {
-        EpisodeCacheRepo::claim_entry(
-            &repo,
-            user_id,
-            episode.id,
-            Uuid::now_v7(),
-            &key,
-            reset_ready,
-            MAX_PREPARING_PER_USER,
-            now,
-        )
-        .await
-    });
-    let (entry, started) = match claimed {
-        Ok(ClaimOutcome::Claimed { entry, started }) => (entry, started),
-        Ok(ClaimOutcome::LimitReached) => {
-            return error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many downloads in progress",
-            );
-        }
-        Err(e) => return internal(e),
-    };
-    let preparing = entry.state == CacheState::Preparing;
-    if (started || (preparing && !cache.is_active(entry.id)))
-        && !enqueue(&state, &cache, &entry).await
-    {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "busy");
-    }
-    match entry.state {
-        CacheState::Ready => {
-            touch(&state, entry.id).await;
-            respond(StatusCode::OK, &cache, &entry)
-        }
-        CacheState::Preparing => respond(StatusCode::ACCEPTED, &cache, &entry),
-        // A failed row always restarts in the claim.
-        CacheState::Failed => respond(StatusCode::OK, &cache, &entry),
+    let claimed = cache
+        .claim(Some(user_id), episode.id, &primary, MAX_PREPARING_PER_USER)
+        .await;
+    match claimed {
+        Ok(Claim::Ready(entry)) => respond(StatusCode::OK, &cache, &entry),
+        Ok(Claim::Preparing(entry)) => respond(StatusCode::ACCEPTED, &cache, &entry),
+        // Only in a race: a failed row seen by the claim always restarts.
+        Ok(Claim::Failed(entry)) => respond(StatusCode::OK, &cache, &entry),
+        Ok(Claim::LimitReached) => error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many downloads in progress",
+        ),
+        Ok(Claim::QueueFull) => error(StatusCode::SERVICE_UNAVAILABLE, "busy"),
+        Err(e) => internal(e),
     }
 }
 
@@ -303,7 +235,7 @@ pub async fn lookup(
         Err(status) => return from_status(status),
     };
     let cache = match usable(&state, &podcast, &episode, &episode_url).await {
-        Ok(Some(cache)) => cache,
+        Ok(Some((cache, _))) => cache,
         Ok(None) => return off(),
         Err(status) => return from_status(status),
     };
@@ -359,10 +291,10 @@ pub async fn by_id(
         Err(status) => return from_status(status),
     };
     if entry.state == CacheState::Ready {
-        touch(&state, entry.id).await;
+        cache.touch(entry.id).await;
     }
     let lost = entry.state == CacheState::Preparing && !cache.is_active(entry.id);
-    if lost && !enqueue(&state, &cache, &entry).await {
+    if lost && !cache.enqueue_or_busy(&entry).await {
         entry.state = CacheState::Failed;
         entry.error = Some("busy".to_string());
     }
@@ -385,12 +317,24 @@ pub async fn audio(
     if entry.state != CacheState::Ready {
         return not_found();
     }
+    serve_ready(&cache, &entry, req).await
+}
+
+/// A ready entry's stored file from disk, with Range, as its safe audio or
+/// video type; HEAD gets the headers only. 404 on S3 (the caller redirects
+/// or plays the presigned URL) and when the file is gone. Touches the entry
+/// at most once a minute. Used by `audio` and the plugin media route.
+pub(crate) async fn serve_ready(
+    cache: &EpisodeCache,
+    entry: &CacheEntry,
+    req: Request,
+) -> Response {
     let Some(path) = cache.store().local_path(&entry.storage_key) else {
         // S3: the browser plays the presigned URL.
         return not_found();
     };
     if cache.throttle(entry.id, Instant::now()) {
-        touch(&state, entry.id).await;
+        cache.touch(entry.id).await;
     }
     let served = match ServeFile::new(&path).call(req).await {
         Ok(response) => response,
@@ -401,10 +345,12 @@ pub async fn audio(
     }
     let mut response = served.map(Body::new);
     let mime = entry.mime.as_deref().unwrap_or(OCTET_STREAM);
-    let ext = entry
-        .storage_key
-        .rsplit_once('.')
-        .map_or("bin", |(_, ext)| ext);
+    // A key with the default extension (a plugin's file, or a URL without
+    // a known one) is named from its type.
+    let ext = match entry.storage_key.rsplit_once('.') {
+        Some((_, ext)) if ext != store::DEFAULT_EXT => ext,
+        _ => mime::ext_for(mime),
+    };
     let headers = response.headers_mut();
     let static_headers = [
         (header::CACHE_CONTROL, "private, max-age=0"),

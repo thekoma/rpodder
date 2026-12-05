@@ -38,7 +38,7 @@ use rpodder_core::types::{
 use rpodder_core::url::normalize_url;
 use rpodder_feed::FeedFetcher;
 
-use super::{TestApp, TestUser};
+use super::{TempDir, TestApp, TestUser};
 use crate::cache::s3::tests::{
     AK as S3_AK, BUCKET as S3_BUCKET, REGION as S3_REGION, SK as S3_SK, start_fake,
 };
@@ -53,34 +53,6 @@ const WAIT: StdDuration = StdDuration::from_secs(60);
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
-
-/// A fresh directory under the system temp dir, removed on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("rpodder-cache-{}", Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    /// File names directly under `sub`.
-    fn files(&self, sub: &str) -> Vec<String> {
-        match std::fs::read_dir(self.0.join(sub)) {
-            Ok(entries) => entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect(),
-            Err(_) => Vec::new(),
-        }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 type Hook = Arc<dyn Fn(usize) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
@@ -452,7 +424,7 @@ async fn switch(app: &TestApp, cookie: &str, value: Value) -> StatusCode {
 async fn claim_row(fx: &Fx, n: usize) -> CacheEntry {
     match EpisodeCacheRepo::claim_entry(
         &fx.app.repo(),
-        fx.alice.user.id,
+        Some(fx.alice.user.id),
         fx.ids[n - 1],
         Uuid::now_v7(),
         &new_key(Some("wav")),
@@ -926,7 +898,7 @@ async fn get_requeues_a_stale_preparing_row() {
     let fx = fixture(json!({})).await;
     let claimed = EpisodeCacheRepo::claim_entry(
         &fx.app.repo(),
-        fx.alice.user.id,
+        Some(fx.alice.user.id),
         fx.ids[0],
         Uuid::now_v7(),
         &new_key(Some("wav")),
@@ -963,8 +935,13 @@ async fn startup_sweep_requeues_rematches_and_clears_tmp() {
         "cache_dir": fx.dir.0.display().to_string(),
     }))
     .unwrap();
-    let (restarted, status) =
-        EpisodeCache::from_config(&config, fx.app.db.clone(), fx.app.state.settings.clone()).await;
+    let (restarted, status) = EpisodeCache::from_config(
+        &config,
+        fx.app.db.clone(),
+        fx.app.state.settings.clone(),
+        None,
+    )
+    .await;
     assert!(restarted.is_some(), "{status:?}");
     assert!(!fx.dir.files("tmp").contains(&"leftover".to_string()));
 
@@ -996,7 +973,8 @@ async fn startup_sweep_when_off() {
     let settings = crate::settings::LiveSettings::load(&config, &fx.app.db)
         .await
         .unwrap();
-    let (restarted, status) = EpisodeCache::from_config(&config, fx.app.db.clone(), settings).await;
+    let (restarted, status) =
+        EpisodeCache::from_config(&config, fx.app.db.clone(), settings, None).await;
     let restarted = restarted.unwrap_or_else(|| panic!("{status:?}"));
 
     let failed = fx.entry_by_id(lost.id).await.unwrap();
@@ -1826,7 +1804,7 @@ async fn eviction_cleans_failed_rows() {
     for (id, used) in [(ids[0], now - Duration::days(2)), (ids[1], now)] {
         let ClaimOutcome::Claimed { entry, .. } = EpisodeCacheRepo::claim_entry(
             &repo,
-            user.user.id,
+            Some(user.user.id),
             id,
             Uuid::now_v7(),
             &new_key(Some("mp3")),
@@ -1838,9 +1816,15 @@ async fn eviction_cleans_failed_rows() {
         .unwrap() else {
             panic!("claimed");
         };
-        EpisodeCacheRepo::entry_failed(&repo, entry.id, &entry.storage_key, "download")
-            .await
-            .unwrap();
+        EpisodeCacheRepo::entry_failed(
+            &repo,
+            entry.id,
+            &entry.storage_key,
+            "download",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         EpisodeCacheRepo::touch_entry(&repo, entry.id, used)
             .await
             .unwrap();

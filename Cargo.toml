@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2026.12.0"
+version = "2026.12.1-rc.2"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/thekoma/rpodder"
@@ -55,6 +55,7 @@ lettre = { version = "0.11", default-features = false, features = ["smtp-transpo
 
 # URL encoding
 urlencoding = "2"
+percent-encoding = "2"
 
 # config & logging
 tracing = "0.1"

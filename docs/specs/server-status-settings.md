@@ -84,9 +84,9 @@ This design delivers PRD §Proposed solution:
 - publishing the chart;
 - multi-replica;
 - i18n;
-- runtime evidence from the mailer, OIDC sign-in and plugins;
+- runtime evidence from the mailer and OIDC sign-in (plugins: `docs/specs/status-plugins.md`);
 - kubeconform;
-- the `plugins` and `media_plugins` entries and `persistence.plugins`, which ship with their branches (PRD R9).
+- the `media_plugins` entry, which ships with its branch (PRD R9); the `plugins` entry and `persistence.plugins` are in `docs/specs/status-plugins.md`.
 
 **Where this differs from the PRD's wording.** No decision is reopened.
 1. **FR8 `enabled` is `configured`.** It means the env asks for the feature: a cache backend is set, an issuer and client id are set, and so on. A broken feature is configured and Failing, so it keeps its Test and its settings. The cache can be configured while its runtime switch is off, so the lamp then says Off.
@@ -237,7 +237,7 @@ pub struct Feature {
     pub recipes: &'static [Recipe],
 }
 
-pub static CATALOGUE: [Feature; 9] = [/* in the order of the table below */];
+pub static CATALOGUE: [Feature; 10] = [/* in the order of the table below */];
 
 // The response types (serialised as the JSON under GET /api/admin/features)
 #[derive(Serialize)] #[serde(rename_all = "snake_case")]
@@ -273,6 +273,7 @@ pub struct FeatureView {
 | registration | access | Registration | Decides who can create an account. | – | no | `admin-guide/user-management/` |
 | directory | access | Public directory | Lets visitors browse and search without signing in. | – | no | `user-guide/discovery/` |
 | podcast_index | integrations | Podcast Index search | Adds Podcast Index results to search and trending. | – | yes | `admin-guide/external-search/` |
+| plugins | integrations | Provider plugins | Adds podcasts from services that have no public feed. | `providers` | no | `admin-guide/providers/` |
 | metrics | operations | Metrics | Serves Prometheus metrics on a separate port. | – | no | `getting-started/configuration/` |
 | web_ui | operations | Web UI | This web interface, built into the server. | – | no | `getting-started/installation/` |
 
@@ -290,12 +291,13 @@ Secret values in Env snippets are always `change-me`. Helm files never hold a se
 | registration | registration | "" | – | – | `RPODDER_REGISTRATION=open` |
 | directory | directory | "" | – | – | `RPODDER_PUBLIC_DIRECTORY=true` |
 | podcast_index | podcast-index | "" | `ci/podcast-index-values.yaml` | – | `RPODDER_PODCASTINDEX_KEY=change-me`, `RPODDER_PODCASTINDEX_SECRET=change-me` |
+| plugins | plugins | "" | `ci/plugins-values.yaml` | – | `RPODDER_BASE_URL=https://podcasts.example.com` |
 | metrics | metrics | "" | `ci/metrics-values.yaml` | – | `RPODDER_METRICS_ENABLED=true` |
 | web_ui | – | – | – | – | none (`recipes: &[]`) |
 
 Unit test `catalogue_recipes` checks:
 - every feature except `web_ui` has at least one recipe with a non-empty `env`;
-- every recipe of cache, sso, email, podcast_index and metrics has `helm`;
+- every recipe of cache, sso, email, podcast_index, plugins and metrics has `helm`;
 - recipe ids are unique;
 - every Env line whose KEY ends in `_SECRET`, `_SECRET_KEY`, `_ACCESS_KEY`, `_PASSWORD` or `_PODCASTINDEX_KEY` has the value `change-me`;
 - when `helm` is set, every KEY of the Env snippet appears in the Helm text. This catches drift between the two tabs.
@@ -364,6 +366,7 @@ Signatures:
 | registration | always | true | Mirrors `registration.rs:40-52` exactly, case-sensitive, untrimmed. `== "closed"`: **off**, "Closed: admins create accounts". `== "invite"`: attention on the unmet need, else **on**, "Invite: sign-up confirms by email". `== "open"`: **on**, "Open: anyone can sign up". Any other value: **attention**, "RPODDER_REGISTRATION is not open, closed or invite, so sign-up is open". The handler always lets the first account register when no user is active; the lamp ignores that edge, because only an admin (an active user) sees it, and the metric on a fresh instance reports the configured value | invite: needs "Email (SMTP) for confirmation links" (met = `smtp_configured()`). open and other values: better_with "Email for password reset" (met = `smtp_configured()`). closed: none |
 | directory | always | true | `public_directory`: **on**, "Open to visitors". Otherwise **off**, "Behind sign-in" | none |
 | podcast_index | always | `podcastindex_configured()` | off "Not configured" · failing (Test) · on "Search and trending on" | none |
+| plugins | always | true | See `docs/specs/status-plugins.md`: failing "Not loaded: …" · off "No plugins installed", "Installed, none enabled: …" or "Couldn't read the plugin list" · attention (base URL, or a plugin's trouble) · on "Enabled: …" | needs "A public base URL for feed links (RPODDER_BASE_URL)"; better with a writable directory and a volume (not checked) |
 | metrics | always | `metrics_enabled` | off "Off" · on "Serving /metrics on port {metrics_port}" | none |
 | web_ui | `cfg!(feature = "web-ui")` | = in_build | **on**, "Built in" | none |
 
@@ -479,7 +482,7 @@ rpodder_feature_state{feature="cache",state="attention"} 0
 rpodder_feature_state{feature="cache",state="failing"} 0
 ```
 
-There are 36 lines in total: 9 features × 4 states.
+There are 40 lines in total: 10 features × 4 states.
 - Compiled-out features report `off`.
 - `snapshot()` is infallible, so it cannot fail a scrape. Its cost per scrape is the same as for `/me` (above); a 15 s scrape interval adds no measurable load.
 - Label values come only from `FeatureId::as_str` and the state names.
@@ -845,7 +848,7 @@ In the repo's `docker-compose.yml`, `rpodder-release` gets the volume `release-c
 
 **Rust** (`crates/rpodder-server/src/tests/features.rs`, `TestApp`, which drives the real `api_router`):
 
-1. `GET /api/admin/features`: anonymous 401, non-admin 403, admin 200 with the 9 ids in catalogue order.
+1. `GET /api/admin/features`: anonymous 401, non-admin 403, admin 200 with the 10 ids in catalogue order.
 2. With the default config:
    - `cache.state` is "off" with `configured` false;
    - registration is "on" with reason starting "Open";
@@ -895,7 +898,7 @@ The tests reach the cache through `app.cache()` (`tests/mod.rs`, the `EpisodeCac
 12b. `http_outcome` unit test (above), and SSO against the local server answering 503 gives `unreachable`.
 12c. S3 probe branches, against a local axum stub on `127.0.0.1:0` used as an `http://` endpoint (the same harness the `cache/s3.rs` tests use): PUT 200 then DELETE 204 gives `ok`; PUT 200 then DELETE 404 gives `ok`; PUT 403 gives `rejected`; PUT 200 then DELETE 403 gives `rejected`; PUT 503 gives `unreachable`; PUT 400 gives `misconfigured`. Podcast Index has a fixed URL and no seam, so its probe is covered only through `http_outcome`.
 12d. Store evidence wiring, through the real download path (`cache/download.rs`, with the stub media server the existing download tests use): an S3 store whose stub answers PUT with 500 leaves `last_store()` as a failure after the download; a disk store leaves it as a success. If the existing download tests offer no such harness, the S3 failure case uses the `cache/s3.rs` stub and the disk case the existing disk download test, each with one added assertion on `last_store()`.
-13. Metric: `routes::health::metrics` output has 36 `rpodder_feature_state` lines, and exactly one line per feature ends in ` 1`. The metrics port wiring is not exercised end to end (the E2E does not enable `RPODDER_METRICS_ENABLED`); it is the existing `state.clone()` router, unchanged.
+13. Metric: `routes::health::metrics` output has 40 `rpodder_feature_state` lines, and exactly one line per feature ends in ` 1`. The metrics port wiring is not exercised end to end (the E2E does not enable `RPODDER_METRICS_ENABLED`); it is the existing `state.clone()` router, unchanged.
 14. `catalogue_recipes` (above).
 
 **Web:** `lib/features.test.ts` covers `attentionLabel`, `requirementGlyph` (all four results) and `ago` (each bucket, including "1 day ago"). `bun run test` and `bun run build` pass (the build is the only Svelte compile check).
@@ -909,7 +912,7 @@ The tests reach the cache through `app.cache()` (`tests/mod.rs`, the `EpisodeCac
 - both compose configs validate.
 
 **Docker E2E:** NEW `tests/docker/tests/20_features.sh`. It needs `run-integration.sh`, which exports `RPODDER_CACHE_BACKEND=disk`, the condition the cache assertion depends on.
-1. Admin `GET /api/admin/features`: 200, 9 features, `cache.state` "on" or "attention" (a nearly full runner disk would give attention).
+1. Admin `GET /api/admin/features`: 200, 10 features, `cache.state` "on" or "attention" (a nearly full runner disk would give attention).
 2. Create a non-admin with `POST /api/admin/users`, as `10_session_revocation.sh` does. That user's GET returns 403.
 3. `POST /api/admin/features/registration/test`: 404.
 4. `POST /api/admin/features/cache/test`: `outcome` "ok", and the next GET shows it in `test.last`.
@@ -934,9 +937,9 @@ impeccable polish runs on the rendered pages.
 
 ## Out-of-scope follow-ups
 
-- Failure evidence from the mailer, OIDC sign-in, the metrics bind and plugins.
+- Failure evidence from the mailer, OIDC sign-in and the metrics bind.
 - Clearing the eviction warning when space recovers. The 24 h window bounds its effect on the lamp.
 - Per-field provenance, pre-filled snippets, kubeconform, and a `ServiceMonitor` value.
-- The plugin and media-plugin entries, their recipes and `persistence.plugins`, with their branches.
+- The media-plugin entry and its recipe, with its branch (the plugin entry: `docs/specs/status-plugins.md`).
 - SSO auto-create ignores the registration policy.
 - The reqwest clients in `oauth.rs` and `podcast_index.rs` have no timeouts.

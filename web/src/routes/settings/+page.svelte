@@ -9,6 +9,7 @@
   import { ApiError, getFeatures, type FeatureView } from '#lib/api.js';
   import Lamp from '#lib/components/Lamp.svelte';
   import ServerSettings from '#lib/components/ServerSettings.svelte';
+  import ProvidersAdmin from '#lib/components/ProvidersAdmin.svelte';
   import UsersAdmin from '#lib/components/UsersAdmin.svelte';
   import { scrollToHash } from '#lib/features.js';
 
@@ -91,6 +92,8 @@
       {#if analysisFeature && !showAnalysis}{@render offLine(analysisFeature)}{/if}
     </div>
   {/if}
+
+  <ProvidersAdmin onsaved={loadFeatures} />
 
   <UsersAdmin />
 </div>

@@ -11,5 +11,6 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 url = { workspace = true }
+percent-encoding = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }

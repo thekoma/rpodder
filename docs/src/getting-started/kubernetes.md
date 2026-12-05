@@ -35,20 +35,24 @@ Any `RPODDER_*` setting works as a container env var, under
 
 ### Persistence per feature
 
-The chart has one volume for each feature that keeps files. Both mount under
+The chart has one volume for each feature that keeps files. All mount under
 `/app/data`, the image's data directory.
 
 | Value | Default | Mounted at | Holds |
 |-------|---------|------------|-------|
-| `persistence.data` | on, 2 Gi | `/app/data` | The SQLite database |
+| `persistence.data` | on, 2 Gi | `/app/data` | The SQLite database, and the installed provider plugins unless `persistence.plugins` is on |
 | `persistence.cache` | off, 25 Gi | `/app/data/cache` | The episode cache (`RPODDER_CACHE_BACKEND=disk`) |
+| `persistence.plugins` | off, 1 Gi | `/app/data/providers` | Installed provider plugins, when the data volume is off |
 
-- With PostgreSQL, turn `persistence.data` off.
+- With PostgreSQL, turn `persistence.data` off. If you install provider plugins
+  from GitHub, turn `persistence.plugins` on instead.
+- Turn `persistence.plugins` on only when the data volume is off: over the data
+  volume it mounts an empty volume on the plugins already installed there.
 - Size the cache volume to `RPODDER_CACHE_MAX_GB` plus 5 Gi: the 2 GB low-space
   margin and 3 GB of headroom. See [Episode cache](../admin-guide/episode-cache.md#sizing-the-volume).
 - With the S3 cache backend, make the cache volume an `emptyDir`
   (`type: emptyDir`). It holds only downloads in progress.
-- The deployment uses `strategy: Recreate`: both volumes are ReadWriteOnce, so an
+- The deployment uses `strategy: Recreate`: the volumes are ReadWriteOnce, so an
   upgrade stops the old pod before the new one starts.
 - `fsGroup: 1000` makes new volumes writable by the image's `rpodder` user.
 
@@ -74,14 +78,15 @@ persistence:
 ### Checks at install time
 
 The chart stops `helm install` and `helm upgrade` with a message when the values
-would lose data or leave the cache without storage:
+would lose data or leave the cache or the plugins without storage:
 
 - `RPODDER_DATABASE_URL` points under `/data`, where chart 0.1.0 mounted the volume
   (see [Upgrading from chart 0.1.0](#upgrading-from-chart-010));
 - SQLite without `persistence.data`;
 - `RPODDER_CACHE_BACKEND=disk` without a persistent cache volume;
 - a cache volume, but no `disk` or `s3` backend;
-- the S3 backend without its endpoint, bucket or keys.
+- the S3 backend without its endpoint, bucket or keys;
+- `persistence.plugins` on while `RPODDER_PROVIDERS_DIR` names another path.
 
 The checks read `controllers.rpodder.containers.main.env`. A database URL that
 comes from a Secret is not checked. Set `RPODDER_CACHE_BACKEND` there as a plain
@@ -148,6 +153,8 @@ PersistentVolumeClaim is the same one, with the same name.
   upgrade stops with a message. Change it to `sqlite:///app/data/rpodder.db`. The
   data stays where it is.
 
+The chart runs one pod (`replicas: 1`, `strategy: Recreate`), so a rollout stops the old pod before it starts the new one. Keep both values: with [provider plugins](../admin-guide/providers.md), rpodder needs one process per database, and two pods would sync and log in to each service twice. The chart also keeps installed provider plugins on the data volume (`RPODDER_PROVIDERS_DIR=/app/data/providers`). With the data volume disabled, as in the PostgreSQL example above, turn `persistence.plugins` on, or plugins installed from GitHub are lost at every restart.
+
 ## TrueCharts
 
 We're looking into [TrueCharts](https://truecharts.org) support. Once we've
@@ -184,8 +191,10 @@ controllers:
   # rpodder application
   # ---------------------------------------------------------------------------
   main:
+    # One rpodder per database (provider plugins); Recreate stops the old pod
+    # before the new one starts.
     replicas: 1
-    strategy: RollingUpdate
+    strategy: Recreate
 
     pod:
       securityContext:
@@ -383,6 +392,9 @@ route:
 #         secretName: rpodder-tls
 ```
 
+!!! note "Provider plugins"
+    Run one rpodder pod per database, as above. With `readOnlyRootFilesystem: true` and no volume, the default providers directory (`/app/data/providers`) is read-only, so plugins can't be installed from GitHub; the built-in Il Post plugin still works. To install plugins, mount a persistent volume and set `RPODDER_PROVIDERS_DIR` to a directory on it, as the SQLite mode below does. See [Provider plugins](../admin-guide/providers.md#the-providers-directory).
+
 ## Prometheus monitoring
 
 rpodder exposes metrics on a separate port (9091) that is **not** routed through the ingress. The `metrics` Service above makes it reachable only inside the cluster.
@@ -538,6 +550,7 @@ controllers:
       main:
         env:
           RPODDER_DATABASE_URL: sqlite:///app/data/rpodder.db
+          RPODDER_PROVIDERS_DIR: /app/data/providers
 
 persistence:
   data:

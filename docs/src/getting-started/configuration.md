@@ -31,7 +31,7 @@ All settings use the `RPODDER_` prefix. The prefix is stripped and the remainder
 | `RPODDER_HOST` | `0.0.0.0` | Bind address. Use `127.0.0.1` to restrict to localhost only |
 | `RPODDER_PORT` | `3005` | Bind port |
 | `RPODDER_RUN_MIGRATIONS` | `true` | Automatically run database migrations on startup. The migrations are built into the binary |
-| `RPODDER_BASE_URL` | | Public URL for OAuth callbacks and email links (e.g. `https://podcast.example.com`) |
+| `RPODDER_BASE_URL` | | Public URL for OAuth callbacks, email links and provider feed links (e.g. `https://podcast.example.com`). [Provider plugins](../admin-guide/providers.md) need it, and once provider podcasts exist rpodder refuses to start if it changes; see [Provider plugins](#provider-plugins) |
 
 ### Sessions
 
@@ -137,8 +137,25 @@ An optional shared cache of episode files for the web player. See [Episode cache
 | `RPODDER_CACHE_RETENTION_DAYS` | `30` | Delete a file unused for this many days (1 to 365). Editable in **Server settings** (the gear in the top bar) |
 | `RPODDER_CACHE_MAX_GB` | `20` | Total size cap in GB (1 to 100000). Editable in **Server settings** (the gear in the top bar) |
 | `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend: keep at least this much free space on the cache directory's disk, in GB; `0` turns it off. Ignored for S3. Editable in **Server settings** (the gear in the top bar) |
+| `RPODDER_CACHE_PREFETCH_EPISODES` | `3` | For plugins that fetch the audio themselves (episodes without a public link): how many of the newest episodes of each followed podcast are downloaded ahead, one at a time, while the cache is otherwise idle (0 to 50; `0` = only when someone plays them). These downloads count toward `RPODDER_ANALYSIS_DAILY_MB`. Editable in **Server settings** (the gear in the top bar) |
 
 GB and MB mean 2^30 and 2^20 bytes. If the backend is `s3` and a setting is missing, or the cache directory can't be written, the server logs an error and runs with the cache off; **Server settings** shows why, and so does the [Status](../admin-guide/server-status.md) page.
+
+### Provider plugins
+
+Plugins that turn podcasts published behind a login into feeds for the users you choose. Il Post is built in; other plugins are executable files in the providers directory, installed from a GitHub release or placed by hand. See [Provider plugins](../admin-guide/providers.md).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RPODDER_PROVIDERS_DIR` | `./data/providers` (`/app/data/providers` in the Docker image) | External plugin files and their state. Created at startup when missing. Keep it on persistent storage (a volume, or the Helm chart's PVC, where the chart sets `/data/providers`), or installed plugins are lost when the container is recreated. Under systemd it must be inside a `ReadWritePaths=` directory (`/var/lib/rpodder` in `config/rpodder.service`) |
+| `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` | `12` | How often rpodder looks for new releases of plugins installed from GitHub, in hours (1 to 168) |
+| `RPODDER_PROVIDERS_GITHUB_API` | `https://api.github.com` | The GitHub API the installer calls. Meant for tests; leave it unset |
+
+`RPODDER_BASE_URL` is required for provider feeds. Without it the plugins load and can be configured in the Admin page, but nothing is synced and the feeds answer `404`. Once provider podcasts exist, keep it the same: rpodder refuses to start when it is emptied or changed, and `rpodder providers rebase` moves the feeds to a new address (see [Keeping the address stable](../admin-guide/providers.md#keeping-the-address-stable)).
+
+None of these can be changed in **Settings → Server**. The optional GitHub token is saved in the Admin page, not in the configuration.
+
+A plugin that fetches the audio itself (episodes without a public link, such as a YouTube channel) needs the episode cache: with the cache off (`RPODDER_CACHE_BACKEND=off`, or switched off in **Server settings**) its episodes are skipped, and users cannot add its pages from **Add feed**. `RPODDER_CACHE_PREFETCH_EPISODES` sets how many of them are downloaded ahead.
 
 ### Podcast Index
 
@@ -171,4 +188,4 @@ Get your **free** API key and secret at [api.podcastindex.org](https://api.podca
 - **Connection string**: `postgres://user:password@host:5432/database`
 - **Features**: full-text search with `tsvector`, connection pooling (20 max connections)
 
-Both databases support the exact same feature set. All 13 repository traits are implemented for both backends.
+Both databases support the exact same feature set. All 20 repository traits are implemented for both backends.

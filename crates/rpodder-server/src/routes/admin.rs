@@ -688,14 +688,13 @@ pub async fn force_single_feed_update(
     use crate::feed_updater::FeedOutcome;
 
     let db = state.db.clone();
-    let url = params.url.clone();
+    // The key: an own feed URL with a token finds its canonical podcast.
+    let url = rpodder_core::url::podcast_key(&params.url);
     // Page opens during the re-read report it as running (no second fetch).
-    let done = with_repo!(state, |repo| {
-        PodcastRepo::find_by_url(&repo, &params.url).await
-    })
-    .ok()
-    .flatten()
-    .map(|p| crate::feed_updater::track_refresh(p.id));
+    let done = with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, &url).await)
+        .ok()
+        .flatten()
+        .map(|p| crate::feed_updater::track_refresh(p.id));
     let mut task = tokio::spawn(async move {
         let fetcher = rpodder_feed::FeedFetcher::with_limits(std::time::Duration::from_secs(20), 1);
         let result = crate::feed_updater::reread_podcast_feed(&db, &fetcher, &url)
@@ -745,12 +744,14 @@ pub async fn me(
     Extension(auth_user): Extension<AuthUser>,
 ) -> impl IntoResponse {
     let u = &auth_user.0;
+    let providers = crate::routes::providers::has_providers(&state, u.id).await;
     let mut body = serde_json::json!({
         "username": u.username,
         "email": u.email,
         "is_admin": u.is_admin,
         "is_active": u.is_active,
         "episode_cache": state.cache_on().is_some(),
+        "providers": providers,
     });
     if u.is_admin {
         body["attention"] = serde_json::json!(crate::features::attention_count(&state).await);

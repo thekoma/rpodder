@@ -6,12 +6,14 @@
   import type { FeatureRecipe } from '#lib/api.js';
   import { notify } from '#lib/toast.svelte.js';
 
-  let { recipes, initial = null, docs, testable }: {
+  let { recipes, initial = null, docs, testable, feature }: {
     recipes: FeatureRecipe[];
     /** The recipe to open on (the configured cache backend); the first one otherwise. */
     initial?: string | null;
     docs: string;
     testable: boolean;
+    /** The feature id: plugins turn on in Server settings, not at the restart. */
+    feature: string;
   } = $props();
 
   type Format = 'helm' | 'compose' | 'env';
@@ -109,7 +111,9 @@
         class="inline-flex items-center gap-1.5 font-semibold text-ink-2 underline underline-offset-[3px] hover:text-ink">
         <BookOpen class="w-4 h-4" aria-hidden="true" /> Read the docs
       </a>
-      <span>{testable ? 'After the restart, press Test on this card.' : 'After the restart, this card turns On.'}</span>
+      <span>{feature === 'plugins'
+        ? 'After the restart, enable a plugin in Server settings.'
+        : testable ? 'After the restart, press Test on this card.' : 'After the restart, this card turns On.'}</span>
     </p>
   </div>
 {/if}

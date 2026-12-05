@@ -2,6 +2,7 @@
   import '../app.css';
   import {
     LibraryBig, Compass, History, MonitorSmartphone, Activity, Settings, UserRound, BookOpen, LogOut, ChevronDown, CircleUserRound,
+    Plug,
   } from '@lucide/svelte';
   import { attentionLabel } from '#lib/features.js';
   import { auth, isAuthError, sessionExpired } from '#lib/auth.svelte.js';
@@ -28,12 +29,16 @@
 
   const DOCS_URL = 'https://thekoma.github.io/rpodder/';
 
-  const nav = [
+  // Providers, after Library, once the user can read a provider that has podcasts.
+  let nav = $derived([
     { href: '/subscriptions', label: 'Library', icon: LibraryBig, match: (p: string) => p === '/' || p.startsWith('/subscriptions') },
+    ...(auth.providers
+      ? [{ href: '/providers', label: 'Providers', icon: Plug, match: (p: string) => p.startsWith('/providers') }]
+      : []),
     { href: '/discover', label: 'Discover', icon: Compass, match: (p: string) => p.startsWith('/discover') },
     { href: '/history', label: 'History', icon: History, match: (p: string) => p.startsWith('/history') },
     { href: '/devices', label: 'Devices', icon: MonitorSmartphone, match: (p: string) => p.startsWith('/devices') },
-  ];
+  ]);
 
   let path = $derived(page.url.pathname);
   let authPage = $derived(['/login', '/register', '/reset-password'].includes(path));
@@ -79,6 +84,7 @@
         auth.setAdmin(me.is_admin);
         auth.setEpisodeCache(me.episode_cache === true);
         auth.setAttention(me.attention ?? 0);
+        auth.setProviders(me.providers === true);
       }).catch((e) => {
         // Pages that swallow a 401 (the directory, when private) would otherwise show empty lists.
         if (isAuthError(e)) sessionExpired(username);
@@ -235,7 +241,7 @@
   <!-- Phone tab bar -->
   {#if auth.loggedIn}
     <nav aria-label="Main" class="md:hidden fixed inset-x-0 bottom-0 z-40 bg-panel border-t border-rule pb-[env(safe-area-inset-bottom)]">
-      <div class="grid grid-cols-4 h-14">
+      <div class="grid {nav.length > 4 ? 'grid-cols-5' : 'grid-cols-4'} h-14">
         {#each nav as item (item.href)}
           {@const active = item.match(path)}
           {@const Icon = item.icon}

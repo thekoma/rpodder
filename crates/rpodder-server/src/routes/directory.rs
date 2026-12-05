@@ -6,13 +6,16 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
+use rpodder_core::own_feeds::parse_own_feed;
 use rpodder_core::privacy::is_likely_private_url;
 use rpodder_core::repo::{EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo, TagRepo};
-use rpodder_core::types::{CutRow, PodcastCuts, SegmentKind};
-use rpodder_core::url::normalize_url;
+use rpodder_core::types::{CutRow, Podcast, PodcastCuts, SegmentKind};
+use rpodder_core::url::{normalize_url, podcast_key};
 
 use crate::middleware::auth::AuthUser;
 use crate::routes::analysis_requests::{AnalysisView, analysis_views};
+use crate::routes::helpers::require_podcast_read;
+use crate::routes::providers::podcast_provider_tag;
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -56,6 +59,18 @@ pub struct PodcastResponse {
     pub author: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// The plugin that serves the podcast, on podcast.json and on the
+    /// `podcast` of episodes.json only (docs/specs/providers-tessere.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<PodcastProvider>,
+}
+
+/// The `provider` of a podcast.json answer.
+#[derive(Debug, Serialize)]
+pub struct PodcastProvider {
+    pub id: String,
+    pub name: String,
+    pub icon_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -152,12 +167,36 @@ pub async fn search_external(
 pub struct CombinedSearchResponse {
     pub local: Vec<PodcastResponse>,
     pub external: Vec<crate::podcast_index::ExternalPodcast>,
+    /// The provider podcasts the caller can read that match, by provider
+    /// (docs/specs/provider-search.md); empty for an anonymous caller.
+    pub providers: Vec<crate::routes::providers::SearchProvider>,
 }
 
 pub async fn search_all(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
     Query(params): Query<SearchQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
+    // The caller as `analysis_caller` finds it: the user a layer set (the
+    // private directory accepts a session or Basic), otherwise the session
+    // cookie only, so a public search never pays an argon2 check.
+    let caller = match auth_user {
+        Some(Extension(AuthUser(user))) => Some(user),
+        None => crate::middleware::auth::session_user(&state, &headers).await,
+    };
+    let providers_future = async {
+        let Some(user) = caller else {
+            return Vec::new();
+        };
+        crate::routes::providers::search(&state, user.id, &params.q)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "provider search failed");
+                Vec::new()
+            })
+    };
+
     // Run local and external search in parallel
     let local_future = async {
         let podcasts = with_repo!(state, |repo| {
@@ -173,7 +212,8 @@ pub async fn search_all(
     let query = params.q.clone();
     let external_future = async move { crate::podcast_index::search(&config, &query).await };
 
-    let (local, external) = tokio::join!(local_future, external_future);
+    let (local, external, providers) =
+        tokio::join!(local_future, external_future, providers_future);
 
     // Filter out external results that already exist locally
     let local_urls: std::collections::HashSet<&str> =
@@ -183,7 +223,18 @@ pub async fn search_all(
         .filter(|e| !local_urls.contains(e.url.as_str()))
         .collect();
 
-    Ok(Json(CombinedSearchResponse { local, external }))
+    // The body depends on the caller (the providers group).
+    Ok((
+        [(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, no-store"),
+        )],
+        Json(CombinedSearchResponse {
+            local,
+            external,
+            providers,
+        }),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -231,6 +282,51 @@ async fn needs_fetch(
             .is_some()
 }
 
+/// The podcast a read by URL names, and the URL that found it.
+///
+/// The key (`podcast_key`: normalized, and canonical without a token for an
+/// own feed URL) is looked up first. The raw input is tried next, as these
+/// routes did before, for rows stored under an un-normalized URL; never for an
+/// own feed URL, whose rows are canonical. A found podcast must pass
+/// `require_podcast_read` (404 without access); an own feed URL that finds
+/// nothing is 404 at once, so it never reaches `first_read`. The returned URL
+/// is the one `needs_fetch`, `first_read` and `refresh_if_stale` get: never a
+/// feed token. The third value is the provider that serves the podcast found.
+async fn find_for_read(
+    state: &AppState,
+    headers: &HeaderMap,
+    raw: &str,
+) -> Result<(Option<Podcast>, String, Option<String>), StatusCode> {
+    let key = podcast_key(raw);
+    let own = parse_own_feed(&key).is_some();
+    let mut found = with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, &key).await)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(|p| (p, key.clone()));
+    if found.is_none() && !own && raw != key {
+        found = with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, raw).await)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map(|p| (p, raw.to_string()));
+    }
+    match found {
+        Some((podcast, url)) => {
+            let provider = require_podcast_read(state, headers, podcast.id).await?;
+            Ok((Some(podcast), url, provider))
+        }
+        None if own => Err(StatusCode::NOT_FOUND),
+        None => Ok((None, key, None)),
+    }
+}
+
+/// The podcast URL a read echoes back: the canonical URL, without a token,
+/// for an own feed URL; anything else exactly as the client sent it.
+fn echo_url(raw: &str, key: &str) -> String {
+    if parse_own_feed(key).is_some() {
+        key.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GET /api/2/data/podcast.json?url=X
 // ---------------------------------------------------------------------------
@@ -240,27 +336,28 @@ pub async fn podcast_data(
     headers: HeaderMap,
     Query(params): Query<PodcastDataQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let podcast = with_repo!(state, |repo| {
-        PodcastRepo::find_by_url(&repo, &params.url).await
-    })
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (podcast, url, provider_id) = find_for_read(&state, &headers, &params.url).await?;
 
-    let needs_fetch = needs_fetch(&state, &headers, podcast.as_ref(), &params.url).await;
+    let needs_fetch = needs_fetch(&state, &headers, podcast.as_ref(), &url).await;
 
     let podcast = if needs_fetch {
-        crate::feed_updater::first_read(state.db.clone(), &params.url).await;
-        with_repo!(state, |repo| {
-            PodcastRepo::find_by_url(&repo, &params.url).await
-        })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .or(podcast)
-        .ok_or(StatusCode::NOT_FOUND)?
+        crate::feed_updater::first_read(state.db.clone(), &url).await;
+        with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, &url).await)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .or(podcast)
+            .ok_or(StatusCode::NOT_FOUND)?
     } else {
         // Unknown and not fetched (anonymous caller).
         podcast.ok_or(StatusCode::NOT_FOUND)?
     };
 
-    Ok(Json(podcast_to_response(podcast, &params.url)))
+    // A fetch updates the same row, so the podcast keeps its provider.
+    let provider = podcast_provider_tag(&state, provider_id.as_deref()).await;
+    let echo = echo_url(&params.url, &podcast_key(&params.url));
+    Ok(Json(PodcastResponse {
+        provider,
+        ..podcast_to_response(podcast, &echo)
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -380,43 +477,31 @@ pub async fn podcast_episodes(
     headers: HeaderMap,
     Query(params): Query<PodcastEpisodesQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let podcast = with_repo!(state, |repo| {
-        PodcastRepo::find_by_url(&repo, &params.url).await
-    })
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (podcast, url, provider_id) = find_for_read(&state, &headers, &params.url).await?;
 
-    let needs_fetch = needs_fetch(&state, &headers, podcast.as_ref(), &params.url).await;
+    let needs_fetch = needs_fetch(&state, &headers, podcast.as_ref(), &url).await;
 
     let mut refreshing = false;
     let podcast = if needs_fetch {
-        crate::feed_updater::first_read(state.db.clone(), &params.url).await;
-        with_repo!(state, |repo| {
-            PodcastRepo::find_by_url(&repo, &params.url).await
-        })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .or(podcast)
-        .ok_or(StatusCode::NOT_FOUND)?
+        crate::feed_updater::first_read(state.db.clone(), &url).await;
+        with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, &url).await)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .or(podcast)
+            .ok_or(StatusCode::NOT_FOUND)?
     } else {
         let podcast = podcast.ok_or(StatusCode::NOT_FOUND)?;
         // Opening the first page re-reads a feed that hasn't been checked for
         // a while, so new episodes show up without waiting for the updater.
         if params.page.unwrap_or(0) == 0 {
             use crate::feed_updater::{PageRefresh, refresh_if_stale};
-            match refresh_if_stale(
-                state.db.clone(),
-                podcast.id,
-                &params.url,
-                podcast.last_update,
-            )
-            .await
-            {
+            match refresh_if_stale(state.db.clone(), podcast.id, &url, podcast.last_update).await {
                 PageRefresh::Fresh => podcast,
                 PageRefresh::Pending => {
                     refreshing = true;
                     podcast
                 }
                 PageRefresh::Done => with_repo!(state, |repo| {
-                    PodcastRepo::find_by_url(&repo, &params.url).await
+                    PodcastRepo::find_by_url(&repo, &url).await
                 })
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                 .unwrap_or(podcast),
@@ -497,8 +582,13 @@ pub async fn podcast_episodes(
         })
         .collect();
 
+    let provider = podcast_provider_tag(&state, provider_id.as_deref()).await;
+    let echo = echo_url(&params.url, &podcast_key(&params.url));
     Ok(Json(PodcastEpisodesResponse {
-        podcast: podcast_to_response(podcast, &params.url),
+        podcast: PodcastResponse {
+            provider,
+            ..podcast_to_response(podcast, &echo)
+        },
         refreshing,
         cut_summary,
         episodes: episode_items,
@@ -623,25 +713,17 @@ async fn episode_row(
 
 /// GET /api/2/data/episode.json?podcast=<feed url>&url=<episode url>
 ///
-/// Both URLs are tried as given first, exactly as before, and only on a miss
-/// in their normalised form (the form the feed updater stores): a trailing
-/// slash, an empty fragment or an upper-case host still finds the episode.
+/// The podcast is looked up as `find_for_read` does (its key, then the URL as
+/// given). The episode URL is tried as given first, and only on a miss in its
+/// normalised form (the form the feed updater stores): a trailing slash, an
+/// empty fragment or an upper-case host still finds the episode.
 pub async fn episode_data(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<EpisodeDataQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let found = with_repo!(state, |repo| {
-        PodcastRepo::find_by_url(&repo, &params.podcast).await
-    })
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let podcast = match found {
-        Some(podcast) => podcast,
-        None => with_repo!(state, |repo| {
-            PodcastRepo::find_by_url(&repo, &normalize_url(&params.podcast)).await
-        })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?,
-    };
+    let (podcast, _, _) = find_for_read(&state, &headers, &params.podcast).await?;
+    let podcast = podcast.ok_or(StatusCode::NOT_FOUND)?;
 
     let episode = match episode_row(&state, podcast.id, &params.url).await? {
         Some(row) => Some(row),
@@ -654,7 +736,7 @@ pub async fn episode_data(
         title,
         url,
         podcast_title: podcast.title,
-        podcast_url: params.podcast,
+        podcast_url: echo_url(&params.podcast, &podcast_key(&params.podcast)),
         description: if description.is_empty() {
             None
         } else {
@@ -965,6 +1047,7 @@ pub(crate) fn podcast_to_response(
         logo_url: p.logo_url,
         author: p.author,
         language: p.language,
+        provider: None,
     }
 }
 
