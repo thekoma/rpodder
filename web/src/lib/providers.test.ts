@@ -1,7 +1,10 @@
 // @ts-nocheck -- run by `node --test` (native type stripping); not part of the Vite bundle or svelte-check.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { configToForm, formToConfig, fieldErrors, healthText, skippedLines, timeAgo, replacedBuiltinName, resolveOutcome } from './providers.ts';
+import {
+  configToForm, formToConfig, fieldErrors, healthText, skippedLines, timeAgo, replacedBuiltinName, resolveOutcome,
+  drawerTags, highlight, moreCount, monogram, footerText, appendPage, markSubscribed, matchSummary,
+} from './providers.ts';
 
 const field = (key, kind, extra = {}) => ({ key, label: key, kind, required: false, help: null, default: null, options: [], ...extra });
 
@@ -163,4 +166,79 @@ test('resolveOutcome: every other answer is a message and nothing is subscribed'
   assert.equal(message(404), "Couldn't add the address, try again.");
   assert.equal(message(503), "Couldn't add the address, try again.");
   assert.equal(message(500, 'internal'), "Couldn't add the address, try again.");
+});
+
+// --- /providers cards ---
+
+const joined = parts => parts.map(p => p.text).join('');
+
+test('drawerTags opens a drawer where the letter changes, the first row against prevLetter', () => {
+  const rows = [{ letter: 'A' }, { letter: 'A' }, { letter: 'B' }];
+  assert.deepEqual(drawerTags(rows, null), [true, false, true]);
+  assert.deepEqual(drawerTags(rows, 'A'), [false, false, true]);
+  assert.deepEqual(drawerTags([], 'A'), []);
+});
+
+test('highlight leaves the text plain without a match or a query', () => {
+  assert.deepEqual(highlight('The Daily', 'zzz'), [{ text: 'The Daily', hit: false }]);
+  assert.deepEqual(highlight('The Daily', ''), [{ text: 'The Daily', hit: false }]);
+});
+
+test('highlight marks the first match ignoring case, and the parts join back', () => {
+  assert.deepEqual(highlight('The Daily', 'daily'), [{ text: 'The ', hit: false }, { text: 'Daily', hit: true }]);
+  const parts = highlight('TieniMi Cortina', 'tienimi');
+  assert.deepEqual(parts[0], { text: 'TieniMi', hit: true });
+  assert.equal(joined(parts), 'TieniMi Cortina');
+  assert.equal(joined(highlight('a b a', 'b')), 'a b a');
+});
+
+test('highlight gives one plain part when lowercasing changes the length', () => {
+  assert.deepEqual(highlight('İstanbul', 'ist'), [{ text: 'İstanbul', hit: false }]);
+});
+
+test('moreCount never goes below zero', () => {
+  assert.equal(moreCount(81, 7), 74);
+  assert.equal(moreCount(81, 3), 78);
+  assert.equal(moreCount(2, 7), 0);
+});
+
+test('monogram is the filing letter of the name', () => {
+  assert.equal(monogram('YouTube'), 'Y');
+  assert.equal(monogram('il post'), 'I');
+  assert.equal(monogram('ytdlp-2'), 'Y');
+  assert.equal(monogram('9 to 5'), '#');
+});
+
+test('footerText counts from the start, or names the range after a letter', () => {
+  assert.equal(footerText(0, 20, 81), '20 of 81');
+  assert.equal(footerText(0, 40, 81), '40 of 81');
+  assert.equal(footerText(0, 81, 81), '81 of 81');
+  assert.equal(footerText(40, 20, 81), '41–60 of 81');
+  assert.equal(footerText(60, 21, 81), '61–81 of 81');
+});
+
+test('appendPage drops rows already listed', () => {
+  const rows = [{ url: 'a' }, { url: 'b' }];
+  assert.deepEqual(appendPage(rows, [{ url: 'b' }, { url: 'c' }]), [{ url: 'a' }, { url: 'b' }, { url: 'c' }]);
+  assert.deepEqual(rows, [{ url: 'a' }, { url: 'b' }]);
+});
+
+test('markSubscribed returns a new array and leaves the input alone', () => {
+  const rows = [{ url: 'a', subscribed: false }, { url: 'b', subscribed: false }];
+  const out = markSubscribed(rows, 'b');
+  assert.deepEqual(out, [{ url: 'a', subscribed: false }, { url: 'b', subscribed: true }]);
+  assert.equal(rows[1].subscribed, false);
+  assert.notEqual(out, rows);
+  assert.deepEqual(markSubscribed([], 'a'), []);
+  assert.deepEqual(markSubscribed(rows, 'zzz'), rows);
+});
+
+test('matchSummary waits for every shown card, then sums', () => {
+  assert.equal(matchSummary('', ['a'], { a: 3 }), null);
+  assert.equal(matchSummary('x', ['a', 'b'], { a: 3, b: 'pending' }), null);
+  assert.equal(matchSummary('x', ['a', 'b'], { a: 3 }), null);
+  assert.equal(matchSummary('tienimi', ['a', 'b'], { a: 4, b: 0 }), '4 podcasts match “tienimi”');
+  assert.equal(matchSummary('x', ['a'], { a: 1 }), '1 podcast matches “x”');
+  assert.equal(matchSummary('x', ['a', 'b'], { a: 2, b: 'failed' }), '2 podcasts match “x”');
+  assert.equal(matchSummary('x', ['a'], { a: 2, gone: 'pending' }), '2 podcasts match “x”');
 });

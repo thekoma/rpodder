@@ -15,6 +15,7 @@ use rpodder_core::url::{normalize_url, podcast_key};
 use crate::middleware::auth::AuthUser;
 use crate::routes::analysis_requests::{AnalysisView, analysis_views};
 use crate::routes::helpers::require_podcast_read;
+use crate::routes::providers::podcast_provider_tag;
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -58,6 +59,18 @@ pub struct PodcastResponse {
     pub author: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// The plugin that serves the podcast, on podcast.json and on the
+    /// `podcast` of episodes.json only (docs/specs/providers-tessere.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<PodcastProvider>,
+}
+
+/// The `provider` of a podcast.json answer.
+#[derive(Debug, Serialize)]
+pub struct PodcastProvider {
+    pub id: String,
+    pub name: String,
+    pub icon_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -278,12 +291,12 @@ async fn needs_fetch(
 /// `require_podcast_read` (404 without access); an own feed URL that finds
 /// nothing is 404 at once, so it never reaches `first_read`. The returned URL
 /// is the one `needs_fetch`, `first_read` and `refresh_if_stale` get: never a
-/// feed token.
+/// feed token. The third value is the provider that serves the podcast found.
 async fn find_for_read(
     state: &AppState,
     headers: &HeaderMap,
     raw: &str,
-) -> Result<(Option<Podcast>, String), StatusCode> {
+) -> Result<(Option<Podcast>, String, Option<String>), StatusCode> {
     let key = podcast_key(raw);
     let own = parse_own_feed(&key).is_some();
     let mut found = with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, &key).await)
@@ -296,11 +309,11 @@ async fn find_for_read(
     }
     match found {
         Some((podcast, url)) => {
-            require_podcast_read(state, headers, podcast.id).await?;
-            Ok((Some(podcast), url))
+            let provider = require_podcast_read(state, headers, podcast.id).await?;
+            Ok((Some(podcast), url, provider))
         }
         None if own => Err(StatusCode::NOT_FOUND),
-        None => Ok((None, key)),
+        None => Ok((None, key, None)),
     }
 }
 
@@ -323,7 +336,7 @@ pub async fn podcast_data(
     headers: HeaderMap,
     Query(params): Query<PodcastDataQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let (podcast, url) = find_for_read(&state, &headers, &params.url).await?;
+    let (podcast, url, provider_id) = find_for_read(&state, &headers, &params.url).await?;
 
     let needs_fetch = needs_fetch(&state, &headers, podcast.as_ref(), &url).await;
 
@@ -338,8 +351,13 @@ pub async fn podcast_data(
         podcast.ok_or(StatusCode::NOT_FOUND)?
     };
 
+    // A fetch updates the same row, so the podcast keeps its provider.
+    let provider = podcast_provider_tag(&state, provider_id.as_deref()).await;
     let echo = echo_url(&params.url, &podcast_key(&params.url));
-    Ok(Json(podcast_to_response(podcast, &echo)))
+    Ok(Json(PodcastResponse {
+        provider,
+        ..podcast_to_response(podcast, &echo)
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -459,7 +477,7 @@ pub async fn podcast_episodes(
     headers: HeaderMap,
     Query(params): Query<PodcastEpisodesQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let (podcast, url) = find_for_read(&state, &headers, &params.url).await?;
+    let (podcast, url, provider_id) = find_for_read(&state, &headers, &params.url).await?;
 
     let needs_fetch = needs_fetch(&state, &headers, podcast.as_ref(), &url).await;
 
@@ -564,9 +582,13 @@ pub async fn podcast_episodes(
         })
         .collect();
 
+    let provider = podcast_provider_tag(&state, provider_id.as_deref()).await;
     let echo = echo_url(&params.url, &podcast_key(&params.url));
     Ok(Json(PodcastEpisodesResponse {
-        podcast: podcast_to_response(podcast, &echo),
+        podcast: PodcastResponse {
+            provider,
+            ..podcast_to_response(podcast, &echo)
+        },
         refreshing,
         cut_summary,
         episodes: episode_items,
@@ -700,7 +722,7 @@ pub async fn episode_data(
     headers: HeaderMap,
     Query(params): Query<EpisodeDataQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let (podcast, _) = find_for_read(&state, &headers, &params.podcast).await?;
+    let (podcast, _, _) = find_for_read(&state, &headers, &params.podcast).await?;
     let podcast = podcast.ok_or(StatusCode::NOT_FOUND)?;
 
     let episode = match episode_row(&state, podcast.id, &params.url).await? {
@@ -1025,6 +1047,7 @@ pub(crate) fn podcast_to_response(
         logo_url: p.logo_url,
         author: p.author,
         language: p.language,
+        provider: None,
     }
 }
 

@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json,
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Query, State},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
@@ -18,17 +18,21 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use rpodder_core::error::AppError;
+use rpodder_core::own_feeds::FeedBase;
 use rpodder_core::repo::{
     InstanceSettingsRepo, PodcastRepo, ProviderRepo, SubscriptionRepo, UserRepo,
 };
 use rpodder_core::types::{Podcast, ProviderAccess, ProviderRow, ProviderSettings};
 use rpodder_provider_sdk::{ConfigField, FieldKind, ProcessStatus, validate_value};
 
+use crate::filing::{catalog_key, file_letter};
 use crate::middleware::auth::AuthUser;
 use crate::providers::config::{effective_config, missing_required, parse_stored};
+use crate::providers::icon::icon_url;
 use crate::providers::install::{self, GITHUB_TOKEN_KEY, InstallError};
 use crate::providers::{Entry, Origin, RegisterError, file_name, sync};
 use crate::routes::auth::generate_token;
+use crate::routes::directory::PodcastProvider;
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -52,11 +56,30 @@ fn internal(e: AppError) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
+/// Covers on a closed card's strip.
+const STRIP_MAX: usize = 7;
+/// Rows of a catalogue page, by default and at most.
+const PAGE_DEFAULT: u32 = 20;
+const PAGE_MAX: u32 = 100;
+/// A longer catalogue filter is cut to this many chars.
+const QUERY_MAX_CHARS: usize = 200;
+
+/// One card of the providers page (docs/specs/providers-tessere.md, route 1).
 #[derive(Debug, Serialize)]
 pub struct MyProvider {
     pub id: String,
     pub name: String,
-    pub podcasts: Vec<MyProviderPodcast>,
+    /// `/api/2/me/providers/{id}/icon?v=…`; null when the plugin has no usable
+    /// icon or is not registered.
+    pub icon_url: Option<String>,
+    /// The card offers "Add from {name}": resolve can work for this plugin.
+    pub adds_pages: bool,
+    pub total: usize,
+    /// Every podcast of the catalogue the user subscribes to, in catalogue
+    /// order.
+    pub followed: Vec<MyProviderPodcast>,
+    /// The covers of the first catalogue entries that have one.
+    pub strip: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,14 +90,15 @@ pub struct MyProviderPodcast {
     pub feed_url: String,
     pub title: String,
     pub description: String,
+    pub author: Option<String>,
     pub logo_url: Option<String>,
     /// The user subscribes to this podcast on some device, whatever URL the
     /// subscription was made with.
     pub subscribed: bool,
 }
 
-/// GET /api/2/me/providers — the provider podcasts the user can read, by
-/// provider, each sorted by title. Empty while provider feeds are off (no
+/// GET /api/2/me/providers — one card per provider the user can read, in
+/// provider id order. Empty while provider feeds are off (no
 /// `RPODDER_BASE_URL`).
 pub async fn my_providers(
     State(state): State<AppState>,
@@ -85,27 +109,232 @@ pub async fn my_providers(
     if providers.is_empty() {
         return Ok(Json(Vec::new()));
     }
-    let token = user_feed_token(&state, user_id).await?;
-    let out = providers
-        .into_iter()
-        .map(|provider| MyProvider {
+    let token = user_feed_token(&state, user_id).await.map_err(internal)?;
+    let cache_on = state.cache_on().is_some();
+    let mut out = Vec::with_capacity(providers.len());
+    for provider in providers {
+        let entry = state.providers.entry(&provider.id).await;
+        let icon_url = entry
+            .as_ref()
+            .and_then(|e| e.icon.as_ref())
+            .map(|icon| icon_url(&provider.id, icon));
+        // The conditions under which resolve can work for this plugin
+        // (providers/resolve.rs).
+        let adds_pages = entry
+            .as_ref()
+            .is_some_and(|e| !e.describe.sources.is_empty() && (cache_on || !e.describe.media));
+        let strip = provider
+            .podcasts
+            .iter()
+            .filter_map(|e| e.podcast.logo_url.clone())
+            .take(STRIP_MAX)
+            .collect();
+        let total = provider.podcasts.len();
+        let followed = provider
+            .podcasts
+            .into_iter()
+            .filter(|e| e.subscribed)
+            .map(|entry| MyProviderPodcast {
+                feed_url: format!("{}?token={token}", entry.url),
+                url: entry.url,
+                title: entry.podcast.title,
+                description: entry.podcast.description,
+                author: entry.podcast.author,
+                logo_url: entry.podcast.logo_url,
+                subscribed: true,
+            })
+            .collect();
+        out.push(MyProvider {
             id: provider.id,
             name: provider.name,
-            podcasts: provider
-                .podcasts
-                .into_iter()
-                .map(|entry| MyProviderPodcast {
-                    feed_url: format!("{}?token={token}", entry.url),
-                    url: entry.url,
-                    title: entry.podcast.title,
-                    description: entry.podcast.description,
-                    logo_url: entry.podcast.logo_url,
-                    subscribed: entry.subscribed,
-                })
-                .collect(),
+            icon_url,
+            adds_pages,
+            total,
+            followed,
+            strip,
+        });
+    }
+    Ok(Json(out))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PageQuery {
+    pub offset: Option<u32>,
+    pub limit: Option<u32>,
+    pub q: Option<String>,
+}
+
+/// One page of a provider's catalogue (route 2).
+#[derive(Debug, Serialize)]
+pub struct ProviderPodcastsPage {
+    /// Podcasts in the catalogue.
+    pub total: usize,
+    /// Podcasts that match `q` (all of them without it).
+    pub matched: usize,
+    pub offset: u32,
+    pub limit: u32,
+    pub podcasts: Vec<CatalogRow>,
+    /// Where each letter starts in the matched list.
+    pub letters: Vec<LetterOffset>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CatalogRow {
+    pub url: String,
+    pub feed_url: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub logo_url: Option<String>,
+    pub subscribed: bool,
+    pub letter: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LetterOffset {
+    pub letter: String,
+    pub offset: usize,
+}
+
+/// GET /api/2/me/providers/{id}/podcasts?offset=&limit=&q= — a page of one
+/// provider's catalogue in catalogue order, filtered by `q` on the title or
+/// the author. 404 while provider feeds are off and for a provider the user
+/// cannot read, with the same body as an unknown id.
+pub async fn provider_podcasts(
+    State(state): State<AppState>,
+    Extension(auth_user): Extension<AuthUser>,
+    Path(id): Path<String>,
+    Query(page): Query<PageQuery>,
+) -> Result<Json<ProviderPodcastsPage>, ApiError> {
+    let user_id = auth_user.0.id;
+    let Some(feed_base) = state.feed_base.as_ref() else {
+        return Err(ApiError::not_found());
+    };
+    let allowed = with_repo!(state, |repo| ProviderRepo::user_can_access(
+        &repo, &id, user_id
+    )
+    .await)?;
+    if !allowed {
+        return Err(ApiError::not_found());
+    }
+    let subscribed = subscribed_podcasts(&state, user_id).await?;
+    let catalog = catalog_one(&state, feed_base, id, &subscribed).await?;
+    let token = user_feed_token(&state, user_id).await?;
+
+    let offset = page.offset.unwrap_or(0);
+    let limit = page.limit.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_MAX);
+    let needle: String = page
+        .q
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(QUERY_MAX_CHARS)
+        .collect::<String>()
+        .to_lowercase();
+    let total = catalog.podcasts.len();
+    let matched: Vec<CatalogEntry> = catalog
+        .podcasts
+        .into_iter()
+        .filter(|entry| needle.is_empty() || matches_query(entry, &needle))
+        .collect();
+    let row_letters: Vec<String> = matched
+        .iter()
+        .map(|e| file_letter(&e.podcast.title))
+        .collect();
+    let mut letters: Vec<LetterOffset> = Vec::new();
+    for (i, letter) in row_letters.iter().enumerate() {
+        if letters.last().is_none_or(|l| &l.letter != letter) {
+            letters.push(LetterOffset {
+                letter: letter.clone(),
+                offset: i,
+            });
+        }
+    }
+    let matched_count = matched.len();
+    let podcasts = matched
+        .into_iter()
+        .zip(row_letters)
+        .skip(offset as usize)
+        .take(limit as usize)
+        .map(|(entry, letter)| CatalogRow {
+            feed_url: format!("{}?token={token}", entry.url),
+            url: entry.url,
+            title: entry.podcast.title,
+            author: entry.podcast.author,
+            logo_url: entry.podcast.logo_url,
+            subscribed: entry.subscribed,
+            letter,
         })
         .collect();
-    Ok(Json(out))
+    Ok(Json(ProviderPodcastsPage {
+        total,
+        matched: matched_count,
+        offset,
+        limit,
+        podcasts,
+        letters,
+    }))
+}
+
+/// GET /api/2/me/providers/{id}/icon — the plugin's icon, for a user who can
+/// read the provider. The page asks with `?v=`, which changes with the bytes,
+/// so the answer is cached for good. 404 with an empty body when the user has
+/// no access, the plugin is not registered or it has no usable icon.
+pub async fn provider_icon(
+    State(state): State<AppState>,
+    Extension(auth_user): Extension<AuthUser>,
+    Path(id): Path<String>,
+) -> Response {
+    let allowed = with_repo!(state, |repo| ProviderRepo::user_can_access(
+        &repo,
+        &id,
+        auth_user.0.id
+    )
+    .await);
+    match allowed {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return internal(e).into_response(),
+    }
+    let Some(entry) = state.providers.entry(&id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(icon) = entry.icon.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, icon.content_type),
+            (
+                header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        icon.bytes.clone(),
+    )
+        .into_response()
+}
+
+/// The `provider` object of podcast.json for a podcast that `provider_id`
+/// serves: name and icon from the registry, or the id as the name when the
+/// plugin is not registered. Reads only the registry.
+pub(crate) async fn podcast_provider_tag(
+    state: &AppState,
+    provider_id: Option<&str>,
+) -> Option<PodcastProvider> {
+    let id = provider_id?;
+    let entry = state.providers.entry(id).await;
+    Some(PodcastProvider {
+        id: id.to_owned(),
+        name: entry
+            .as_ref()
+            .map_or_else(|| id.to_owned(), |e| e.describe.name.clone()),
+        icon_url: entry
+            .as_ref()
+            .and_then(|e| e.icon.as_ref())
+            .map(|icon| icon_url(id, icon)),
+    })
 }
 
 /// A provider podcast the user can read, with its canonical feed URL.
@@ -123,9 +352,9 @@ pub(crate) struct Catalog {
 }
 
 /// The provider podcasts `user_id` can read, by provider (every accessible
-/// provider, even one without podcasts), each sorted by lowercase title.
-/// Empty when provider feeds are off. Never reads or creates the user's feed
-/// token, so a search can call it.
+/// provider, which has at least one podcast), each in catalogue order
+/// (`crate::filing`). Empty when provider feeds are off. Never reads or
+/// creates the user's feed token, so a search can call it.
 pub(crate) async fn catalog(state: &AppState, user_id: Uuid) -> Result<Vec<Catalog>, AppError> {
     let Some(feed_base) = state.feed_base.as_ref() else {
         return Ok(Vec::new());
@@ -137,54 +366,75 @@ pub(crate) async fn catalog(state: &AppState, user_id: Uuid) -> Result<Vec<Catal
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let subscribed: HashSet<Uuid> = with_repo!(state, |repo| SubscriptionRepo::list_for_user(
+    let subscribed = subscribed_podcasts(state, user_id).await?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        out.push(catalog_one(state, feed_base, id, &subscribed).await?);
+    }
+    Ok(out)
+}
+
+/// The ids of the podcasts the user subscribes to on any device.
+async fn subscribed_podcasts(state: &AppState, user_id: Uuid) -> Result<HashSet<Uuid>, AppError> {
+    Ok(with_repo!(state, |repo| SubscriptionRepo::list_for_user(
         &repo, user_id
     )
     .await)?
     .into_iter()
     .map(|s| s.podcast_id)
-    .collect();
+    .collect())
+}
 
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        let name = match state.providers.entry(&id).await {
-            Some(entry) => entry.describe.name.clone(),
-            None => id.clone(),
-        };
-        let rows = with_repo!(state, |repo| ProviderRepo::provider_podcasts(&repo, &id)
-            .await)?;
-        let podcast_ids: Vec<Uuid> = rows.iter().map(|r| r.podcast_id).collect();
-        let mut podcasts: HashMap<Uuid, Podcast> =
-            with_repo!(state, |repo| PodcastRepo::find_by_ids(&repo, &podcast_ids)
-                .await)?
-            .into_iter()
-            .map(|p| (p.id, p))
-            .collect();
-        let mut list: Vec<CatalogEntry> = rows
-            .iter()
-            .filter_map(|row| {
-                let podcast = podcasts.remove(&row.podcast_id)?;
-                Some(CatalogEntry {
-                    url: feed_base.feed_url(&id, &row.external_id),
-                    subscribed: subscribed.contains(&podcast.id),
-                    podcast,
-                })
+/// One provider's podcasts that exist (its `provider_podcasts` rows, then one
+/// `find_by_ids`), sorted by title in catalogue order, ties by canonical url.
+/// `name` is the registered `describe.name`, or `id` when the plugin is not
+/// registered.
+async fn catalog_one(
+    state: &AppState,
+    feed_base: &FeedBase,
+    id: String,
+    subscribed: &HashSet<Uuid>,
+) -> Result<Catalog, AppError> {
+    let name = match state.providers.entry(&id).await {
+        Some(entry) => entry.describe.name.clone(),
+        None => id.clone(),
+    };
+    let rows = with_repo!(state, |repo| ProviderRepo::provider_podcasts(&repo, &id)
+        .await)?;
+    let podcast_ids: Vec<Uuid> = rows.iter().map(|r| r.podcast_id).collect();
+    let mut podcasts: HashMap<Uuid, Podcast> =
+        with_repo!(state, |repo| PodcastRepo::find_by_ids(&repo, &podcast_ids)
+            .await)?
+        .into_iter()
+        .map(|p| (p.id, p))
+        .collect();
+    let mut list: Vec<CatalogEntry> = rows
+        .iter()
+        .filter_map(|row| {
+            let podcast = podcasts.remove(&row.podcast_id)?;
+            Some(CatalogEntry {
+                url: feed_base.feed_url(&id, &row.external_id),
+                subscribed: subscribed.contains(&podcast.id),
+                podcast,
             })
-            .collect();
-        list.sort_by(|a, b| {
-            a.podcast
-                .title
-                .to_lowercase()
-                .cmp(&b.podcast.title.to_lowercase())
-                .then_with(|| a.podcast.title.cmp(&b.podcast.title))
-        });
-        out.push(Catalog {
-            id,
-            name,
-            podcasts: list,
-        });
-    }
-    Ok(out)
+        })
+        .collect();
+    list.sort_by_cached_key(|e| (catalog_key(&e.podcast.title), e.url.clone()));
+    Ok(Catalog {
+        id,
+        name,
+        podcasts: list,
+    })
+}
+
+/// Whether the title or the author contains `needle`, which is lowercase.
+fn matches_query(entry: &CatalogEntry, needle: &str) -> bool {
+    entry.podcast.title.to_lowercase().contains(needle)
+        || entry
+            .podcast
+            .author
+            .as_deref()
+            .is_some_and(|a| a.to_lowercase().contains(needle))
 }
 
 /// Most matches a search lists per provider.
@@ -209,7 +459,7 @@ pub struct SearchProviderPodcast {
 }
 
 /// The provider podcasts `user_id` can read whose title or author contains
-/// `query` (case-insensitive), at most 20 per provider in title order; a
+/// `query` (case-insensitive), at most 20 per provider in catalogue order; a
 /// provider without a match is left out (docs/specs/provider-search.md).
 pub(crate) async fn search(
     state: &AppState,
@@ -220,14 +470,6 @@ pub(crate) async fn search(
     if needle.is_empty() {
         return Ok(Vec::new());
     }
-    let matches = |entry: &CatalogEntry| {
-        entry.podcast.title.to_lowercase().contains(&needle)
-            || entry
-                .podcast
-                .author
-                .as_deref()
-                .is_some_and(|a| a.to_lowercase().contains(&needle))
-    };
     Ok(catalog(state, user_id)
         .await?
         .into_iter()
@@ -235,7 +477,7 @@ pub(crate) async fn search(
             let podcasts: Vec<SearchProviderPodcast> = provider
                 .podcasts
                 .into_iter()
-                .filter(|entry| matches(entry))
+                .filter(|entry| matches_query(entry, &needle))
                 .take(SEARCH_MATCHES_PER_PROVIDER)
                 .map(|entry| SearchProviderPodcast {
                     url: entry.url,
@@ -276,12 +518,11 @@ pub async fn rotate_feed_token(
 }
 
 /// The user's feed token, created on first use.
-async fn user_feed_token(state: &AppState, user_id: Uuid) -> Result<String, StatusCode> {
+async fn user_feed_token(state: &AppState, user_id: Uuid) -> Result<String, AppError> {
     let candidate = generate_token();
     with_repo!(state, |repo| {
         ProviderRepo::feed_token(&repo, user_id, &candidate, Utc::now()).await
     })
-    .map_err(internal)
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,9 +584,12 @@ pub async fn resolve_url(
 }
 
 /// Whether the user can read at least one provider that has podcasts (the
-/// `providers` flag of `GET /api/2/me`). False on a database error, which is
-/// logged.
+/// `providers` flag of `GET /api/2/me`). False while provider feeds are off,
+/// since the page would be empty, and on a database error, which is logged.
 pub async fn has_providers(state: &AppState, user_id: Uuid) -> bool {
+    if state.feed_base.is_none() {
+        return false;
+    }
     match with_repo!(state, |repo| ProviderRepo::accessible_providers(
         &repo, user_id
     )

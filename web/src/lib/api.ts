@@ -4,6 +4,11 @@ import { resolveOutcome, type ResolveBody, type ResolveOutcome } from './provide
 
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
+/** A path of this API as the browser loads it, for `<img src>` and the like. */
+export function apiUrl(path: string): string {
+  return `${API_BASE}${path}`;
+}
+
 async function request(path: string, options: RequestInit = {}): Promise<Response> {
   const resp = await fetch(`${API_BASE}${path}`, {
     credentials: 'include',
@@ -90,6 +95,16 @@ export interface PodcastInfo {
   logo_url?: string;
   author?: string;
   language?: string;
+  /** Set when a provider plugin publishes the podcast and the caller can read it. */
+  provider?: PodcastProvider;
+}
+
+/** The plugin behind a provider podcast, as podcast.json and episodes.json name it. */
+export interface PodcastProvider {
+  id: string;
+  name: string;
+  /** `/api/2/me/providers/{id}/icon?v=…`, or null for the monogram. */
+  icon_url: string | null;
 }
 
 export async function getPodcastInfo(url: string): Promise<PodcastInfo | null> {
@@ -1297,15 +1312,47 @@ export interface MyProviderPodcast {
   /** `url` with the user's token, for podcast apps. */
   feed_url: string;
   title: string;
-  description: string | null;
+  description: string;
+  author: string | null;
   logo_url: string | null;
   subscribed: boolean;
 }
 
+/** One card of /providers: a provider the user can read and its catalogue's summary. */
 export interface MyProvider {
   id: string;
   name: string;
-  podcasts: MyProviderPodcast[];
+  icon_url: string | null;
+  /** The card offers "Add from {name}". */
+  adds_pages: boolean;
+  total: number;
+  /** Every podcast of the catalogue the user subscribes to, in catalogue order. */
+  followed: MyProviderPodcast[];
+  /** Up to 7 cover URLs from the start of the catalogue. */
+  strip: string[];
+}
+
+export interface ProviderCatalogRow {
+  url: string;
+  feed_url: string;
+  title: string;
+  author: string | null;
+  logo_url: string | null;
+  subscribed: boolean;
+  /** The drawer the row is filed under: "#" or A-Z. */
+  letter: string;
+}
+
+/** A page of one provider's catalogue, in catalogue order. */
+export interface ProviderCatalogPage {
+  total: number;
+  /** Podcasts that match `q` (all of them without it). */
+  matched: number;
+  offset: number;
+  limit: number;
+  podcasts: ProviderCatalogRow[];
+  /** Where each letter starts in the matched list. */
+  letters: { letter: string; offset: number }[];
 }
 
 const providerPath = (id: string) => `/api/admin/providers/${enc(id)}`;
@@ -1345,6 +1392,18 @@ export async function putGithubToken(token: string | null): Promise<void> {
 
 export async function getMyProviders(): Promise<MyProvider[]> {
   return strictJson<MyProvider[]>('/api/2/me/providers');
+}
+
+export async function getProviderPodcasts(
+  id: string,
+  p: { offset?: number; limit?: number; q?: string },
+): Promise<ProviderCatalogPage> {
+  const params = new URLSearchParams();
+  if (p.offset) params.set('offset', String(p.offset));
+  if (p.limit) params.set('limit', String(p.limit));
+  if (p.q) params.set('q', p.q);
+  const query = params.toString();
+  return strictJson<ProviderCatalogPage>(`/api/2/me/providers/${enc(id)}/podcasts${query ? `?${query}` : ''}`);
 }
 
 /**

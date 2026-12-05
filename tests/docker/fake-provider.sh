@@ -6,7 +6,7 @@ while IFS= read -r line; do
   podcast=$(printf '%s' "$line" | sed -n 's/.*"podcast":"\([^"]*\)".*/\1/p')
   [ -z "$id" ] && continue
   case "$method" in
-    describe) result='{"id":"fake-sh","name":"Fake (sh)","version":"1.0.0","contract":1,"config_version":1,"config":[{"key":"token","label":"Token","kind":"secret","required":true}]}' ;;
+    describe) result='{"id":"fake-sh","name":"Fake (sh)","version":"1.0.0","contract":1,"config_version":1,"icon":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==","config":[{"key":"token","label":"Token","kind":"secret","required":true}]}' ;;
     check) result='{}' ;;
     podcasts) result='[{"id":"s1","title":"Shell One"},{"id":"s2","title":"Shell Two"}]' ;;
     episodes) result="[{\"id\":\"${podcast}-e2\",\"title\":\"Episode 2\",\"released\":\"2026-01-02T06:00:00Z\",\"media\":\"http://mock-rss:8888/media/tone-${podcast}-e2.wav\"},{\"id\":\"${podcast}-e1\",\"title\":\"Episode 1\",\"released\":\"2026-01-01T06:00:00Z\",\"media\":\"http://mock-rss:8888/media/tone-${podcast}-e1.wav\"}]" ;;

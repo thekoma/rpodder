@@ -73,11 +73,15 @@ assert_json "providers: the action keeps its podcast URL" "$body" \
   "[.actions[] | select(.episode == \"${PROV_STUB_EPISODE}\") | .podcast] | first" "$PROV_PRIVATE_FEED"
 
 # --- 4. The user's feeds: tokened link, canonical URL, another user ---
+PROV_MINE=".[] | select(.id == \"${PROV_ID}\")"
 mine=$(http_body "${RPODDER_URL}/api/2/me/providers" -u "$AUTH_HEADER")
-assert_json "providers: my providers list both podcasts" "$mine" \
-  "[.[] | select(.id == \"${PROV_ID}\") | .podcasts[]] | length" "2"
-FEED=$(echo "$mine" | jq -r ".[] | select(.id == \"${PROV_ID}\") | .podcasts[] | select(.title == \"Shell One\") | .feed_url")
-CANON=$(echo "$mine" | jq -r ".[] | select(.id == \"${PROV_ID}\") | .podcasts[] | select(.title == \"Shell One\") | .url")
+assert_json "providers: my card counts both podcasts" "$mine" "$PROV_MINE | .total" "2"
+assert_json "providers: my card follows nothing yet" "$mine" "$PROV_MINE | .followed | length" "0"
+assert_json "providers: my card has the plugin's icon" "$mine" \
+  "$PROV_MINE | .icon_url | startswith(\"/api/2/me/providers/${PROV_ID}/icon?v=\")" "true"
+page=$(http_body "${RPODDER_URL}/api/2/me/providers/${PROV_ID}/podcasts?q=Shell%20One" -u "$AUTH_HEADER")
+FEED=$(echo "$page" | jq -r '.podcasts[0].feed_url')
+CANON=$(echo "$page" | jq -r '.podcasts[0].url')
 case "$FEED" in
   "${CANON}?token="*) pass "providers: the feed link is the canonical URL with a token" ;;
   *) fail "providers: the feed link is the canonical URL with a token" "feed_url '${FEED}', url '${CANON}'" ;;
@@ -107,6 +111,10 @@ fi
 status=$(http_post_status "${RPODDER_URL}/api/2/subscriptions/${RPODDER_USER}/${PROV_DEVICE}.json" \
   -u "$AUTH_HEADER" -d "{\"add\":[\"${FEED}\"],\"remove\":[]}")
 assert_status "providers: subscribe with the tokened link" "200" "$status"
+mine=$(http_body "${RPODDER_URL}/api/2/me/providers" -u "$AUTH_HEADER")
+assert_json "providers: my card follows the podcast" "$mine" "$PROV_MINE | .followed | length" "1"
+assert_json "providers: the followed row has the tokened link" "$mine" \
+  "$PROV_MINE | .followed[0].feed_url" "$FEED"
 body=$(http_body "${RPODDER_URL}/api/2/subscriptions/${RPODDER_USER}/${PROV_DEVICE}.json?since=0" -u "$AUTH_HEADER")
 assert_json "providers: changes return the tokened link" "$body" \
   "[.add[] | select(. == \"${FEED}\")] | length" "1"
@@ -152,3 +160,32 @@ status=${resp##*$'\n'}
 body=${resp%$'\n'*}
 assert_status "providers: single feed update of an own feed is 200" "200" "$status"
 assert_json "providers: single feed update skips an own feed" "$body" '.status' "skipped"
+
+# --- 8. Catalogue pages and the icon (docs/specs/providers-tessere.md) ---
+PROV_PAGES="${RPODDER_URL}/api/2/me/providers/${PROV_ID}/podcasts"
+PROV_ICON="${RPODDER_URL}/api/2/me/providers/${PROV_ID}/icon"
+page=$(http_body "${PROV_PAGES}?limit=1" -u "$AUTH_HEADER")
+assert_json "providers: a page of one has one row" "$page" '.podcasts | length' "1"
+assert_json "providers: an unfiltered page matches both podcasts" "$page" '.matched' "2"
+assert_json "providers: a page carries the catalogue total" "$page" '.total' "2"
+page=$(http_body "${PROV_PAGES}?q=Shell%20One" -u "$AUTH_HEADER")
+assert_json "providers: the filter matches one title" "$page" '.matched' "1"
+page=$(http_body "${PROV_PAGES}?q=zzz" -u "$AUTH_HEADER")
+assert_json "providers: a filter with no match matches nothing" "$page" '.matched' "0"
+
+icon=$(curl -s -o /dev/null -w '%{http_code} %{content_type}' -u "$AUTH_HEADER" "$PROV_ICON" 2>/dev/null)
+assert_status "providers: the icon is served" "200" "${icon%% *}"
+if [ "${icon#* }" = "image/png" ]; then pass "providers: the icon is a PNG"
+else fail "providers: the icon is a PNG" "content-type '${icon#* }'"; fi
+assert_status "providers: the icon ignores its version" "200" \
+  "$(http_status -u "$AUTH_HEADER" "${PROV_ICON}?v=anything")"
+assert_status "providers: a user without access gets no catalogue page" "404" \
+  "$(http_status -u "$PROV_B_AUTH" "$PROV_PAGES")"
+assert_status "providers: a user without access gets no icon" "404" \
+  "$(http_status -u "$PROV_B_AUTH" "$PROV_ICON")"
+
+body=$(http_body "${RPODDER_URL}/api/2/data/podcast.json?url=$(prov_enc "$FEED")" -u "$AUTH_HEADER")
+assert_json "providers: podcast.json with the tokened link names its provider" "$body" \
+  '.provider.id' "$PROV_ID"
+assert_status "providers: podcast.json with the tokened link needs credentials" "404" \
+  "$(http_status "${RPODDER_URL}/api/2/data/podcast.json?url=$(prov_enc "$FEED")")"

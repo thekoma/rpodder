@@ -23,6 +23,7 @@ use rpodder_db::Db;
 use rpodder_provider_sdk::{Describe, ProcessProvider, Provider, SpawnOptions, validate_describe};
 
 use crate::config::AppConfig;
+use icon::ProviderIcon;
 
 /// `with_repo!(db, |repo| body)`: run `body` with the repo of `db` (a `&Db`).
 macro_rules! with_repo {
@@ -42,6 +43,7 @@ macro_rules! with_repo {
 
 pub mod config;
 pub mod feed;
+pub mod icon;
 pub mod install;
 pub mod media;
 pub(crate) mod plugin_call;
@@ -79,6 +81,8 @@ pub struct Entry {
     /// As registered: a respawned process must report the same version.
     pub describe: Describe,
     pub origin: Origin,
+    /// The parsed `describe.icon`, None without one or when it is invalid.
+    pub icon: Option<ProviderIcon>,
     /// Held by a sync (and by Update and Remove), taken with `try_lock_owned`:
     /// one sync of a provider at a time.
     pub sync_lock: Arc<Mutex<()>>,
@@ -260,6 +264,7 @@ impl Providers {
         }
         let entry = Arc::new(Entry {
             provider,
+            icon: ProviderIcon::from_describe(&describe),
             describe,
             origin,
             sync_lock: Arc::new(Mutex::new(())),

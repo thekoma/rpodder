@@ -2179,8 +2179,8 @@ dependencies = [
 
 [[package]]
 name = "rpodder-provider-ilpost"
-version = "0.2.1"
-source = "git+https://github.com/thekoma/rpodder-provider-ilpost?tag=v0.2.1#1509c92fe3819051d0b7d792f1ec024b3c0ca699"
+version = "0.3.0"
+source = "git+https://github.com/thekoma/rpodder-provider-ilpost?tag=v0.3.0#3527d2c86a5eb321ba311238b438f37c17c9f878"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2194,10 +2194,11 @@ dependencies = [
 
 [[package]]
 name = "rpodder-provider-sdk"
-version = "0.2.0"
-source = "git+https://github.com/thekoma/rpodder-provider-sdk?tag=v0.2.0#514a40c85d84c7325fd0469f0d00aa32b221c3ba"
+version = "0.3.0"
+source = "git+https://github.com/thekoma/rpodder-provider-sdk?tag=v0.3.0#2ea93ea9a41b53d232c79bfeb4c2a132ae9449a2"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "libc",
  "serde",
@@ -2244,6 +2245,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "urlencoding",
  "uuid",
 ]

@@ -300,28 +300,81 @@ A plugin can declare the sites it handles. When one you can use handles the page
 GET /api/2/me/providers
 ```
 
-The plugins you can use that have podcasts, each with its podcasts sorted by title. Not paged.
+One entry per plugin you can use that has podcasts, in plugin id order: a summary of its catalogue, with every podcast you follow. Not paged; the catalogue itself is the next route.
 
 ```json
 [
   {
     "id": "ilpost",
     "name": "Il Post",
-    "podcasts": [
+    "icon_url": "/api/2/me/providers/ilpost/icon?v=1f2e3d4c5b6a7980",
+    "adds_pages": false,
+    "total": 81,
+    "followed": [
       {
         "url": "https://rpodder.example.com/feeds/ilpost/123.xml",
         "feed_url": "https://rpodder.example.com/feeds/ilpost/123.xml?token=<token>",
         "title": "Example Show",
         "description": "…",
+        "author": "Example Author",
         "logo_url": "https://example.com/cover.jpg",
         "subscribed": true
       }
-    ]
+    ],
+    "strip": ["https://example.com/cover.jpg"]
   }
 ]
 ```
 
-`url` is the feed's address without a token: use it to subscribe or to open the podcast. `feed_url` is your personal link, for podcast apps. `subscribed` is `true` when one of your devices holds the podcast, whichever of the two URLs it subscribed with. `description` and `logo_url` may be `null`.
+- `icon_url` is the plugin's icon (below), or `null` when it declares none or is not installed any more.
+- `adds_pages` is `true` when the plugin turns page addresses into podcasts (`POST /api/2/me/providers/resolve`).
+- `total` counts the catalogue; `followed` lists the podcasts one of your devices holds, whichever of the two URLs it subscribed with, in catalogue order.
+- `strip` holds up to 7 cover URLs from the start of the catalogue.
+- `url` is the feed's address without a token: use it to subscribe or to open the podcast. `feed_url` is your personal link, for podcast apps. `author` and `logo_url` may be `null`.
+
+The list is empty while provider feeds are off (no `RPODDER_BASE_URL`).
+
+### A provider's catalogue
+
+```
+GET /api/2/me/providers/{id}/podcasts?offset=0&limit=20&q=
+```
+
+A page of one plugin's podcasts in catalogue order: titles filed under "#" first, then A to Z, ignoring a leading "the", "a" or "an", case and accents.
+
+- `limit` is 20 by default, at most 100; `offset` starts at 0.
+- `q` keeps the podcasts whose title or author contains it, ignoring case; it is cut at 200 characters.
+
+```json
+{
+  "total": 81,
+  "matched": 81,
+  "offset": 0,
+  "limit": 20,
+  "podcasts": [
+    {
+      "url": "https://rpodder.example.com/feeds/ilpost/123.xml",
+      "feed_url": "https://rpodder.example.com/feeds/ilpost/123.xml?token=<token>",
+      "title": "Example Show",
+      "author": "Example Author",
+      "logo_url": "https://example.com/cover.jpg",
+      "subscribed": false,
+      "letter": "E"
+    }
+  ],
+  "letters": [{ "letter": "#", "offset": 0 }, { "letter": "A", "offset": 3 }]
+}
+```
+
+`matched` counts the podcasts that match `q` (all of them without it); `letters` gives the offset where each letter starts among them. A plugin you can't use, an unknown id and provider feeds turned off all answer `404`.
+
+### A provider's icon
+
+```
+GET /api/2/me/providers/{id}/icon
+```
+
+The PNG or WebP the plugin declares, with `Cache-Control: private, max-age=31536000, immutable` and `X-Content-Type-Options: nosniff`. The `?v=` of `icon_url` changes with the image, so a new icon gets a new URL; the route ignores it. `404` with an empty body when the plugin declares no icon, is not installed, or you can't use it.
 
 ### Reset your feed token
 

@@ -1,5 +1,7 @@
-// Pure helpers for the provider plugins' admin cards (no runtime imports, so `node --test` can run them).
+// Pure helpers for the provider plugins' admin cards and the /providers page (only `.ts` imports, so
+// `node --test` can run them).
 import type { ProviderConfigField, ProviderConfigValue, ProviderSyncReport } from './api';
+import { fileLetter } from './format.ts';
 
 /** One value per config field, as the form edits it: text for inputs, a boolean for checkboxes. */
 export type ProviderForm = Record<string, string | boolean>;
@@ -146,4 +148,77 @@ export function resolveOutcome(status: number, code?: string, body?: ResolveBody
     : status === 504 || status === 0 ? 'The server did not answer in time. The channel may have been added: try again.'
     : RESOLVE_FAILED;
   return { kind: 'error', message };
+}
+
+// --- /providers: the cards ---
+
+export const COPY_HINT = 'Paste this in AntennaPod, Kasts or any podcast app. It contains your personal key.';
+/** How long "Copied" stays on a copy button. */
+export const COPIED_MS = 2000;
+
+/** True where a row opens a drawer: its letter differs from the row before (the first row's from `prevLetter`). */
+export function drawerTags(rows: { letter: string }[], prevLetter: string | null): boolean[] {
+  return rows.map((row, i) => row.letter !== (i === 0 ? prevLetter : rows[i - 1].letter));
+}
+
+/**
+ * `text` in at most three parts around the first match of `q`, ignoring case. The parts always join
+ * back into `text`: when lowercasing changes the length ("İ"), the whole text is one plain part, so a
+ * mark never lands on the wrong characters.
+ */
+export function highlight(text: string, q: string): { text: string; hit: boolean }[] {
+  const lower = text.toLowerCase();
+  const needle = q.toLowerCase();
+  const at = needle && lower.length === text.length ? lower.indexOf(needle) : -1;
+  if (at < 0) return [{ text, hit: false }];
+  const end = at + needle.length;
+  return [
+    { text: text.slice(0, at), hit: false },
+    { text: text.slice(at, end), hit: true },
+    { text: text.slice(end), hit: false },
+  ].filter(part => part.text !== '');
+}
+
+/** The "+N" after a cover strip. */
+export function moreCount(total: number, shown: number): number {
+  return Math.max(0, total - shown);
+}
+
+/** The letter a provider without an icon shows. */
+export function monogram(name: string): string {
+  return fileLetter(name);
+}
+
+/** "20 of 81" from the start of the list, "41–60 of 81" from a letter. */
+export function footerText(start: number, shown: number, matched: number): string {
+  return start === 0 ? `${shown} of ${matched}` : `${start + 1}–${start + shown} of ${matched}`;
+}
+
+/** `rows` followed by the rows of `more` whose url is not listed yet. */
+export function appendPage<T extends { url: string }>(rows: T[], more: T[]): T[] {
+  const seen = new Set(rows.map(row => row.url));
+  return [...rows, ...more.filter(row => !seen.has(row.url))];
+}
+
+/** A copy of `rows` where the row of `url` is subscribed. */
+export function markSubscribed<T extends { url: string; subscribed: boolean }>(rows: T[], url: string): T[] {
+  return rows.map(row => (row.url === url ? { ...row, subscribed: true } : row));
+}
+
+/** One card's filter answer: its number of matches, still waiting, or failed. */
+export type CardMatch = number | 'pending' | 'failed';
+
+/**
+ * The status line under the filter, once every shown card has answered: "4 podcasts match “q”". A
+ * failed card adds nothing; it says so itself.
+ */
+export function matchSummary(q: string, ids: string[], results: Record<string, CardMatch>): string | null {
+  if (!q) return null;
+  let sum = 0;
+  for (const id of ids) {
+    const r = results[id];
+    if (r === undefined || r === 'pending') return null;
+    if (typeof r === 'number') sum += r;
+  }
+  return `${sum} ${sum === 1 ? 'podcast matches' : 'podcasts match'} “${q}”`;
 }

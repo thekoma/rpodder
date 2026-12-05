@@ -63,7 +63,14 @@ Three tabs:
 
 ### Providers
 
-Your administrator can connect services that publish podcasts only to subscribers, such as Il Post, through a [provider plugin](../admin-guide/providers.md), and choose who can use each one. When you can use one, the **Providers** page lists its podcasts, grouped by service, with cover, title and description. Click a podcast to open its page and look at the episodes before you subscribe. Search in **Discover** finds these podcasts too, by title or author, in a group named after the service ("From Il Post"), above the podcasts on this server. For each podcast:
+Your administrator can connect services that publish podcasts only to subscribers, such as Il Post, through a [provider plugin](../admin-guide/providers.md), and choose who can use each one. When you can use one, the **Providers** page shows a card for each service, headed by its icon (or its first letter) and how many podcasts it has:
+
+- **Following** lists the podcasts of that service you subscribe to.
+- **All N podcasts** opens the whole catalogue, 20 podcasts at a time and filed A to Z: click a letter to jump to it, or **Show 20 more** to go on.
+- **Filter by title or author**, above the cards, looks through every service at once and marks the matching words.
+- **Add from YouTube** (or another service whose plugin takes page addresses) adds a page of that service, shared with everyone who can use the plugin, and subscribes you to it.
+
+Click a podcast to open its page and look at the episodes before you subscribe. Its page then reads "From Il Post", with the service's icon, and in your library the icon follows the title. Search in **Discover** finds these podcasts too, by title or author, in a group named after the service ("From Il Post"), above the podcasts on this server. For each podcast:
 
 - **Subscribe** adds it to your library, like a subscription from Discover. Once you are subscribed, the button reads **Subscribed** and opens the podcast's page.
 - **Copy feed link** copies your personal link for podcast apps. Paste it in AntennaPod, Kasts or any other app. It contains your personal key, so don't share it.

@@ -89,7 +89,7 @@ pub(crate) async fn catalog(state: &AppState, user_id: Uuid) -> Result<Vec<Catal
 
 ### Matching
 
-A podcast matches when the trimmed, lowercased query is a substring of its lowercased title or author. Descriptions are not matched: they hold HTML (`clean_text` keeps it), and on a catalog that `/providers` already lists in full, description matches mostly add noise. Each provider keeps at most 20 matches, in title order.
+A podcast matches when the trimmed, lowercased query is a substring of its lowercased title or author. Descriptions are not matched: they hold HTML (`clean_text` keeps it), and on a catalog that `/providers` already lists in full, description matches mostly add noise. Each provider keeps at most 20 matches, in catalogue order since 2026.12.1-rc.2: "#" first, then A to Z, ignoring a leading article, case and accents (`filing.rs`, docs/specs/providers-tessere.md).
 
 ### Cost
 

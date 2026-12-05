@@ -9,6 +9,7 @@
 
 mod admin;
 mod call_sites;
+mod catalog;
 mod install;
 mod media;
 mod plugin_cache;
@@ -1605,14 +1606,28 @@ async fn my_providers_lists_accessible_podcasts_with_the_token() {
     assert_eq!(list.len(), 1, "{body}");
     assert_eq!(list[0]["id"], "fake");
     assert_eq!(list[0]["name"], "Fake");
-    let podcasts = list[0]["podcasts"].as_array().unwrap();
+    assert_eq!(list[0]["total"], 2);
+    assert!(list[0].get("podcasts").is_none(), "{body}");
+    let token = feed_token(&app, &u).await;
+    let url = base().feed_url("fake", "p1");
+    let followed = list[0]["followed"].as_array().unwrap();
+    assert_eq!(followed.len(), 1, "{body}");
+    assert_eq!(followed[0]["title"], "Fake <One>");
+    assert_eq!(followed[0]["url"], url.as_str());
+    assert_eq!(followed[0]["feed_url"], format!("{url}?token={token}"));
+    assert_eq!(followed[0]["logo_url"], "https://media.test/p1.jpg");
+    assert_eq!(followed[0]["subscribed"], true);
+
+    let (status, page) = app
+        .get(&u.cookie, "/api/2/me/providers/fake/podcasts")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let podcasts = page["podcasts"].as_array().unwrap();
     let got: Vec<&str> = podcasts
         .iter()
         .map(|p| p["title"].as_str().unwrap())
         .collect();
     assert_eq!(got, vec!["Fake <One>", "Fake Two"]);
-    let token = feed_token(&app, &u).await;
-    let url = base().feed_url("fake", "p1");
     assert_eq!(podcasts[0]["url"], url.as_str());
     assert_eq!(podcasts[0]["feed_url"], format!("{url}?token={token}"));
     assert_eq!(podcasts[0]["logo_url"], "https://media.test/p1.jpg");
@@ -1651,7 +1666,14 @@ async fn my_providers_lists_accessible_podcasts_with_the_token() {
     assert_eq!(feed(&app, "p1", &new).await.0, StatusCode::OK);
     let (_, body) = app.get(&u.cookie, "/api/2/me/providers").await;
     assert_eq!(
-        body[0]["podcasts"][0]["feed_url"],
+        body[0]["followed"][0]["feed_url"],
+        format!("{url}?token={new}")
+    );
+    let (_, page) = app
+        .get(&u.cookie, "/api/2/me/providers/fake/podcasts")
+        .await;
+    assert_eq!(
+        page["podcasts"][0]["feed_url"],
         format!("{url}?token={new}")
     );
 }

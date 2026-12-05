@@ -74,7 +74,7 @@ assert_status "provider media: subscribe to the resolved podcast" "200" "$status
 
 pm_feed() {
   http_body "${RPODDER_URL}/api/2/me/providers" -u "$AUTH_HEADER" \
-    | jq -r ".[] | select(.id == \"${PM_ID}\") | .podcasts[] | select(.url == \"${CANON}\") | .feed_url"
+    | jq -r ".[] | select(.id == \"${PM_ID}\") | .followed[] | select(.url == \"${CANON}\") | .feed_url"
 }
 FEED=$(pm_feed)
 pm_enclosure() {

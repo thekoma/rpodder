@@ -112,6 +112,14 @@ GET /api/2/data/podcast.json?url={feed_url}
 
 Get metadata for a specific podcast. If the podcast has no metadata yet, rpodder fetches the feed on-demand.
 
+For a provider podcast you can read, the answer, like the `podcast` of `episodes.json`, also names its plugin (rpodder extension):
+
+```json
+"provider": { "id": "ilpost", "name": "Il Post", "icon_url": "/api/2/me/providers/ilpost/icon?v=1f2e3d4c5b6a7980" }
+```
+
+`icon_url` is `null` when the plugin declares no icon. Other podcasts have no `provider` key. A provider podcast asked without credentials answers `404`, even with a tokened link.
+
 ## Episode data
 
 ```

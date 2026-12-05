@@ -4,6 +4,7 @@ mod config;
 mod email;
 mod features;
 mod feed_updater;
+mod filing;
 mod middleware;
 mod podcast_index;
 mod providers;
@@ -604,6 +605,14 @@ fn api_router(state: AppState) -> Router {
         )
         // Provider podcasts the user can read, and their feed token
         .route("/api/2/me/providers", get(routes::providers::my_providers))
+        .route(
+            "/api/2/me/providers/{id}/podcasts",
+            get(routes::providers::provider_podcasts),
+        )
+        .route(
+            "/api/2/me/providers/{id}/icon",
+            get(routes::providers::provider_icon),
+        )
         .route(
             "/api/2/me/providers/resolve",
             post(routes::providers::resolve_url),

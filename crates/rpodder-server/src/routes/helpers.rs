@@ -282,20 +282,21 @@ pub(crate) async fn require_podcast_access(
 /// Public routes: the same check, but the caller is identified only for a
 /// provider podcast (session cookie, then Basic). No user, an inactive one,
 /// or one without access gives 404. A read of any other podcast makes no
-/// auth query and costs no password hash.
+/// auth query and costs no password hash. Answers the provider that serves
+/// the podcast (None for a podcast no plugin serves), for podcast.json.
 pub(crate) async fn require_podcast_read(
     state: &AppState,
     headers: &HeaderMap,
     podcast_id: Uuid,
-) -> Result<(), StatusCode> {
+) -> Result<Option<String>, StatusCode> {
     let Some(provider) = podcast_provider(state, podcast_id).await? else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(user) = crate::middleware::auth::authenticate(state, headers).await else {
         return Err(StatusCode::NOT_FOUND);
     };
     if can_access(state, &provider, user.id).await? {
-        Ok(())
+        Ok(Some(provider))
     } else {
         Err(StatusCode::NOT_FOUND)
     }

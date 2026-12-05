@@ -133,6 +133,9 @@ pub struct Describe {
     pub contract: u32,     // the CONTRACT_MAJOR the plugin was built against
     #[serde(default)] pub config_version: u32,      // bump when `config` changes shape
     #[serde(default)] pub config: Vec<ConfigField>,
+    // SDK 0.3.0 (docs/specs/providers-tessere.md): a PNG or WebP data URI, at most 16 KiB
+    // decoded, checked by `parse_icon`; a refused icon is logged and the monogram shows instead.
+    #[serde(default)] pub icon: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConfigField {
@@ -849,7 +852,7 @@ Bodies are JSON. Errors are `{"error":"<code>","message":"<text>"}`: `error` is 
 
 | Method and path | Result |
 |---|---|
-| `GET /api/2/me/providers` | `[{"id", "name", "podcasts": [{"url", "feed_url", "title", "description", "logo_url", "subscribed"}]}]`, for the ids from `accessible_providers(user)`. Podcasts come from `provider_podcasts(id)` and one `PodcastRepo::find_by_ids` call for all their ids (see "Data & migrations"), sorted by title. The list is not paged: two queries per provider, whatever its size. `url` is the canonical feed URL, `feed_url` the same plus the user's token, and `subscribed` is true when the podcast's id is among the `podcast_id`s of one `SubscriptionRepo::list_for_user` call (`Subscription`, `types.rs:161`), so the URL the subscription was made with, tokened or not, does not matter |
+| `GET /api/2/me/providers` | Since 2026.12.1-rc.2 (docs/specs/providers-tessere.md), one card per provider: `[{"id", "name", "icon_url", "adds_pages", "total", "followed", "strip"}]`, for the ids from `accessible_providers(user)`. Podcasts come from `provider_podcasts(id)` and one `PodcastRepo::find_by_ids` call for all their ids (see "Data & migrations"), in catalogue order. `followed` lists the podcasts whose id is among the `podcast_id`s of one `SubscriptionRepo::list_for_user` call (`Subscription`, `types.rs:161`), so the URL the subscription was made with, tokened or not, does not matter; each has `url` (canonical) and `feed_url` (plus the user's token). The catalogue itself is paged by `GET /api/2/me/providers/{id}/podcasts`, and `GET /api/2/me/providers/{id}/icon` serves the plugin's icon |
 | `POST /api/2/me/feed-token` | `rotate_feed_token(user, generate_token())`; returns `{"token": "…"}` |
 | `GET /api/2/me` (exists, `admin.rs:741`) | gains `"providers": !accessible_providers(user).is_empty()` |
 

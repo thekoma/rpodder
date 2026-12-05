@@ -626,12 +626,22 @@ async fn directory_reads_need_access() {
         );
     }
 
-    // A tokened input is echoed canonical, without the token.
+    // A tokened input is echoed canonical, without the token, and names the
+    // plugin (docs/specs/providers-tessere.md); the fake has no icon.
     let link = tokened("p1", &feed_token(&app, &u).await);
     let body = get_json(&app, &u, &podcast_uri(&link), &[]).await;
     assert_eq!(body["url"], json!(feed));
+    assert_eq!(
+        body["provider"],
+        json!({"id": "fake", "name": "Fake", "icon_url": null})
+    );
     let body = get_json(&app, &u, &episodes_uri(&link), &[]).await;
     assert_eq!(body["podcast"]["url"], json!(feed));
+    assert_eq!(body["podcast"]["provider"]["id"], "fake");
+    let body = get_json(&app, &u, &podcast_uri(&feed), &[]).await;
+    assert_eq!(body["provider"]["id"], "fake");
+    let (status, _) = app.get("", &podcast_uri(&link)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the token is not a login");
     let body = get_json(&app, &u, &episode_uri(&link, E1), &[]).await;
     assert_eq!(body["podcast_url"], json!(feed));
     assert!(!body.to_string().contains("token="));
@@ -643,8 +653,10 @@ async fn directory_reads_need_access() {
     let (status, body) = app.get("", &podcast_uri(asked)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["url"], json!(asked));
+    assert!(body.get("provider").is_none(), "{body}");
     let (_, body) = app.get("", &episodes_uri(asked)).await;
     assert_eq!(body["podcast"]["url"], json!(asked));
+    assert!(body["podcast"].get("provider").is_none(), "{body}");
     let (_, body) = app
         .get("", &episode_uri(asked, "https://feeds.test/o1.mp3"))
         .await;
