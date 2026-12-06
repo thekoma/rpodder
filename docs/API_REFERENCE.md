@@ -47,7 +47,7 @@ API specification: https://gpoddernet.readthedocs.io/en/latest/api/
 | GET | `/api/2/tags/{count}.json` | Top tags | TODO |
 | GET | `/api/2/tag/{tag}/{count}.json` | Podcasts for a tag | TODO |
 | GET | `/api/2/data/podcast.json` | Podcast metadata; a provider podcast you can read also carries `provider` (`{"id", "name", "icon_url"}`), as does the `podcast` of `episodes.json` | TODO |
-| GET | `/api/2/data/episode.json` | Episode metadata. Tries the URLs as given, then their normalised form | Done |
+| GET | `/api/2/data/episode.json` | Episode metadata. Tries the URLs as given, then their normalised form. `url` is the episode's primary URL, whichever spelling matched; `link` is its web page (left out when the feed has none); `media` is true when `url` is an audio or video file | Done |
 | GET | `/api/2/data/podcast/episodes.json` | Episodes of a podcast; each has a `has_segments` boolean and, for subscribed callers with a session, an `analysis` object and a `cut_map`, with the podcast's `cut_summary` (see Recurring segments) | Done |
 | GET | `/suggestions/{count}.{format}` | Podcast suggestions for user | TODO |
 
@@ -115,6 +115,7 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
 | PUT | `/api/2/me/up-next` | Reorder: `{"episode_ids": ["…"]}` → the list. Listed ids take the order given, unknown ids are ignored, stored ids left out keep their order after them; the last write wins (`400` above 1000 ids) |
 | DELETE | `/api/2/me/up-next/{episode_id}` | Remove one episode → the list (idempotent; `400` bad id) |
 | DELETE | `/api/2/me/up-next` | Clear the list → the empty list |
+| GET | `/api/2/history/{username}.json` | Your episode actions, newest first, 50 per page (`?page=`), with podcast and episode titles and the episode's primary URL (`episode_url`, empty for tokened feeds) (authenticated) |
 | GET | `/api/2/chapters/{username}.json` | Also returns segments as chapters (`Intro`, `Outro`, `Ad`), except ones you reported and suppressed ones; a `POST` that writes them back is ignored |
 | GET | `/api/admin/analysis` | Admin: queue, segment and download statistics, and the 10 most recently reported segments |
 | POST | `/api/admin/analysis/reanalyse?podcast={url}` | Admin: queue episodes again (all podcasts without `podcast`) |

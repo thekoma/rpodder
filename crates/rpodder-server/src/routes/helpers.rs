@@ -347,15 +347,30 @@ impl FeedLinks {
     /// `?token=<token>` when there is a token; any other URL is returned
     /// unchanged.
     pub(crate) fn link(&self, url: &str) -> String {
-        let canonical = own_feeds::feed_base()
-            .and_then(|base| base.canonical(url).or_else(|| base.canonical_media(url)));
-        let Some(canonical) = canonical else {
+        let Some(canonical) = own_canonical(url) else {
             return url.to_string();
         };
         match &self.token {
             Some(token) => format!("{canonical}?token={token}"),
             None => canonical,
         }
+    }
+}
+
+/// The canonical form (no token, no query) of an own feed or own media URL;
+/// None for any other URL.
+fn own_canonical(url: &str) -> Option<String> {
+    own_feeds::feed_base()
+        .and_then(|base| base.canonical(url).or_else(|| base.canonical_media(url)))
+}
+
+/// An own feed or own media URL in its canonical form (no token, no query),
+/// any other URL unchanged; and whether `url` is an own URL, whose canonical
+/// form carries no token whatever ids its path holds.
+pub(crate) fn canonical_link_own(url: &str) -> (String, bool) {
+    match own_canonical(url) {
+        Some(canonical) => (canonical, true),
+        None => (url.to_string(), false),
     }
 }
 

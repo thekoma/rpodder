@@ -584,3 +584,54 @@ async fn episode_actions_store_canonical_media_urls_and_return_tokened_ones() {
     let updates = get_json(app, &u, uri, &[CANONICAL]).await;
     assert!(update_urls(&updates).contains(&json!(e3_url())));
 }
+
+/// History names an own episode by its canonical media URL and its podcast by
+/// the canonical feed URL, even for a row stored with a token, and the episode
+/// page finds the episode from those two URLs.
+#[tokio::test]
+async fn history_canonicalises_own_urls_and_the_episode_page_finds_them() {
+    use rpodder_core::repo::EpisodeActionRepo;
+    use rpodder_core::types::{EpisodeAction, EpisodeActionType};
+
+    let mx = synced_media().await;
+    let app = &mx.app;
+    let u = app.create_user("u").await;
+    subscribe_p2(app, &u).await;
+    let e3 = media_episode(app, "p2", "e3").await;
+    // A row written before uploads stored canonical URLs.
+    EpisodeActionRepo::create(
+        &app.repo(),
+        &EpisodeAction {
+            id: Uuid::now_v7(),
+            user_id: u.user.id,
+            device_id: None,
+            episode_id: e3.id,
+            action: EpisodeActionType::Play,
+            podcast_ref_url: Some(format!("{}?token=abc", canon("p2"))),
+            episode_ref_url: Some(format!("{}?token=abc", e3_url())),
+            started: Some(0),
+            position: Some(10),
+            total: Some(100),
+            timestamp: chrono::Utc::now(),
+            created_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status, rows) = app.get(&u.cookie, "/api/2/history/u.json").await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    assert_eq!(rows[0]["episode_url"], json!(e3_url()));
+    assert_eq!(rows[0]["podcast_url"], json!(canon("p2")));
+    assert!(!rows.to_string().contains("token"), "{rows}");
+
+    let uri = format!(
+        "/api/2/data/episode.json?podcast={}&url={}",
+        urlencoding::encode(&canon("p2")),
+        urlencoding::encode(&e3_url())
+    );
+    let (status, json) = app.get(&u.cookie, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["media"], true);
+    assert_eq!(json["url"], json!(e3_url()));
+}

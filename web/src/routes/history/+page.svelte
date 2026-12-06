@@ -8,6 +8,7 @@
   import { page as route } from '$app/state';
   import { dayLabel, feedFallbackTitle, formatClock, formatTime } from '#lib/format.js';
   import ListeningStats from '#lib/components/ListeningStats.svelte';
+  import { episodeLink } from '#lib/episodeLink.js';
 
   const PAGE_SIZE = 50;
 
@@ -118,7 +119,7 @@
             {#each day.items as item, i (i)}
               {@const stamp = stamps[item.action] ?? { label: item.action, tone: 'text-ink-2' }}
               <li>
-                <a href="/discover/podcast?url={encodeURIComponent(item.podcast_url)}"
+                <a href={episodeLink(item.podcast_url, item.episode_url) ?? `/discover/podcast?url=${encodeURIComponent(item.podcast_url)}`}
                   class="group grid grid-cols-[4.5rem_1fr] sm:grid-cols-[5rem_7.5rem_1fr_auto] items-center gap-x-3 gap-y-1 px-4 py-3 hover:bg-panel-2 transition-colors">
                   <span class="data text-xs text-ink-3 whitespace-nowrap">{formatTime(item.timestamp)}</span>
                   <span class="hidden sm:block"><span class="stamp {stamp.tone}">{stamp.label}</span></span>

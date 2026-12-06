@@ -184,6 +184,8 @@ export interface HistoryItem {
   podcast_title: string;
   podcast_url: string;
   episode_title: string;
+  /** The episode's primary URL, token-free; "" when there is no page to open (tokened feeds). */
+  episode_url: string;
   action: string;
   timestamp: string;
   position?: number;
@@ -1065,7 +1067,20 @@ export async function reportSkips(r: SkipReport): Promise<void> {
   }
 }
 
-export interface EpisodeData { description?: string | null; released?: string | null; duration?: number | null }
+export interface EpisodeData {
+  title?: string;
+  /** The episode's primary URL: the one the episode list shows. */
+  url?: string;
+  podcast_title?: string;
+  podcast_url?: string;
+  description?: string | null;
+  released?: string | null;
+  duration?: number | null;
+  filesize?: number | null;
+  mimetype?: string | null;
+  /** Whether `url` is the audio rather than the episode's web page. */
+  media?: boolean;
+}
 
 /** The episode's description and dates (the mygpo `data/episode.json`); null on any failure. */
 export async function getEpisodeData(podcastUrl: string, episodeUrl: string): Promise<EpisodeData | null> {
@@ -1076,6 +1091,11 @@ export async function getEpisodeData(podcastUrl: string, episodeUrl: string): Pr
   } catch {
     return null;
   }
+}
+
+/** The episode, or an ApiError (404 = not in the catalog, or a podcast the caller can't read). */
+export function fetchEpisode(podcastUrl: string, episodeUrl: string): Promise<EpisodeData> {
+  return strictJson<EpisodeData>(`/api/2/data/episode.json?podcast=${enc(podcastUrl)}&url=${enc(episodeUrl)}`);
 }
 
 // --- Shared episode cache ---

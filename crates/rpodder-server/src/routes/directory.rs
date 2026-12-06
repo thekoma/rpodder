@@ -89,6 +89,12 @@ pub struct EpisodeResponse {
     pub filesize: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mimetype: Option<String>,
+    /// The episode's web page (`<link>`), when the feed gives one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// Whether the episode's primary URL is a media file rather than its web
+    /// page (the rule of the episode list).
+    pub media: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -429,8 +435,16 @@ pub struct CutView {
 /// web page: the feed parser sets `mimetype` only from an enclosure, and an
 /// item without one is stored under its `<link>`.
 pub(crate) fn primary_is_media(episode: &rpodder_core::types::Episode, primary: &str) -> bool {
-    episode.mimetype.is_some()
-        || episode.link.as_deref().map(normalize_url).as_deref() != Some(primary)
+    is_media(
+        episode.mimetype.as_deref(),
+        episode.link.as_deref(),
+        primary,
+    )
+}
+
+/// [`primary_is_media`] on the columns themselves.
+pub(crate) fn is_media(mimetype: Option<&str>, link: Option<&str>, primary: &str) -> bool {
+    mimetype.is_some() || link.map(normalize_url).as_deref() != Some(primary)
 }
 
 /// Groups `cut_rows` by episode, keeping each episode's rows in order; one
@@ -666,7 +680,7 @@ async fn analysis_caller(
 // GET /api/2/data/episode.json?podcast=X&url=Y
 // ---------------------------------------------------------------------------
 
-/// Title, stored URL, description, link, release date, duration, file size
+/// Primary URL, title, description, link, release date, duration, file size
 /// and media type of an episode, as `episode_data` reads them.
 type EpRow = (
     String,
@@ -687,7 +701,8 @@ async fn episode_row(
 ) -> Result<Option<EpRow>, StatusCode> {
     match &*state.db {
         Db::Postgres(pool) => sqlx::query_as(
-            "SELECT e.title, eu.url, e.description, e.link, e.released::text, e.duration, e.filesize, e.mimetype
+            "SELECT (SELECT p.url FROM episode_urls p WHERE p.episode_id = e.id ORDER BY p.\"order\" LIMIT 1),
+                    e.title, e.description, e.link, e.released::text, e.duration, e.filesize, e.mimetype
              FROM episodes e
              JOIN episode_urls eu ON eu.episode_id = e.id
              WHERE eu.url = $1 AND e.podcast_id = $2",
@@ -698,7 +713,8 @@ async fn episode_row(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
         Db::Sqlite(pool) => sqlx::query_as(
-            "SELECT e.title, eu.url, e.description, e.link, e.released, e.duration, e.filesize, e.mimetype
+            "SELECT (SELECT p.url FROM episode_urls p WHERE p.episode_id = e.id ORDER BY p.\"order\" LIMIT 1),
+                    e.title, e.description, e.link, e.released, e.duration, e.filesize, e.mimetype
              FROM episodes e
              JOIN episode_urls eu ON eu.episode_id = e.id
              WHERE eu.url = ? AND e.podcast_id = ?",
@@ -716,7 +732,9 @@ async fn episode_row(
 /// The podcast is looked up as `find_for_read` does (its key, then the URL as
 /// given). The episode URL is tried as given first, and only on a miss in its
 /// normalised form (the form the feed updater stores): a trailing slash, an
-/// empty fragment or an upper-case host still finds the episode.
+/// empty fragment or an upper-case host still finds the episode. `url` in the
+/// answer is the episode's primary URL, and `media` says whether that URL is
+/// its audio or its web page.
 pub async fn episode_data(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -729,8 +747,13 @@ pub async fn episode_data(
         Some(row) => Some(row),
         None => episode_row(&state, podcast.id, &normalize_url(&params.url)).await?,
     };
-    let (title, url, description, _link, released, duration, filesize, mimetype) =
+    // `url` is the episode's primary URL (lowest "order", as `primary_urls`
+    // and History read it), the one the episode list shows, whichever of its
+    // URLs the caller sent (as mygpo does).
+    let (url, title, description, link, released, duration, filesize, mimetype) =
         episode.ok_or(StatusCode::NOT_FOUND)?;
+    let link = link.filter(|l| !l.is_empty());
+    let media = is_media(mimetype.as_deref(), link.as_deref(), &url);
 
     Ok(Json(EpisodeResponse {
         title,
@@ -746,6 +769,8 @@ pub async fn episode_data(
         duration,
         filesize,
         mimetype,
+        link,
+        media,
     }))
 }
 

@@ -25,32 +25,38 @@ pub fn is_likely_private_url_with(base: Option<&FeedBase>, url: &str) -> bool {
     looks_tokenized(url)
 }
 
+/// Query parameter names that carry an access token or a key. Copied in
+/// `web/src/lib/episodeLink.ts`; a node test there keeps the two lists equal.
+const TOKEN_PARAMS: [&str; 13] = [
+    "token=",
+    "key=",
+    "auth=",
+    "access=",
+    "api_key=",
+    "apikey=",
+    "secret=",
+    "pass=",
+    "password=",
+    "credential=",
+    "sid=",
+    "access_token=",
+    "api-key=",
+];
+
+/// Whether `url` has a token-like query parameter (`token=`, `key=`,
+/// `auth=`…). Only the query is read: a long id in the path, common in media
+/// URLs, does not count.
+pub fn has_token_query(url: &str) -> bool {
+    url.split_once('?').is_some_and(|(_, query)| {
+        let query = query.to_lowercase();
+        TOKEN_PARAMS.iter().any(|param| query.contains(param))
+    })
+}
+
 /// The token heuristics.
 fn looks_tokenized(url: &str) -> bool {
-    // Check query parameters for token-like keys
-    if let Some(query_start) = url.find('?') {
-        let query = &url[query_start + 1..];
-        let token_params = [
-            "token=",
-            "key=",
-            "auth=",
-            "access=",
-            "api_key=",
-            "apikey=",
-            "secret=",
-            "pass=",
-            "password=",
-            "credential=",
-            "sid=",
-            "access_token=",
-            "api-key=",
-        ];
-        let query_lower = query.to_lowercase();
-        for param in &token_params {
-            if query_lower.contains(param) {
-                return true;
-            }
-        }
+    if has_token_query(url) {
+        return true;
     }
 
     // Parse the path and check for random-looking segments
@@ -144,6 +150,20 @@ fn looks_like_token(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_query_reads_only_the_query() {
+        assert!(has_token_query("https://cdn.example.com/a.mp3?token=abc"));
+        assert!(has_token_query(
+            "https://cdn.example.com/a.mp3?x=1&API_KEY=z"
+        ));
+        assert!(!has_token_query("https://cdn.example.com/a.mp3?ref=feed"));
+        assert!(!has_token_query("https://cdn.example.com/a.mp3"));
+        // A long id in the path is not a token for this check.
+        assert!(!has_token_query(
+            "https://www.podtrac.com/pts/redirect.mp3/dovetail.prxu.org/7057/c0abbff3-ae98-4e23-a389-5ee0fd824f51/ep.mp3"
+        ));
+    }
 
     #[test]
     fn own_feed_urls_are_private() {

@@ -107,9 +107,13 @@ The **Cuts** list shows every segment of the episode with its start time, kind a
 
 From 1024 px wide, the **Now playing** button in the player bar opens a panel on the right with the episode's cover, title, podcast, date and length, the Cuts list, and the description. The page content moves aside. The panel stays open (or closed) as you left it in this browser, and it doesn't take the keyboard focus or close with Esc: use its close button. On narrower windows the same button, or a tap on the bar on a phone, opens the full screen sheet with the controls, the cuts and the description.
 
+#### Episode page
+
+Click an episode's title to open its page without playing it. You can do this on its podcast page, in History, in Continue listening, in the Up next list, in the player bar, in the phone player or in the Now playing panel. The page shows the cover, the podcast, the date, the length, where you stopped, and the episode's full notes, with their paragraphs and links; the links open in a new tab. From there you can play or resume the episode, add it to Up next, download it (or open its web page when it has no audio file), or go back to the podcast.
+
 #### Up next
 
-**Up next** is your listening queue, kept on the server, so it is the same in every browser you sign in to. Add episodes from the **⋯** menu of an episode on its podcast page: **Play next** puts it first, **Add to Up next** puts it last. An episode that is already listed moves to the front with **Play next** and stays where it is with **Add to Up next**. The list holds up to 500 episodes.
+**Up next** is your listening queue, kept on the server, so it is the same in every browser you sign in to. Add an episode with the list button next to its **⋯**, on its podcast page or on its own page: it goes at the end of the list, and pressing the button again takes it out. **Play next**, in the **⋯** menu, puts it first, or moves it to the front if it is already listed. The button is greyed out for the episode in the player, and for podcasts you don't follow, since only their episodes can be queued. The list holds up to 500 episodes.
 
 - When an episode ends (an outro skipped to the end counts too), the first episode of the list starts and leaves the list. At the end of the list the player stops.
 - Starting any episode takes it out of the list, whichever page you start it from.

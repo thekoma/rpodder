@@ -10,6 +10,7 @@ mod episode_cache;
 mod episode_sync;
 mod features;
 mod feed_refresh;
+mod history;
 mod holdings;
 mod listening;
 mod opml_export;

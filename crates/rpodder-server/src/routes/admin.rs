@@ -11,6 +11,7 @@ use rpodder_core::repo::{DeviceRepo, PodcastRepo, SubscriptionRepo, UserRepo};
 use crate::middleware::auth::{
     ACTIVATE_TOKEN_PREFIX, AuthUser, RESET_TOKEN_PREFIX, SSO_SESSION_PREFIX,
 };
+use crate::routes::helpers::canonical_link_own;
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -854,12 +855,64 @@ pub struct EpisodeHistoryItem {
     pub podcast_title: String,
     pub podcast_url: String,
     pub episode_title: String,
+    /// The episode's primary URL in the catalog, canonical (no feed token);
+    /// "" when it has none, when the podcast URL looks tokenized, or when the
+    /// episode URL has a token-like query parameter.
+    pub episode_url: String,
     pub action: String,
     pub timestamp: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<i32>,
+}
+
+/// Podcast title, podcast URL, episode title, episode URL, action, timestamp,
+/// position and total, as `episode_history` selects them.
+pub(crate) type HistRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<i32>,
+    Option<i32>,
+);
+
+/// One history row as the API returns it: both URLs canonical (an own feed
+/// or media URL loses its token), and no episode URL when the podcast URL
+/// looks tokenized or the episode URL has a token-like query parameter, so a
+/// third-party paid feed's token never lands in an *episode page* link. The
+/// row's fallback link to the podcast page still carries the feed URL, token
+/// included, as it always has. Own URLs are token-free once canonical and
+/// skip both checks; the episode URL gets only the query check, because media
+/// URLs routinely carry long ids in their path (docs/specs/episode-details.md,
+/// "Privacy").
+pub(crate) fn history_item(
+    (podcast_title, podcast_url, episode_title, episode_url, action, timestamp, position, total): HistRow,
+) -> EpisodeHistoryItem {
+    use rpodder_core::privacy::{has_token_query, is_likely_private_url_with};
+
+    let (podcast_url, own_podcast) = canonical_link_own(&podcast_url);
+    let (mut episode_url, own_episode) = canonical_link_own(&episode_url);
+    // No feed base: only the token heuristics, since every own URL counts as
+    // private and its canonical form carries no token.
+    let private_podcast = !own_podcast && is_likely_private_url_with(None, &podcast_url);
+    let tokened_episode = !own_episode && has_token_query(&episode_url);
+    if private_podcast || tokened_episode {
+        episode_url.clear();
+    }
+    EpisodeHistoryItem {
+        podcast_title,
+        podcast_url,
+        episode_title,
+        episode_url,
+        action,
+        timestamp,
+        position,
+        total,
+    }
 }
 
 #[derive(Deserialize)]
@@ -884,15 +937,6 @@ pub async fn episode_history(
     let page = params.page.unwrap_or(0);
     let per_page = 50i64;
 
-    type HistRow = (
-        String,
-        String,
-        String,
-        String,
-        String,
-        Option<i32>,
-        Option<i32>,
-    );
     let items: Vec<EpisodeHistoryItem> = match &*state.db {
         Db::Postgres(pool) => {
             let rows: Vec<HistRow> = sqlx::query_as(
@@ -900,6 +944,8 @@ pub async fn episode_history(
                         COALESCE(p.title, ea.podcast_ref_url, '') as podcast_title,
                         COALESCE(ea.podcast_ref_url, '') as podcast_url,
                         COALESCE(e.title, ea.episode_ref_url, '') as episode_title,
+                        COALESCE((SELECT eu.url FROM episode_urls eu WHERE eu.episode_id = e.id
+                                  ORDER BY eu.\"order\" LIMIT 1), '') as episode_url,
                         ea.action,
                         to_char(ea.timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
                         ea.position,
@@ -917,17 +963,7 @@ pub async fn episode_history(
             .fetch_all(pool)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            rows.into_iter()
-                .map(|(pt, pu, et, action, ts, pos, total)| EpisodeHistoryItem {
-                    podcast_title: pt,
-                    podcast_url: pu,
-                    episode_title: et,
-                    action,
-                    timestamp: ts,
-                    position: pos,
-                    total,
-                })
-                .collect()
+            rows.into_iter().map(history_item).collect()
         }
         Db::Sqlite(pool) => {
             let rows: Vec<HistRow> = sqlx::query_as(
@@ -935,6 +971,8 @@ pub async fn episode_history(
                         COALESCE(p.title, ea.podcast_ref_url, '') as podcast_title,
                         COALESCE(ea.podcast_ref_url, '') as podcast_url,
                         COALESCE(e.title, ea.episode_ref_url, '') as episode_title,
+                        COALESCE((SELECT eu.url FROM episode_urls eu WHERE eu.episode_id = e.id
+                                  ORDER BY eu.\"order\" LIMIT 1), '') as episode_url,
                         ea.action,
                         ea.timestamp,
                         ea.position,
@@ -952,17 +990,7 @@ pub async fn episode_history(
             .fetch_all(pool)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            rows.into_iter()
-                .map(|(pt, pu, et, action, ts, pos, total)| EpisodeHistoryItem {
-                    podcast_title: pt,
-                    podcast_url: pu,
-                    episode_title: et,
-                    action,
-                    timestamp: ts,
-                    position: pos,
-                    total,
-                })
-                .collect()
+            rows.into_iter().map(history_item).collect()
         }
     };
 
