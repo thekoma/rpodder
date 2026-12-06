@@ -1,9 +1,17 @@
 # Changelog
 
-## Unreleased
+## 2026.12.1-rc.3 — 2026-12-06
 
 ### Added
+- **An episode page** — every episode title (podcast page, History, Continue listening, Up next, the player) opens `/discover/episode`, with the cover, date, length, your progress, **Play** or **Resume**, **Up next**, the download or web page link, and the full show notes. Show notes are rendered by rpodder's own allowlist (paragraphs, headings, lists, http(s) links), never as raw HTML. Podcast rows and the episode page gain an **Up next** button next to the menu.
+- **Check for updates** — a button on the Providers section of Server settings checks every plugin for a new release now instead of waiting for the next periodic check.
 - **Covers served by rpodder** — podcast logos, Podcast Index results and, new, episode covers (the item's own `<itunes:image>` or `<media:thumbnail>`) are fetched once, stored at 600 and 160 px and served from `GET /api/2/images/…`, so a publisher CDN that blocks browsers no longer breaks them and no longer sees who looks at which podcast. The player, the mini player, the episode page and Continue listening show an episode's own cover when it has one. Server settings has an **Images** section with the space used and two limits (`RPODDER_IMAGES_MAX_MB`, 512 MB; `RPODDER_IMAGES_RETENTION_DAYS`, 90 days); covers live in `RPODDER_IMAGES_DIR` (`./data/image-cache`), or in the episode cache's S3 bucket. gpodder clients keep the publisher's `logo_url` and gain `scaled_logo_url` when `RPODDER_BASE_URL` is set.
+
+### Changed
+- **The GitHub token is a server setting** — `RPODDER_GITHUB_TOKEN` gives plugin installs and update checks their token, and a token saved in Server settings overrides it until you clear it. The API says only where the token comes from, never its value.
+- Links in a plugin's help text are clickable (http and https only).
+- `episode.json` returns the episode's primary `url` plus `media`, `link` and `cover_url`; History rows carry `episode_url`.
+- Database migrations 020–021 run at startup on PostgreSQL and SQLite.
 
 ## 2026.12.1-rc.2 — 2026-12-05
 

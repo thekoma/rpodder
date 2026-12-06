@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "rpodder-audio"
-version = "2026.12.1-rc.2"
+version = "2026.12.1-rc.3"
 dependencies = [
  "rubato",
  "rusty-chromaprint",
@@ -2237,7 +2237,7 @@ dependencies = [
 
 [[package]]
 name = "rpodder-core"
-version = "2026.12.1-rc.2"
+version = "2026.12.1-rc.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2251,7 +2251,7 @@ dependencies = [
 
 [[package]]
 name = "rpodder-db"
-version = "2026.12.1-rc.2"
+version = "2026.12.1-rc.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "rpodder-feed"
-version = "2026.12.1-rc.2"
+version = "2026.12.1-rc.3"
 dependencies = [
  "chrono",
  "encoding_rs",
@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "rpodder-server"
-version = "2026.12.1-rc.2"
+version = "2026.12.1-rc.3"
 dependencies = [
  "anyhow",
  "argon2",
