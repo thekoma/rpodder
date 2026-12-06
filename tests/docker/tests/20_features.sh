@@ -19,11 +19,18 @@ ft_settings() { # body
 # feature list under test.
 ft_cache_backend=$(http_body "${RPODDER_URL}/api/admin/cache" -u "$AUTH_HEADER" | jq -r '.backend')
 
-# --- 1. The admin's list: 9 features, the disk cache on ---
+# --- 1. The admin's list: 10 features, the disk cache on, no plugin enabled ---
 status=$(http_status "$FT_API" -u "$AUTH_HEADER")
 assert_status "features: admin GET" "200" "$status"
 body=$(ft_list)
-assert_json "features: 9 features" "$body" '.features | length' "9"
+assert_json "features: 10 features" "$body" '.features | length' "10"
+# The default build has Il Post built in, and run-integration.sh mounts the
+# shell plugin; 20_providers.sh enables it later, from empty volumes.
+FT_PLUGINS='[.features[] | select(.id == "plugins")] | first'
+assert_json "features: plugins are configured" "$body" "$FT_PLUGINS | .configured" "true"
+assert_json "features: plugins are off" "$body" "$FT_PLUGINS | .state" "off"
+assert_json "features: plugins installed, none enabled" "$body" \
+  "$FT_PLUGINS | .reason | startswith(\"Installed, none enabled\")" "true"
 if [ "$ft_cache_backend" = "disk" ]; then
   # A nearly full runner disk gives attention.
   assert_json "features: disk cache is on or attention" "$body" \

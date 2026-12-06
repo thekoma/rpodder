@@ -156,22 +156,38 @@ pub fn notify_work() {
 /// Its fingerprints never count as evidence for other podcasts, and its
 /// segments are shown only to its subscribers.
 pub async fn podcast_is_private(db: &Db, podcast_id: Uuid) -> Result<bool, AppError> {
+    let urls = podcast_urls_ordered(db, podcast_id).await?;
+    Ok(urls.iter().any(|url| is_likely_private_url(url)))
+}
+
+/// Whether the podcast's primary address (the one it was created with) looks
+/// private. A provider sync adopts episodes only from such podcasts: a
+/// tokenized alias added to a public podcast does not make its episodes
+/// adoptable (docs/specs/provider-plugins.md, "Episodes that belong to another
+/// podcast").
+pub(crate) async fn primary_url_is_private(db: &Db, podcast_id: Uuid) -> Result<bool, AppError> {
+    let urls = podcast_urls_ordered(db, podcast_id).await?;
+    Ok(urls.first().is_some_and(|url| is_likely_private_url(url)))
+}
+
+/// Every address of the podcast, the primary one (lowest `order`) first.
+async fn podcast_urls_ordered(db: &Db, podcast_id: Uuid) -> Result<Vec<String>, AppError> {
     let urls: Vec<(String,)> = match db {
         Db::Postgres(pool) => {
-            sqlx::query_as("SELECT url FROM podcast_urls WHERE podcast_id = $1")
+            sqlx::query_as("SELECT url FROM podcast_urls WHERE podcast_id = $1 ORDER BY \"order\"")
                 .bind(podcast_id)
                 .fetch_all(pool)
                 .await
         }
         Db::Sqlite(pool) => {
-            sqlx::query_as("SELECT url FROM podcast_urls WHERE podcast_id = ?")
+            sqlx::query_as("SELECT url FROM podcast_urls WHERE podcast_id = ? ORDER BY \"order\"")
                 .bind(podcast_id.to_string())
                 .fetch_all(pool)
                 .await
         }
     }
     .map_err(|e| AppError::Internal(e.to_string()))?;
-    Ok(urls.iter().any(|(url,)| is_likely_private_url(url)))
+    Ok(urls.into_iter().map(|(url,)| url).collect())
 }
 
 /// Whether a request about `podcast_id` concerns a private feed: the URL the

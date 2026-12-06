@@ -80,6 +80,17 @@ Optional subsystem (Cargo feature `audio-analysis`, on by default; `RPODDER_AUDI
 - **Surfaces**: `GET /api/2/me/segments`, `has_segments` in `episodes.json`, segments mirrored into the chapters API, `/api/admin/analysis*`, the `rpodder analysis` CLI, Prometheus metrics (`rpodder_analysis_*`, `rpodder_segments`, `rpodder_segment_reports`) and the web player's seek-bar markers.
 - **Reports** (migration `007_segment_reports`): `POST`/`DELETE /api/2/me/segments/report` record one report per user and segment. A segment reported by 2 users or an admin is suppressed for everyone. `replace_for_episode` updates rows whose id a recompute reuses instead of deleting them, so reports follow segment identity and cascade away with segments that change.
 
+## Provider plugins
+
+Plugins read podcasts from services behind a login and rpodder serves them as RSS under `/feeds/{provider}/…`. Design: [specs/provider-plugins.md](specs/provider-plugins.md). Operator view: [Provider plugins](src/admin-guide/providers.md).
+
+- **Media** (design: [specs/provider-media.md](specs/provider-media.md)): a plugin whose `describe` sets `media: true` downloads the audio of episodes without a public link. The feed points their enclosures to `/feeds/{provider}/{podcast}/media/{episode}`, and the file goes through the shared episode cache: the media route claims a cache entry for a follower, the cache worker calls the plugin's `media` with a destination file, the size limit and the rate, and a `file` answer of an audio type and the announced size becomes a ready entry served like any cached episode (a `url` answer fails the download for now) (key `episodes/<uuid>.bin`, served name from the mime type). With the cache off these episodes are skipped.
+- **Prefetch** (`cache/prefetch.rs`): while the cache has no listener download running, it claims one entry at a time for the newest `RPODDER_CACHE_PREFETCH_EPISODES` episodes of followed podcasts of running media plugins, ordered by followers, then by rank across podcasts. It counts toward the daily analysis cap and pauses while the plugin's health is `auth`, `blocked` or `limited`.
+- **Resolve** (`providers/resolve.rs`): `POST /api/2/me/providers/resolve` picks the plugin that lists the page's host in `describe.sources`, calls its `resolve`, stores the podcast as `resolved` (kept by the sync while someone follows it, up to 2000 per plugin) and syncs its episodes under the plugin's sync lock.
+- **Catalogues** (`routes/providers.rs`, `filing.rs`): `/providers` shows one card per plugin from `GET /api/2/me/providers` (counts, followed podcasts, a cover strip) and pages each catalogue through `GET /api/2/me/providers/{id}/podcasts`, sorted and filed by letter in Rust on every request, with no cache. A plugin may declare a PNG or WebP icon in `describe`, parsed once at registration (`providers/icon.rs`) and served by `GET /api/2/me/providers/{id}/icon`. Design: [specs/providers-tessere.md](specs/providers-tessere.md).
+- **Calls outside the main process** (`providers/plugin_call.rs`): `media` and `resolve` of an external plugin run on a fresh process started for that call, with a timeout that kills its process group, so a long download never blocks syncs.
+- **Credentials**: a `media` or `resolve` answer `auth` sets the plugin's health to `auth`, which stops syncs, downloads and resolve until an admin saves new settings.
+
 ## Authentication Flow
 
 gpodder clients use HTTP Basic Auth. The flow:

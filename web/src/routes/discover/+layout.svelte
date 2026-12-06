@@ -30,7 +30,9 @@
     { href: '/discover/trending', label: 'Trending', match: (p: string) => p === '/discover/trending' },
   ];
 
-  let onPodcast = $derived(page.url.pathname.startsWith('/discover/podcast'));
+  let onPodcast = $derived(
+    page.url.pathname.startsWith('/discover/podcast') || page.url.pathname.startsWith('/discover/episode'),
+  );
 </script>
 
 {#if visible}

@@ -6,6 +6,7 @@
   import { browser } from '$app/env';
   import ContinueListening from '#lib/components/ContinueListening.svelte';
   import Cover from '#lib/components/Cover.svelte';
+  import ProviderMark from '#lib/components/ProviderMark.svelte';
   import Holdings from '#lib/components/Holdings.svelte';
   import AddFeed from '#lib/components/AddFeed.svelte';
   import { normalizeUrl } from '#lib/playerLogic.js';
@@ -273,7 +274,10 @@
                   <a href="/discover/podcast?url={encodeURIComponent(sub.url)}" class="flex items-center gap-3 sm:gap-4 flex-1 min-w-0">
                     <Cover src={sub.info?.logo_url} title={sub.title} size="md" />
                     <span class="min-w-0">
-                      <span class="block font-semibold leading-snug line-clamp-2 group-hover:underline">{sub.title}</span>
+                      <span class="flex items-start gap-1.5 min-w-0">
+                        <span class="font-semibold leading-snug line-clamp-2 group-hover:underline min-w-0">{sub.title}</span>
+                        {#if sub.info?.provider}<span class="shrink-0 pt-[3px]"><ProviderMark provider={sub.info.provider} size="mark" /></span>{/if}
+                      </span>
                       <span class="block text-sm text-ink-2 truncate">{sub.info?.author || feedFallbackTitle(sub.url)}</span>
                       {#if holdings}
                         <span class="sm:hidden flex items-center gap-2 mt-1">

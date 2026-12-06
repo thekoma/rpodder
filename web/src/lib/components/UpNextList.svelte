@@ -6,6 +6,7 @@
   import { normalizeUrl } from '#lib/playerLogic.js';
   import { readAll } from '#lib/positions.js';
   import { formatClock, plural } from '#lib/format.js';
+  import { episodeLink } from '#lib/episodeLink.js';
   import { clearAllUpNext, moveUpNext, reloadUpNext, removeUpNext, upNext } from '#lib/upNext.svelte.js';
   import {
     dropIndex, itemLabel, labelText, movedMessage, resumeInfo, toPlayerEpisode, totalSeconds,
@@ -14,7 +15,8 @@
   import EpisodeMenu from './EpisodeMenu.svelte';
 
   // `idPrefix` is the tablist's, so focus can go back to the Up next tab.
-  let { username, idPrefix }: { username: string; idPrefix: string } = $props();
+  // `onOpen` runs when a title link is followed: the phone sheet closes itself with it.
+  let { username, idPrefix, onOpen }: { username: string; idPrefix: string; onOpen?: () => void } = $props();
 
   const hintId = $props.id();
 
@@ -232,6 +234,7 @@
         {@const label = itemLabel(item, i)}
         {@const resume = resumeInfo(positions[normalizeUrl(item.episode_url)] ?? null, item.duration)}
         {@const inPlayer = playingKey === normalizeUrl(item.episode_url)}
+        {@const href = episodeLink(item.podcast_url, item.episode_url)}
         <li style:transform={drag ? `translateY(${offset(i, drag)}px)` : undefined}
           class="relative flex items-center gap-2 px-1 py-2 border-b border-rule
             {lifted ? 'z-10 bg-sunk shadow-[var(--shadow)] rounded-md' : ''}
@@ -248,7 +251,12 @@
           </button>
           <Cover src={item.podcast_logo_url} title={item.podcast_title} size="list" />
           <div class="flex-1 min-w-0">
-            <p class="text-sm font-semibold leading-[1.3] line-clamp-2" title={item.title}>{item.title}</p>
+            {#if href}
+              <a {href} title={item.title} onclick={() => onOpen?.()}
+                class="block text-sm font-semibold leading-[1.3] line-clamp-2 hover:underline underline-offset-[3px]">{item.title}</a>
+            {:else}
+              <p class="text-sm font-semibold leading-[1.3] line-clamp-2" title={item.title}>{item.title}</p>
+            {/if}
             <p class="mt-[3px] flex items-center gap-x-2 flex-wrap text-xs text-ink-3">
               {#if inPlayer}<span class="font-semibold text-ink-2">in the player</span>{/if}
               <span class="truncate min-w-0">{item.podcast_title}</span>

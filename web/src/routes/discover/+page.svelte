@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { Search, LoaderCircle, Rss, BookOpen, Plus, Check } from '@lucide/svelte';
-  import { searchAll, getToplist, getTopTags, getPodcastsForTag, getSsoInfo, type PodcastInfo, type TagInfo, type ExternalPodcast } from '#lib/api.js';
+  import { Search, LoaderCircle, Rss, BookOpen, Plus, Check, BookmarkCheck } from '@lucide/svelte';
+  import { searchAll, getToplist, getTopTags, getPodcastsForTag, getSsoInfo, type PodcastInfo, type TagInfo, type ExternalPodcast, type SearchProvider } from '#lib/api.js';
   import { auth, isAuthError, sessionExpired } from '#lib/auth.svelte.js';
   import { subscribe } from '#lib/webDevice.js';
   import { browser } from '$app/env';
@@ -13,6 +13,7 @@
   let query = $state('');
   let localResults = $state<PodcastInfo[]>([]);
   let externalResults = $state<ExternalPodcast[]>([]);
+  let providerResults = $state<SearchProvider[]>([]);
   let topPodcasts = $state<PodcastInfo[]>([]);
   let tags = $state<TagInfo[]>([]);
   let categoryPodcasts = $state<Map<string, PodcastInfo[]>>(new Map());
@@ -46,8 +47,8 @@
 
   function handleSearch() {
     clearTimeout(searchTimeout);
-    if (isUrl) { feedUrl = feedUrlFromText(query) ?? ''; localResults = []; externalResults = []; searching = false; return; }
-    if (!query.trim()) { localResults = []; externalResults = []; searching = false; return; }
+    if (isUrl) { feedUrl = feedUrlFromText(query) ?? ''; clearResults(); searching = false; return; }
+    if (!query.trim()) { clearResults(); searching = false; return; }
     searching = true;
     const q = query;
     searchTimeout = setTimeout(() => {
@@ -55,9 +56,16 @@
         if (q !== query) return;
         localResults = r.local;
         externalResults = uniqueByUrl(r.external);
+        providerResults = r.providers;
         searching = false;
       }).catch(() => { searching = false; });
     }, 300);
+  }
+
+  function clearResults() {
+    localResults = [];
+    externalResults = [];
+    providerResults = [];
   }
 
   async function subscribeUrl(url: string, title: string) {
@@ -103,6 +111,37 @@
     </div>
   {:else if query.trim()}
     <div class="space-y-8">
+      {#each providerResults as provider (provider.id)}
+        <section aria-labelledby="provider-{provider.id}-heading" class="space-y-3">
+          <h2 id="provider-{provider.id}-heading" class="text-base font-bold">From {provider.name}</h2>
+          <ul class="panel divide-y divide-rule">
+            {#each provider.podcasts as podcast (podcast.url)}
+              {@const href = `/discover/podcast?url=${encodeURIComponent(podcast.url)}`}
+              <li class="flex items-center gap-4 pl-4 pr-3 py-3 hover:bg-panel-2 transition-colors">
+                <a {href} class="group flex gap-4 flex-1 min-w-0">
+                  <Cover src={podcast.logo_url} title={podcast.title} size="md" />
+                  <span class="min-w-0 self-center">
+                    <span class="font-semibold leading-snug line-clamp-2 sm:line-clamp-1 group-hover:underline">{podcast.title}</span>
+                    {#if podcast.author}<span class="block text-sm text-ink-2 truncate">{podcast.author}</span>{/if}
+                    {#if podcast.description}<span class="text-sm text-ink-3 mt-0.5 line-clamp-1">{plainText(podcast.description)}</span>{/if}
+                  </span>
+                </a>
+                {#if podcast.subscribed || added.has(podcast.url)}
+                  <a {href} class="btn btn-secondary btn-sm shrink-0 sm:min-w-[7.375rem]">
+                    <BookmarkCheck class="w-4 h-4 text-primary" aria-hidden="true" /> Subscribed
+                  </a>
+                {:else}
+                  <button type="button" onclick={() => subscribeUrl(podcast.url, podcast.title)} disabled={subscribing === podcast.url}
+                    class="btn btn-secondary btn-sm shrink-0 sm:min-w-[7.375rem]">
+                    <Plus class="w-4 h-4" aria-hidden="true" /> {subscribing === podcast.url ? 'Adding…' : 'Subscribe'}
+                  </button>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/each}
+
       {#if localResults.length > 0}
         <section aria-labelledby="local-heading" class="space-y-3">
           <h2 id="local-heading" class="text-base font-bold">On this server</h2>
@@ -112,9 +151,9 @@
                 <a href="/discover/podcast?url={encodeURIComponent(podcast.url)}" class="group flex gap-4 px-4 py-3 hover:bg-panel-2 transition-colors">
                   <Cover src={podcast.logo_url} title={podcast.title} size="md" />
                   <span class="min-w-0">
-                    <span class="block font-semibold leading-snug line-clamp-1 group-hover:underline">{podcast.title}</span>
+                    <span class="font-semibold leading-snug line-clamp-2 sm:line-clamp-1 group-hover:underline">{podcast.title}</span>
                     {#if podcast.author}<span class="block text-sm text-ink-2 truncate">{podcast.author}</span>{/if}
-                    {#if podcast.description}<span class="block text-sm text-ink-3 mt-0.5 line-clamp-1">{plainText(podcast.description)}</span>{/if}
+                    {#if podcast.description}<span class="text-sm text-ink-3 mt-0.5 line-clamp-1">{plainText(podcast.description)}</span>{/if}
                   </span>
                 </a>
               </li>
@@ -132,9 +171,9 @@
                 <a href="/discover/podcast?url={encodeURIComponent(podcast.url)}" class="group flex gap-4 flex-1 min-w-0">
                   <Cover src={podcast.logo_url} title={podcast.title} size="md" />
                   <span class="min-w-0">
-                    <span class="block font-semibold leading-snug line-clamp-1 group-hover:underline">{podcast.title}</span>
+                    <span class="font-semibold leading-snug line-clamp-2 sm:line-clamp-1 group-hover:underline">{podcast.title}</span>
                     {#if podcast.author}<span class="block text-sm text-ink-2 truncate">{podcast.author}</span>{/if}
-                    {#if podcast.description}<span class="block text-sm text-ink-3 mt-0.5 line-clamp-1">{plainText(podcast.description)}</span>{/if}
+                    {#if podcast.description}<span class="text-sm text-ink-3 mt-0.5 line-clamp-1">{plainText(podcast.description)}</span>{/if}
                   </span>
                 </a>
                 {#if auth.loggedIn}
@@ -153,7 +192,7 @@
         </section>
       {/if}
 
-      {#if !searching && localResults.length === 0 && externalResults.length === 0}
+      {#if !searching && providerResults.length === 0 && localResults.length === 0 && externalResults.length === 0}
         <div class="panel p-6 space-y-2 text-center">
           <p class="font-semibold">No podcasts match “{query}”</p>
           <p class="text-sm text-ink-2">Try fewer words, or paste the feed address if you have it.</p>

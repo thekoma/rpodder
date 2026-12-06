@@ -1,7 +1,7 @@
 use axum::{
     Extension,
     extract::{Json, Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use std::collections::HashMap;
@@ -10,11 +10,13 @@ use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use rpodder_core::own_feeds::{self, parse_own_feed};
 use rpodder_core::repo::{DeviceRepo, EpisodeActionRepo, EpisodeRepo, PodcastRepo};
 use rpodder_core::types::{EpisodeAction, EpisodeActionType, LatestPlay, LatestPlaysFilter};
-use rpodder_core::url::normalize_url;
+use rpodder_core::url::{normalize_url, podcast_key};
 
 use crate::middleware::auth::AuthUser;
+use crate::routes::helpers::{FeedLinks, UploadGate};
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -144,9 +146,12 @@ pub async fn upload_episode_actions(
         Err(_) => match serde_json::from_str::<Vec<EpisodeActionUpload>>(&raw_body) {
             Ok(actions) => UploadBody { actions },
             Err(e) => {
+                // Neither the body nor serde's text, which can quote a value:
+                // podcast URLs may carry a feed token.
                 tracing::warn!(
-                    error = %e,
-                    body = &raw_body[..raw_body.len().min(500)],
+                    category = ?e.classify(),
+                    line = e.line(),
+                    column = e.column(),
                     "failed to parse episode actions upload"
                 );
                 return Err(StatusCode::BAD_REQUEST);
@@ -161,6 +166,7 @@ pub async fn upload_episode_actions(
     let timestamp = super::helpers::sync_cursor();
     let update_urls: Vec<Vec<String>> = Vec::new();
     let mut devices: HashMap<String, Uuid> = HashMap::new();
+    let mut gate = UploadGate::new(auth_user.0.id);
 
     for action_input in &body.actions {
         let action_type = parse_action_type(&action_input.action).ok_or(StatusCode::BAD_REQUEST)?;
@@ -170,25 +176,24 @@ pub async fn upload_episode_actions(
             return Err(StatusCode::BAD_REQUEST);
         }
 
-        // Normalize URLs
-        let podcast_url = normalize_url(&action_input.podcast);
+        // Normalize URLs. An own media URL loses the reader's token
+        // (docs/specs/provider-media.md, "Episode URLs in sync outputs").
         let episode_url = if action_input.episode.is_empty() {
             continue; // Skip actions without episode URL
         } else {
-            normalize_url(&action_input.episode)
+            own_feeds::feed_base()
+                .and_then(|base| base.canonical_media(&action_input.episode))
+                .unwrap_or_else(|| normalize_url(&action_input.episode))
+        };
+        // The key the podcast is stored under; None drops the action.
+        let Some(podcast_url) = gate.accept(&state, &action_input.podcast).await? else {
+            continue;
         };
 
-        // Resolve podcast
-        let (podcast, _) = with_repo!(state, |repo| {
-            PodcastRepo::get_or_create_for_url(&repo, &podcast_url).await
-        })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        // Resolve episode
-        let (episode, _) = with_repo!(state, |repo| {
-            EpisodeRepo::get_or_create_for_url(&repo, podcast.id, &episode_url).await
-        })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let Some(episode) = upload_episode(&state, &mut gate, &podcast_url, &episode_url).await?
+        else {
+            continue;
+        };
 
         // Resolve device (optional): an existing device always matches; an
         // unknown one is auto-created like gpodder.net does, unless its id
@@ -277,6 +282,48 @@ pub async fn upload_episode_actions(
     }))
 }
 
+/// The episode an upload names, under the podcast key `UploadGate::accept`
+/// returned; None drops the item. Under an own feed URL (a provider podcast)
+/// only an existing episode is taken: uploads never create an episode there.
+/// Elsewhere the podcast and the episode are created as before, and the item
+/// is dropped when the episode belongs to a provider podcast the user cannot
+/// access (an episode URL is unique, whatever podcast URL the client named).
+pub(crate) async fn upload_episode(
+    state: &AppState,
+    gate: &mut UploadGate,
+    podcast_key: &str,
+    episode_url: &str,
+) -> Result<Option<rpodder_core::types::Episode>, StatusCode> {
+    if parse_own_feed(podcast_key).is_some() {
+        let podcast = with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, podcast_key)
+            .await)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let Some(podcast) = podcast else {
+            return Ok(None);
+        };
+        return with_repo!(state, |repo| EpisodeRepo::find_by_url(
+            &repo,
+            podcast.id,
+            episode_url
+        )
+        .await)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let (podcast, _) = with_repo!(state, |repo| {
+        PodcastRepo::get_or_create_for_url(&repo, podcast_key).await
+    })
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (episode, _) = with_repo!(state, |repo| {
+        EpisodeRepo::get_or_create_for_url(&repo, podcast.id, episode_url).await
+    })
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if gate.accept_episode(state, episode.podcast_id).await? {
+        Ok(Some(episode))
+    } else {
+        Ok(None)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GET /api/2/episodes/{username}.json
 // ---------------------------------------------------------------------------
@@ -286,6 +333,7 @@ pub async fn download_episode_actions(
     Path(username_json): Path<String>,
     Extension(auth_user): Extension<AuthUser>,
     Query(params): Query<EpisodeQuery>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
     let username = strip_json_suffix(&username_json);
     if auth_user.0.username.to_lowercase() != username.to_lowercase() {
@@ -321,7 +369,7 @@ pub async fn download_episode_actions(
 
     // Resolve podcast filter; an unknown podcast has no actions
     let podcast_uuid = if let Some(podcast_url) = &params.podcast {
-        let podcast_url = normalize_url(podcast_url);
+        let podcast_url = podcast_key(podcast_url);
         let podcast = with_repo!(state, |repo| {
             PodcastRepo::find_by_url(&repo, &podcast_url).await
         })
@@ -363,11 +411,23 @@ pub async fn download_episode_actions(
     .map(|d| (d.id, d.device_id))
     .collect();
 
+    let links = FeedLinks::for_urls(
+        &state,
+        &headers,
+        auth_user.0.id,
+        actions.iter().flat_map(|a| {
+            [a.podcast_ref_url.as_deref(), a.episode_ref_url.as_deref()]
+                .into_iter()
+                .flatten()
+        }),
+    )
+    .await?;
+
     let response_actions: Vec<EpisodeActionResponse> = actions
         .into_iter()
         .map(|a| EpisodeActionResponse {
-            podcast: a.podcast_ref_url.unwrap_or_default(),
-            episode: a.episode_ref_url.unwrap_or_default(),
+            podcast: links.link(&a.podcast_ref_url.unwrap_or_default()),
+            episode: links.link(&a.episode_ref_url.unwrap_or_default()),
             action: action_type_str(a.action).to_string(),
             device: a.device_id.and_then(|id| device_uids.get(&id).cloned()),
             timestamp: Some(a.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string()),
@@ -473,7 +533,7 @@ pub async fn positions(
     Extension(auth_user): Extension<AuthUser>,
     Query(params): Query<PositionsQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let podcast_url = normalize_url(&params.podcast);
+    let podcast_url = podcast_key(&params.podcast);
     let podcast = with_repo!(state, |repo| {
         PodcastRepo::find_by_url(&repo, &podcast_url).await
     })

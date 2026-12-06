@@ -117,6 +117,8 @@ services:
       RPODDER_CACHE_DIR: /app/data/cache
     volumes:
       - release-cache:/app/data/cache
+      # Installed provider plugins survive a recreated container.
+      - providers-data:/app/data/providers
     healthcheck:
       <<: *rpodder-healthcheck
     depends_on:
@@ -181,3 +183,4 @@ volumes:
   target-cache:
   sqlite-data:
   release-cache:
+  providers-data:

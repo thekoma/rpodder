@@ -45,6 +45,7 @@ pub enum FeatureId {
     Registration,
     Directory,
     PodcastIndex,
+    Plugins,
     Metrics,
     WebUi,
 }
@@ -59,6 +60,7 @@ impl FeatureId {
             FeatureId::Registration => "registration",
             FeatureId::Directory => "directory",
             FeatureId::PodcastIndex => "podcast_index",
+            FeatureId::Plugins => "plugins",
             FeatureId::Metrics => "metrics",
             FeatureId::WebUi => "web_ui",
         }
@@ -152,7 +154,7 @@ pub struct Feature {
     pub recipes: &'static [Recipe],
 }
 
-pub static CATALOGUE: [Feature; 9] = [
+pub static CATALOGUE: [Feature; 10] = [
     Feature {
         id: FeatureId::Cache,
         group: Group::Audio,
@@ -222,6 +224,16 @@ pub static CATALOGUE: [Feature; 9] = [
         has_test: true,
         docs: docs!("admin-guide/external-search/"),
         recipes: recipes::PODCAST_INDEX,
+    },
+    Feature {
+        id: FeatureId::Plugins,
+        group: Group::Integrations,
+        label: "Provider plugins",
+        summary: "Adds podcasts from services that have no public feed.",
+        settings: Some("providers"),
+        has_test: false,
+        docs: docs!("admin-guide/providers/"),
+        recipes: recipes::PLUGINS,
     },
     Feature {
         id: FeatureId::Metrics,

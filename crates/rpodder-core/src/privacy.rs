@@ -3,37 +3,60 @@
 //! These feeds should not be exposed in the public directory to avoid
 //! leaking paid subscription tokens.
 
-/// Check if a feed URL likely contains an access token or API key.
+use crate::own_feeds::{FeedBase, feed_base};
+
+/// Check if a feed URL is private: one of rpodder's own provider feeds, or a
+/// URL that likely contains an access token or API key.
 ///
 /// Heuristics:
 /// - Path segments with long random-looking strings (base64, hex)
 /// - Query parameters with token-like names
 /// - Very long query strings
 pub fn is_likely_private_url(url: &str) -> bool {
-    // Check query parameters for token-like keys
-    if let Some(query_start) = url.find('?') {
-        let query = &url[query_start + 1..];
-        let token_params = [
-            "token=",
-            "key=",
-            "auth=",
-            "access=",
-            "api_key=",
-            "apikey=",
-            "secret=",
-            "pass=",
-            "password=",
-            "credential=",
-            "sid=",
-            "access_token=",
-            "api-key=",
-        ];
-        let query_lower = query.to_lowercase();
-        for param in &token_params {
-            if query_lower.contains(param) {
-                return true;
-            }
-        }
+    is_likely_private_url_with(feed_base(), url)
+}
+
+/// [`is_likely_private_url`] against an explicit feed base: an own feed URL
+/// of `base` is private, before any token heuristic.
+pub fn is_likely_private_url_with(base: Option<&FeedBase>, url: &str) -> bool {
+    if base.is_some_and(|b| b.parse(url).is_some()) {
+        return true;
+    }
+    looks_tokenized(url)
+}
+
+/// Query parameter names that carry an access token or a key. Copied in
+/// `web/src/lib/episodeLink.ts`; a node test there keeps the two lists equal.
+const TOKEN_PARAMS: [&str; 13] = [
+    "token=",
+    "key=",
+    "auth=",
+    "access=",
+    "api_key=",
+    "apikey=",
+    "secret=",
+    "pass=",
+    "password=",
+    "credential=",
+    "sid=",
+    "access_token=",
+    "api-key=",
+];
+
+/// Whether `url` has a token-like query parameter (`token=`, `key=`,
+/// `auth=`…). Only the query is read: a long id in the path, common in media
+/// URLs, does not count.
+pub fn has_token_query(url: &str) -> bool {
+    url.split_once('?').is_some_and(|(_, query)| {
+        let query = query.to_lowercase();
+        TOKEN_PARAMS.iter().any(|param| query.contains(param))
+    })
+}
+
+/// The token heuristics.
+fn looks_tokenized(url: &str) -> bool {
+    if has_token_query(url) {
+        return true;
     }
 
     // Parse the path and check for random-looking segments
@@ -127,6 +150,46 @@ fn looks_like_token(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_query_reads_only_the_query() {
+        assert!(has_token_query("https://cdn.example.com/a.mp3?token=abc"));
+        assert!(has_token_query(
+            "https://cdn.example.com/a.mp3?x=1&API_KEY=z"
+        ));
+        assert!(!has_token_query("https://cdn.example.com/a.mp3?ref=feed"));
+        assert!(!has_token_query("https://cdn.example.com/a.mp3"));
+        // A long id in the path is not a token for this check.
+        assert!(!has_token_query(
+            "https://www.podtrac.com/pts/redirect.mp3/dovetail.prxu.org/7057/c0abbff3-ae98-4e23-a389-5ee0fd824f51/ep.mp3"
+        ));
+    }
+
+    #[test]
+    fn own_feed_urls_are_private() {
+        let base = FeedBase::new("http://rpodder.test").unwrap();
+        let own = base.feed_url("ilpost", "123");
+        assert!(is_likely_private_url_with(Some(&base), &own));
+        assert!(is_likely_private_url_with(
+            Some(&base),
+            "HTTP://rpodder.test:80/feeds/ilpost/123.xml"
+        ));
+        // Without a base, only the token heuristics decide.
+        assert!(!is_likely_private_url_with(None, &own));
+        assert!(is_likely_private_url_with(
+            None,
+            &format!("{own}?token=abc123")
+        ));
+        assert_eq!(
+            is_likely_private_url_with(None, &own),
+            looks_tokenized(&own)
+        );
+        // Another host is an ordinary feed URL.
+        assert!(!is_likely_private_url_with(
+            Some(&base),
+            "http://other.test/feeds/ilpost/123.xml"
+        ));
+    }
 
     #[test]
     fn detects_token_in_path() {

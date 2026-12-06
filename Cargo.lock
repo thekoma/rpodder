@@ -1168,6 +1168,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "html-escape"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d45ed4d99334da2a2f221504e8ffc8ad09baf2a452b154465a976bfde697b004"
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2114,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "rpodder-audio"
-version = "2026.12.0"
+version = "2026.12.1-rc.2"
 dependencies = [
  "rubato",
  "rusty-chromaprint",
@@ -2127,10 +2133,11 @@ dependencies = [
 
 [[package]]
 name = "rpodder-core"
-version = "2026.12.0"
+version = "2026.12.1-rc.2"
 dependencies = [
  "anyhow",
  "chrono",
+ "percent-encoding",
  "serde",
  "serde_json",
  "thiserror",
@@ -2140,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "rpodder-db"
-version = "2026.12.0"
+version = "2026.12.1-rc.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2155,7 +2162,7 @@ dependencies = [
 
 [[package]]
 name = "rpodder-feed"
-version = "2026.12.0"
+version = "2026.12.1-rc.2"
 dependencies = [
  "chrono",
  "encoding_rs",
@@ -2171,11 +2178,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpodder-provider-ilpost"
+version = "0.3.0"
+source = "git+https://github.com/thekoma/rpodder-provider-ilpost?tag=v0.3.0#3527d2c86a5eb321ba311238b438f37c17c9f878"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "html-escape",
+ "reqwest",
+ "rpodder-provider-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "rpodder-provider-sdk"
+version = "0.3.0"
+source = "git+https://github.com/thekoma/rpodder-provider-sdk?tag=v0.3.0#2ea93ea9a41b53d232c79bfeb4c2a132ae9449a2"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "rpodder-server"
-version = "2026.12.0"
+version = "2026.12.1-rc.2"
 dependencies = [
  "anyhow",
  "argon2",
+ "async-trait",
  "axum",
  "axum-extra",
  "base64 0.23.1",
@@ -2193,6 +2232,8 @@ dependencies = [
  "rpodder-core",
  "rpodder-db",
  "rpodder-feed",
+ "rpodder-provider-ilpost",
+ "rpodder-provider-sdk",
  "rust-embed",
  "serde",
  "serde_json",
@@ -2204,6 +2245,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "urlencoding",
  "uuid",
 ]

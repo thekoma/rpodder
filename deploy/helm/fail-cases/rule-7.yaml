@@ -1,0 +1,10 @@
+# expect: persistence.plugins mounts at /app/data/providers
+persistence:
+  plugins:
+    enabled: true
+controllers:
+  rpodder:
+    containers:
+      main:
+        env:
+          RPODDER_PROVIDERS_DIR: /data/plugins

@@ -18,12 +18,12 @@ Below it, the features come in four groups, one row each:
 |-------|----------|
 | Audio | Episode cache, Audio analysis |
 | Access | Single sign-on, Email (SMTP), Registration, Public directory |
-| Integrations | Podcast Index search |
+| Integrations | Podcast Index search, Provider plugins |
 | Operations | Metrics, Web UI |
 
 A row has a lamp, a one-line reason (with "· 3 min ago" when the state has a start time), and a list of what the feature needs. "Needs" lines must be met for the feature to work. "Better with" lines are optional. A row can also have:
 
-- a **Settings** link, to the feature's section in Server settings (Episode cache and Audio analysis);
+- a **Settings** link, to the feature's section in Server settings (Episode cache, Audio analysis and Provider plugins);
 - a **Test** button, for features that talk to something outside rpodder (see [The Test button](#the-test-button));
 - a **How to turn it on**, **How to change it** or **How to fix it** section with [recipes](#recipes).
 
@@ -58,6 +58,28 @@ A failure clears only through evidence: a later Test that passes, or, for the ca
 
 !!! note
     When a Test passes but the cache failed at start-up, the lamp stays Failing until you restart. The reason then ends "The Test passes now: restart to apply."
+
+## Provider plugins
+
+The **Provider plugins** row says whether the [provider plugins](providers.md) work. It reads the plugin list and the plugins loaded at start-up, and never calls a plugin.
+
+| Lamp | When | Example reason |
+|------|------|----------------|
+| Failing | A plugin installed from GitHub is enabled but did not load at start-up, usually because its file was lost with a container that had no volume | "Not loaded: youtube" |
+| Off | No plugin is installed, or none is enabled and none has an update notice | "No plugins installed", "Installed, none enabled: Il Post" |
+| Attention | A plugin is enabled but `RPODDER_BASE_URL` is not set, so its feeds have no address | "Needs a public base URL for feed links (RPODDER_BASE_URL)" |
+| Attention | A plugin wants a look: its last check failed, its process is down, its last sync failed, or an update disabled it until you fill in its settings | "YouTube: Credentials rejected · 12 min ago" |
+| On | Plugins are enabled and none needs anything | "Enabled: Il Post, YouTube" |
+
+When several plugins want a look, the reason names the first and counts the rest ("… (+1 more)").
+
+The row lists three requirements:
+
+- **Needs** a public base URL for feed links (`RPODDER_BASE_URL`). Plugin feeds point at rpodder itself, so it needs its own public address.
+- **Better with** a writable directory at the plugins path, to install plugins. The server checks it at start-up. The built-in plugins work without it.
+- **Better with** a volume holding that directory, so installed plugins survive a restart. The server cannot tell a volume from the container's own disk, so this line always reads "Not checked". [Provider plugins](providers.md#on-the-status-page) says which volume holds them in each deployment.
+
+Plugins have no Test: each plugin's card in Server settings has **Sync now**. The row's **Settings** link opens the Providers section of Server settings.
 
 ## The Test button
 

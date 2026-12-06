@@ -1,7 +1,13 @@
 // rpodder API client
 import type { SkipReport } from './skipReport';
+import { resolveOutcome, type ResolveBody, type ResolveOutcome } from './providers';
 
 const API_BASE = import.meta.env.VITE_API_BASE || '';
+
+/** A path of this API as the browser loads it, for `<img src>` and the like. */
+export function apiUrl(path: string): string {
+  return `${API_BASE}${path}`;
+}
 
 async function request(path: string, options: RequestInit = {}): Promise<Response> {
   const resp = await fetch(`${API_BASE}${path}`, {
@@ -10,6 +16,8 @@ async function request(path: string, options: RequestInit = {}): Promise<Respons
     headers: {
       'Content-Type': 'application/json',
       ...options.headers,
+      // Provider feed URLs come back without the user's token: the web UI compares canonical URLs.
+      'X-Rpodder-Canonical-Feeds': '1',
     },
   });
   return resp;
@@ -87,6 +95,16 @@ export interface PodcastInfo {
   logo_url?: string;
   author?: string;
   language?: string;
+  /** Set when a provider plugin publishes the podcast and the caller can read it. */
+  provider?: PodcastProvider;
+}
+
+/** The plugin behind a provider podcast, as podcast.json and episodes.json name it. */
+export interface PodcastProvider {
+  id: string;
+  name: string;
+  /** `/api/2/me/providers/{id}/icon?v=…`, or null for the monogram. */
+  icon_url: string | null;
 }
 
 export async function getPodcastInfo(url: string): Promise<PodcastInfo | null> {
@@ -166,6 +184,8 @@ export interface HistoryItem {
   podcast_title: string;
   podcast_url: string;
   episode_title: string;
+  /** The episode's primary URL, token-free; "" when there is no page to open (tokened feeds). */
+  episode_url: string;
   action: string;
   timestamp: string;
   position?: number;
@@ -196,6 +216,8 @@ export interface MeInfo {
   episode_cache?: boolean;
   /** Admins only: how many features are in attention or failing (the Status badge). */
   attention?: number;
+  /** The user can read at least one provider that has podcasts; absent on servers without providers. */
+  providers?: boolean;
 }
 
 /** `null` when the server can't answer; throws `ApiError` (401) when the session no longer holds. */
@@ -451,9 +473,28 @@ export interface ExternalPodcast {
   source: string;
 }
 
+/** A provider podcast the signed-in user can read that matches a search. */
+export interface SearchProviderPodcast {
+  /** The canonical feed URL: subscribe and open the podcast page with it. */
+  url: string;
+  title: string;
+  description: string;
+  author: string | null;
+  logo_url: string | null;
+  subscribed: boolean;
+}
+
+export interface SearchProvider {
+  id: string;
+  name: string;
+  podcasts: SearchProviderPodcast[];
+}
+
 export interface CombinedSearchResult {
   local: PodcastInfo[];
   external: ExternalPodcast[];
+  /** Empty unless the browser's session can read a matching provider podcast. */
+  providers: SearchProvider[];
 }
 
 export async function getTrending(lang?: string, max: number = 20): Promise<ExternalPodcast[]> {
@@ -466,7 +507,7 @@ export async function getTrending(lang?: string, max: number = 20): Promise<Exte
 
 export async function searchAll(query: string): Promise<CombinedSearchResult> {
   const resp = await request(`/api/2/search/all?q=${encodeURIComponent(query)}`);
-  if (!resp.ok) return { local: [], external: [] };
+  if (!resp.ok) return { local: [], external: [], providers: [] };
   return resp.json();
 }
 
@@ -590,14 +631,36 @@ export async function uploadSubscriptionChanges(
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message?: string) {
+  /** The config keys a 422 is about (`invalid_value`, `missing_config`, `unknown_field`). */
+  fields?: string[];
+  /** The machine code of a `{"error", "message"}` body, such as `busy` or `replaces_builtin`. */
+  code?: string;
+  constructor(status: number, message?: string, fields?: string[], code?: string) {
     super(message ?? `HTTP ${status}`);
     this.name = 'ApiError';
     this.status = status;
+    this.fields = fields;
+    this.code = code;
   }
 }
 
 const enc = encodeURIComponent;
+
+/** The error of a non-2xx answer: the body's `message`, `fields` and `error` code when it has them. */
+async function errorFrom(resp: Response): Promise<ApiError> {
+  let body: unknown = null;
+  try {
+    body = await resp.json();
+  } catch {
+    // empty or not JSON: the error is the bare status
+  }
+  if (!isObject(body) || typeof body.message !== 'string') return new ApiError(resp.status);
+  const fields = Array.isArray(body.fields) && body.fields.every(f => typeof f === 'string')
+    ? (body.fields as string[])
+    : undefined;
+  const code = typeof body.error === 'string' ? body.error : undefined;
+  return new ApiError(resp.status, body.message, fields, code);
+}
 
 async function strictRequest(path: string, options: RequestInit = {}): Promise<Response> {
   let resp: Response;
@@ -606,7 +669,7 @@ async function strictRequest(path: string, options: RequestInit = {}): Promise<R
   } catch (e) {
     throw new ApiError(0, e instanceof Error ? e.message : 'Network error');
   }
-  if (!resp.ok) throw new ApiError(resp.status);
+  if (!resp.ok) throw await errorFrom(resp);
   return resp;
 }
 
@@ -1004,7 +1067,20 @@ export async function reportSkips(r: SkipReport): Promise<void> {
   }
 }
 
-export interface EpisodeData { description?: string | null; released?: string | null; duration?: number | null }
+export interface EpisodeData {
+  title?: string;
+  /** The episode's primary URL: the one the episode list shows. */
+  url?: string;
+  podcast_title?: string;
+  podcast_url?: string;
+  description?: string | null;
+  released?: string | null;
+  duration?: number | null;
+  filesize?: number | null;
+  mimetype?: string | null;
+  /** Whether `url` is the audio rather than the episode's web page. */
+  media?: boolean;
+}
 
 /** The episode's description and dates (the mygpo `data/episode.json`); null on any failure. */
 export async function getEpisodeData(podcastUrl: string, episodeUrl: string): Promise<EpisodeData | null> {
@@ -1015,6 +1091,11 @@ export async function getEpisodeData(podcastUrl: string, episodeUrl: string): Pr
   } catch {
     return null;
   }
+}
+
+/** The episode, or an ApiError (404 = not in the catalog, or a podcast the caller can't read). */
+export function fetchEpisode(podcastUrl: string, episodeUrl: string): Promise<EpisodeData> {
+  return strictJson<EpisodeData>(`/api/2/data/episode.json?podcast=${enc(podcastUrl)}&url=${enc(episodeUrl)}`);
 }
 
 // --- Shared episode cache ---
@@ -1170,4 +1251,226 @@ export async function getAdminCache(): Promise<AdminCache | null> {
   } catch {
     return null;
   }
+}
+
+// --- Provider plugins (docs/specs/provider-plugins.md, "HTTP API") ---
+
+export type ProviderFieldKind = 'text' | 'secret' | 'number' | 'bool' | 'select' | 'text_list';
+export type ProviderConfigValue = string | number | boolean | string[] | null;
+
+export interface ProviderConfigField {
+  key: string;
+  label: string;
+  kind: ProviderFieldKind;
+  required: boolean;
+  help?: string | null;
+  default?: unknown;
+  options?: { value: string; label: string }[];
+  /** A `secret` edited in a multi-line field, such as a cookies.txt. */
+  multiline?: boolean;
+}
+
+export interface ProviderSyncReport {
+  podcasts: number;
+  podcasts_invalid: number;
+  episodes_new: number;
+  episodes_adopted: number;
+  episodes_skipped_no_media: number;
+  episodes_skipped_foreign: number;
+}
+
+export type ProviderAccess = 'all' | 'users';
+
+export interface AdminProvider {
+  id: string;
+  /** The id when the plugin is missing. */
+  name: string;
+  version: string | null;
+  origin: 'builtin' | 'file' | 'github' | 'missing';
+  repo: string | null;
+  installed_tag: string | null;
+  latest_tag: string | null;
+  update_available: boolean;
+  /** The last time the latest release was read. */
+  latest_checked_at: string | null;
+  /** Null unless the plugin is an external process. */
+  process: 'running' | 'down' | null;
+  process_message: string | null;
+  config_version: number | null;
+  enabled: boolean;
+  access: ProviderAccess;
+  users: string[];
+  attention: { reason: string; detail: string | null } | null;
+  config_fields: ProviderConfigField[];
+  /** One key per schema field; a secret is always null. */
+  config: Record<string, ProviderConfigValue>;
+  secrets_set: string[];
+  health: { status: string; message: string | null; checked_at: string | null } | null;
+  syncing: boolean;
+  last_sync_at: string | null;
+  last_sync_error: string | null;
+  last_sync_report: ProviderSyncReport | null;
+  podcasts: number;
+}
+
+export interface AdminProviders {
+  feeds_enabled: boolean;
+  dir: string;
+  /** Where the active GitHub token comes from; never the token. */
+  github_token_source: 'saved' | 'environment' | null;
+  /** Whether RPODDER_GITHUB_TOKEN is set. */
+  github_token_env: boolean;
+  providers: AdminProvider[];
+}
+
+export interface CheckFailure {
+  /** The plugin id; empty for a check that could not start. */
+  id: string;
+  code: string;
+  message: string;
+}
+
+/** The outcome of Check for updates. */
+export interface UpdateCheck {
+  checked: number;
+  updates: number;
+  failed: CheckFailure[];
+  error: CheckFailure | null;
+}
+
+/** A key left out of `config` is unchanged; a secret set to `""` is cleared. */
+export interface AdminProviderPatch {
+  enabled?: boolean;
+  access?: ProviderAccess;
+  users?: string[];
+  config?: Record<string, ProviderConfigValue>;
+}
+
+export interface MyProviderPodcast {
+  /** The canonical feed URL: subscribe and open the podcast page with it. */
+  url: string;
+  /** `url` with the user's token, for podcast apps. */
+  feed_url: string;
+  title: string;
+  description: string;
+  author: string | null;
+  logo_url: string | null;
+  subscribed: boolean;
+}
+
+/** One card of /providers: a provider the user can read and its catalogue's summary. */
+export interface MyProvider {
+  id: string;
+  name: string;
+  icon_url: string | null;
+  /** The card offers "Add from {name}". */
+  adds_pages: boolean;
+  total: number;
+  /** Every podcast of the catalogue the user subscribes to, in catalogue order. */
+  followed: MyProviderPodcast[];
+  /** Up to 7 cover URLs from the start of the catalogue. */
+  strip: string[];
+}
+
+export interface ProviderCatalogRow {
+  url: string;
+  feed_url: string;
+  title: string;
+  author: string | null;
+  logo_url: string | null;
+  subscribed: boolean;
+  /** The drawer the row is filed under: "#" or A-Z. */
+  letter: string;
+}
+
+/** A page of one provider's catalogue, in catalogue order. */
+export interface ProviderCatalogPage {
+  total: number;
+  /** Podcasts that match `q` (all of them without it). */
+  matched: number;
+  offset: number;
+  limit: number;
+  podcasts: ProviderCatalogRow[];
+  /** Where each letter starts in the matched list. */
+  letters: { letter: string; offset: number }[];
+}
+
+const providerPath = (id: string) => `/api/admin/providers/${enc(id)}`;
+
+export async function getAdminProviders(): Promise<AdminProviders> {
+  return strictJson<AdminProviders>('/api/admin/providers');
+}
+
+export async function putAdminProvider(id: string, patch: AdminProviderPatch): Promise<AdminProvider> {
+  return strictJson<AdminProvider>(providerPath(id), { method: 'PUT', body: JSON.stringify(patch) });
+}
+
+export async function syncAdminProvider(id: string): Promise<AdminProvider> {
+  return strictJson<AdminProvider>(`${providerPath(id)}/sync`, { method: 'POST' });
+}
+
+/** Always sends `accept: true`: the form's risk checkbox is required. */
+export async function installAdminProvider(repo: string, replaceBuiltin = false): Promise<AdminProvider> {
+  return strictJson<AdminProvider>('/api/admin/providers/install', {
+    method: 'POST',
+    body: JSON.stringify({ repo, accept: true, replace_builtin: replaceBuiltin }),
+  });
+}
+
+export async function updateAdminProvider(id: string): Promise<AdminProvider> {
+  return strictJson<AdminProvider>(`${providerPath(id)}/update`, { method: 'POST' });
+}
+
+export async function deleteAdminProvider(id: string): Promise<void> {
+  await strictRequest(providerPath(id), { method: 'DELETE' });
+}
+
+/** Reads the latest release of every plugin installed from GitHub now. A 409 has `code === 'busy'`. */
+export async function checkProviderUpdates(): Promise<{ check: UpdateCheck; list: AdminProviders }> {
+  return strictJson<{ check: UpdateCheck; list: AdminProviders }>('/api/admin/providers/check-updates', {
+    method: 'POST',
+  });
+}
+
+/** `null` removes the saved token, so RPODDER_GITHUB_TOKEN applies again if set. */
+export async function putGithubToken(token: string | null): Promise<void> {
+  await strictRequest('/api/admin/providers/github-token', { method: 'PUT', body: JSON.stringify({ token }) });
+}
+
+export async function getMyProviders(): Promise<MyProvider[]> {
+  return strictJson<MyProvider[]>('/api/2/me/providers');
+}
+
+export async function getProviderPodcasts(
+  id: string,
+  p: { offset?: number; limit?: number; q?: string },
+): Promise<ProviderCatalogPage> {
+  const params = new URLSearchParams();
+  if (p.offset) params.set('offset', String(p.offset));
+  if (p.limit) params.set('limit', String(p.limit));
+  if (p.q) params.set('q', p.q);
+  const query = params.toString();
+  return strictJson<ProviderCatalogPage>(`/api/2/me/providers/${enc(id)}/podcasts${query ? `?${query}` : ''}`);
+}
+
+/**
+ * A pasted address turned into a plugin's podcast by the plugin that handles its site. A 401 or 403
+ * is thrown, so the caller's session-expired path handles it; every other answer is an outcome.
+ */
+export async function resolveProviderUrl(url: string): Promise<ResolveOutcome> {
+  try {
+    const body = await strictJson<ResolveBody>('/api/2/me/providers/resolve', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    });
+    return resolveOutcome(200, undefined, body);
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status === 401 || e.status === 403) throw e;
+    return resolveOutcome(e.status, e.code);
+  }
+}
+
+/** A new feed token: every link with the old one stops working. */
+export async function rotateFeedToken(): Promise<{ token: string }> {
+  return strictJson<{ token: string }>('/api/2/me/feed-token', { method: 'POST' });
 }

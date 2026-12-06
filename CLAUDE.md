@@ -116,6 +116,8 @@ config/             Example config, systemd service
 .github/workflows/  CI (test/clippy/fmt/integration) + Release (build+push to ghcr.io)
 ```
 
+**Provider plugins** live in their own repos: [`rpodder-provider-sdk`](https://github.com/thekoma/rpodder-provider-sdk) (the contract, the stdio protocol, the process host) and [`rpodder-provider-ilpost`](https://github.com/thekoma/rpodder-provider-ilpost) (compiled in behind the `provider-ilpost` feature). `crates/rpodder-server/Cargo.toml` takes both as git dependencies pinned to a tag (see `docs/specs/provider-plugins.md`). To change them, change, test and tag in their repo, then move the tag here.
+
 ## Key Design Decisions
 
 - **Repo trait pattern**: `rpodder-core/src/repo.rs` defines 20 async traits. `rpodder-db` implements them for PG + SQLite.
@@ -128,7 +130,7 @@ config/             Example config, systemd service
 - **Feed updater**: Background loop every 30min. Each feed's next check follows its publishing rhythm (a quarter of the median gap between recent episodes, 1–24h; at most 6h from 10 subscribers, 1h from 100; weekly when nobody subscribes), retry with backoff, skips private feeds. Opening a podcast page (`episodes.json` page 0) re-reads a feed not checked for an hour (`feed_updater::refresh_if_stale`).
 - **Episode actions**: Accepts both `{"actions":[...]}` and bare `[...]` array (Kasts compat). Timestamp as string or integer.
 - **AppState**: `{ db: Arc<Db>, config: Arc<AppConfig> }`.
-- **Feature map**: `/status` (ex `/admin`, which redirects) lists the nine optional features from `crates/rpodder-server/src/features/` with a lamp (Off, On, Attention, Failing, Not in this build), requirements, a Test button where a probe exists, and recipes (Helm, compose, Env). Server settings (`/settings`, behind the gear in the bar, admins only) holds the limits by feature and the Users list; personal settings are `/account`. A brass count badge on the Status tab counts features in Attention or Failing (`attention` in `/api/2/me`, admins only), and `rpodder_feature_state{feature,state}` exports the same. The Helm and compose recipes are `include_str!`ed from `deploy/helm/rpodder/ci/` and `deploy/compose/`, so a change there is a binary change. Spec: `docs/specs/server-status-settings.md`.
+- **Feature map**: `/status` (ex `/admin`, which redirects) lists the ten optional features from `crates/rpodder-server/src/features/` with a lamp (Off, On, Attention, Failing, Not in this build), requirements, a Test button where a probe exists, and recipes (Helm, compose, Env). Server settings (`/settings`, behind the gear in the bar, admins only) holds the limits by feature and the Users list; personal settings are `/account`. A brass count badge on the Status tab counts features in Attention or Failing (`attention` in `/api/2/me`, admins only), and `rpodder_feature_state{feature,state}` exports the same. The Helm and compose recipes are `include_str!`ed from `deploy/helm/rpodder/ci/` and `deploy/compose/`, so a change there is a binary change. Spec: `docs/specs/server-status-settings.md`.
 
 ## Configuration
 
@@ -147,7 +149,7 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_OAUTH_CLIENT_ID` | | OAuth2 client ID |
 | `RPODDER_OAUTH_CLIENT_SECRET` | | OAuth2 client secret |
 | `RPODDER_OAUTH_ADMIN_GROUP` | | OIDC group name for admin role (e.g. `admins`) |
-| `RPODDER_BASE_URL` | | Public URL for callbacks |
+| `RPODDER_BASE_URL` | | Public URL for callbacks and provider feed links; needed for provider feeds. Once provider podcasts exist, `serve` refuses to start if it changes (`rpodder providers rebase` moves them) |
 | `RPODDER_PODCASTINDEX_KEY` | | Podcast Index API key (free, from podcastindex.org) |
 | `RPODDER_PODCASTINDEX_SECRET` | | Podcast Index API secret |
 | `RPODDER_METRICS_ENABLED` | `false` | Enable dedicated metrics server |
@@ -172,8 +174,13 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_CACHE_RETENTION_DAYS` | `30` | Delete an entry unused for this many days (1-365); editable in Server settings |
 | `RPODDER_CACHE_MAX_GB` | `20` | Cache size cap in GiB (1-100000); editable in Server settings |
 | `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend: keep this much free space in GiB, `0` = off; editable in Server settings |
+| `RPODDER_CACHE_PREFETCH_EPISODES` | `3` | Newest episodes of each followed plugin podcast without a public audio link downloaded ahead into the cache (0-50, `0` = only on play); counts in `ANALYSIS_DAILY_MB`; editable in Server settings |
+| `RPODDER_PROVIDERS_DIR` | `./data/providers` | External provider plugin files and their `.state/`; `/app/data/providers` in the image and the Helm chart (on `sqlite-data` or `providers-data`) |
+| `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` | `12` | Check GitHub for new releases of installed plugins every N hours (1-168); env or config file only |
+| `RPODDER_PROVIDERS_GITHUB_API` | `https://api.github.com` | GitHub API for the plugin installer; tests point it at a mock |
+| `RPODDER_GITHUB_TOKEN` | | GitHub token for plugin installs and update checks (raises the API rate limit); a token saved in Server settings → Providers takes its place; never logged or returned by an API |
 
-The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`), the three cache limits and the cache switch can be overridden in Server settings (the gear in the bar, admins only; /status links there); the env var is the default and a row in `instance_settings` overrides it.
+The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`), the four cache limits (retention, size, low space, prefetch) and the cache switch can be overridden in Server settings (the gear in the bar, admins only; /status links there); the env var is the default and a row in `instance_settings` overrides it.
 
 ## Gotchas / Known Issues
 

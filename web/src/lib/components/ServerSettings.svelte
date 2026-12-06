@@ -56,6 +56,7 @@
       { name: 'retention_days', label: 'Keep unused episodes', unit: 'days', hint: 'An episode nobody played for this long is deleted.' },
       { name: 'max_gb', label: 'Maximum size', unit: 'GB', hint: 'Above it, the least recently played episodes are deleted.' },
       { name: 'low_space_gb', label: 'Keep free on the disk', unit: 'GB', hint: 'Below it, the least recently played episodes are deleted, 20 at a time. 0: off.' },
+      { name: 'prefetch_episodes', label: 'Plugin episodes downloaded ahead', unit: 'episodes', hint: 'Newest episodes of followed plugin podcasts without a public audio link, kept in the cache. 0: only when played.' },
     ],
   };
 
