@@ -57,6 +57,11 @@ impl Episode {
         self.duration.hash(&mut h);
         self.filesize.hash(&mut h);
         self.mimetype.hash(&mut h);
+        // Added after the other fields and only when present, so an episode
+        // without an item image keeps its stored hash.
+        if let Some(u) = &self.image_url {
+            u.hash(&mut h);
+        }
         h.finish() as i64
     }
 }
@@ -87,6 +92,9 @@ pub struct Episode {
     pub duration: Option<i64>,
     pub filesize: Option<i64>,
     pub mimetype: Option<String>,
+    /// The item's own cover (`<itunes:image>`, `<media:thumbnail>`), if any.
+    #[serde(default)]
+    pub image_url: Option<String>,
     pub content_hash: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -241,6 +249,9 @@ pub struct LatestPlay {
     pub podcast_logo_url: Option<String>,
     pub episode_url: String,
     pub episode_title: Option<String>,
+    /// The episode's own cover, if its item has one.
+    #[serde(default)]
+    pub episode_image_url: Option<String>,
     pub mimetype: Option<String>,
     pub position: i32,
     /// The action's total, else the episode's duration.
@@ -1128,6 +1139,36 @@ pub struct CacheUsage {
     pub bytes: i64,
     pub preparing: i64,
     pub oldest_used: Option<DateTime<Utc>>,
+}
+
+/// One cached cover source (docs/specs/image-cache.md, "Data"): both
+/// variants of the image share this row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageSource {
+    pub id: Uuid,
+    /// sha256 hex of the source URL; the URL itself is never stored.
+    pub source_hash: String,
+    /// `ready` or `failed`.
+    pub state: String,
+    /// `jpg` or `png`; set when ready, kept when a ready row turns failed.
+    pub ext: Option<String>,
+    /// Both variants together.
+    pub bytes: i64,
+    /// An error code, never a URL.
+    pub error: Option<String>,
+    pub attempts: i32,
+    pub next_attempt_at: Option<DateTime<Utc>>,
+    pub fetched_at: Option<DateTime<Utc>>,
+    pub last_used_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Image cache totals: `images` counts ready rows, `bytes` sums every row
+/// that still has files (`ext` set), in either state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageUsage {
+    pub images: i64,
+    pub bytes: i64,
 }
 
 /// Result of `EpisodeCacheRepo::claim_entry`.

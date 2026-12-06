@@ -363,7 +363,7 @@
     <!-- The catalog card -->
     <article class="catalog-card shadow-[var(--shadow)]">
       <div class="p-5 sm:p-6 flex flex-col sm:flex-row gap-5 sm:gap-6">
-        <Cover src={podcast.logo_url} title={podcast.title} size="lg" />
+        <Cover src={podcast.cover_url} title={podcast.title} size="lg" />
         <div class="flex-1 min-w-0 space-y-4">
           <div>
             <h1 class="text-[1.625rem] sm:text-[1.875rem] font-bold tracking-[-0.02em] leading-tight">{podcast.title}</h1>
@@ -466,7 +466,7 @@
             {@const href = episodeLink(dataUrl, ep.url)}
             <li class="flex gap-3 sm:gap-4 px-3 sm:px-4 py-3.5 {r.loaded ? 'bg-red-soft/40' : ''}">
               <PlayButton
-                episode={{ url: ep.url ?? '', title: ep.title, podcastUrl: dataUrl, podcastTitle: podcast.title, imageUrl: podcast.logo_url, duration: ep.duration }}
+                episode={{ url: ep.url ?? '', title: ep.title, podcastUrl: dataUrl, podcastTitle: podcast.title, imageUrl: ep.cover_url ?? podcast.cover_url ?? null, duration: ep.duration }}
                 playable={isPlayable(ep)} />
               <div class="min-w-0 flex-1">
                 <div class="flex items-start justify-between gap-3">

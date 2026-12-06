@@ -98,6 +98,15 @@ async fn settings_config_then_admin_override_then_reset() {
         body["cache"]["prefetch_episodes"],
         json!({"value": 3, "config": 3, "source": "config", "min": 0, "max": 50})
     );
+    assert_eq!(names("images"), ["max_mb", "retention_days"]);
+    assert_eq!(
+        body["images"]["max_mb"],
+        json!({"value": 512, "config": 512, "source": "config", "min": 16, "max": 100_000})
+    );
+    assert_eq!(
+        body["images"]["retention_days"],
+        json!({"value": 90, "config": 90, "source": "config", "min": 1, "max": 365})
+    );
     assert_eq!(body["fixed"]["analysis_workers"], 1);
     assert_eq!(body["fixed"]["analysis_start_delay_max_minutes"], 60);
     assert_eq!(body["fixed"]["cache_backend"], "off");
@@ -161,7 +170,7 @@ async fn settings_config_then_admin_override_then_reset() {
     assert_eq!(live.cache().max_bytes, 40 * GIB);
     let (status, body) = app.get(&root.cookie, URI).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body.as_object().unwrap().len(), 3, "{body}");
+    assert_eq!(body.as_object().unwrap().len(), 4, "{body}");
     assert!(body["analysis"].get("cache_warning").is_none());
 }
 
@@ -398,4 +407,38 @@ async fn analysis_worker_reads_live_settings() {
         .unwrap()
         .unwrap();
     assert_eq!(job.status, JobStatus::Unsupported);
+}
+
+#[tokio::test]
+async fn images_settings_round_trip() {
+    let app = TestApp::new().await;
+    let root = admin(&app, "root").await;
+    let (status, body) = put_json(
+        &app,
+        &root.cookie,
+        json!({"images": {"max_mb": 1024, "retention_days": 7}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["images"]["max_mb"]["value"], 1024);
+    assert_eq!(body["images"]["max_mb"]["source"], "admin");
+    assert_eq!(body["images"]["retention_days"]["value"], 7);
+    let images = app.state.settings.images();
+    assert_eq!(images.max_bytes, 1024 * MIB as u64);
+    assert_eq!(images.retention_days, 7);
+
+    for bad in [
+        json!({"images": {"max_mb": 15}}),
+        json!({"images": {"max_mb": 100_001}}),
+        json!({"images": {"retention_days": 0}}),
+    ] {
+        let (status, body) = put_json(&app, &root.cookie, bad.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} {body}");
+    }
+    assert_eq!(app.state.settings.images().max_bytes, 1024 * MIB as u64);
+
+    let (status, body) = put_json(&app, &root.cookie, json!({"images": {"max_mb": null}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["images"]["max_mb"]["source"], "config");
+    assert_eq!(app.state.settings.images().max_bytes, 512 * MIB as u64);
 }

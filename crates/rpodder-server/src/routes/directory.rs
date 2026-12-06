@@ -12,6 +12,7 @@ use rpodder_core::repo::{EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo
 use rpodder_core::types::{CutRow, Podcast, PodcastCuts, SegmentKind};
 use rpodder_core::url::{normalize_url, podcast_key};
 
+use crate::images::{ImageCache, cover_for, scaled_logo_for};
 use crate::middleware::auth::AuthUser;
 use crate::routes::analysis_requests::{AnalysisView, analysis_views};
 use crate::routes::helpers::require_podcast_read;
@@ -53,8 +54,17 @@ pub struct PodcastResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub website: Option<String>,
     pub subscribers: i64,
+    /// The publisher's logo, as the feed gives it (gpodder clients).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logo_url: Option<String>,
+    /// mygpo's field: rpodder's 160 px copy of the logo, absolute; only with
+    /// `RPODDER_BASE_URL` set (docs/specs/image-cache.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scaled_logo_url: Option<String>,
+    /// The web's cover: rpodder's copy of the logo, relative (the original
+    /// when the image cache is off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -95,6 +105,10 @@ pub struct EpisodeResponse {
     /// Whether the episode's primary URL is a media file rather than its web
     /// page (the rule of the episode list).
     pub media: bool,
+    /// The item's own cover (signed when the image cache is on); absent when
+    /// the feed gives none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,7 +168,7 @@ pub async fn trending(
 ) -> Result<impl IntoResponse, StatusCode> {
     let max = params.max.unwrap_or(20).clamp(1, 50);
     let results = crate::podcast_index::trending(&state.config, max, params.lang.as_deref()).await;
-    Ok(Json(results))
+    Ok(Json(external_covers(state.images.as_deref(), results)))
 }
 
 pub async fn search_external(
@@ -162,7 +176,7 @@ pub async fn search_external(
     Query(params): Query<SearchQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let external = crate::podcast_index::search(&state.config, &params.q).await;
-    Ok(Json(external))
+    Ok(Json(external_covers(state.images.as_deref(), external)))
 }
 
 // ---------------------------------------------------------------------------
@@ -228,6 +242,7 @@ pub async fn search_all(
         .into_iter()
         .filter(|e| !local_urls.contains(e.url.as_str()))
         .collect();
+    let external = external_covers(state.images.as_deref(), external);
 
     // The body depends on the caller (the providers group).
     Ok((
@@ -362,7 +377,7 @@ pub async fn podcast_data(
     let echo = echo_url(&params.url, &podcast_key(&params.url));
     Ok(Json(PodcastResponse {
         provider,
-        ..podcast_to_response(podcast, &echo)
+        ..podcast_to_response(podcast, &echo, state.images.as_deref())
     }))
 }
 
@@ -395,6 +410,10 @@ pub struct EpisodeListItem {
     /// Whether `url` is a media file (enclosure) rather than a web page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<bool>,
+    /// The episode's own cover, through the image cache; absent when the
+    /// item has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
     /// Audio analysis found recurring segments (intro, outro, ads) in it.
     pub has_segments: bool,
     /// The episode's analysis, for an authenticated subscriber (the web UI).
@@ -577,7 +596,9 @@ pub async fn podcast_episodes(
         .map(|e| {
             let url = urls.remove(&e.id);
             let media = url.as_deref().map(|u| primary_is_media(&e, u));
+            let cover_url = cover_for(state.images.as_deref(), e.image_url.as_deref());
             EpisodeListItem {
+                cover_url,
                 title: e.title,
                 description: if e.description.is_empty() {
                     None
@@ -601,7 +622,7 @@ pub async fn podcast_episodes(
     Ok(Json(PodcastEpisodesResponse {
         podcast: PodcastResponse {
             provider,
-            ..podcast_to_response(podcast, &echo)
+            ..podcast_to_response(podcast, &echo, state.images.as_deref())
         },
         refreshing,
         cut_summary,
@@ -691,6 +712,7 @@ type EpRow = (
     Option<i64>,
     Option<i64>,
     Option<String>,
+    Option<String>,
 );
 
 /// The episode of `podcast_id` stored under exactly `url` in `episode_urls`.
@@ -702,7 +724,8 @@ async fn episode_row(
     match &*state.db {
         Db::Postgres(pool) => sqlx::query_as(
             "SELECT (SELECT p.url FROM episode_urls p WHERE p.episode_id = e.id ORDER BY p.\"order\" LIMIT 1),
-                    e.title, e.description, e.link, e.released::text, e.duration, e.filesize, e.mimetype
+                    e.title, e.description, e.link, e.released::text, e.duration, e.filesize, e.mimetype,
+                    e.image_url
              FROM episodes e
              JOIN episode_urls eu ON eu.episode_id = e.id
              WHERE eu.url = $1 AND e.podcast_id = $2",
@@ -714,7 +737,8 @@ async fn episode_row(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
         Db::Sqlite(pool) => sqlx::query_as(
             "SELECT (SELECT p.url FROM episode_urls p WHERE p.episode_id = e.id ORDER BY p.\"order\" LIMIT 1),
-                    e.title, e.description, e.link, e.released, e.duration, e.filesize, e.mimetype
+                    e.title, e.description, e.link, e.released, e.duration, e.filesize, e.mimetype,
+                    e.image_url
              FROM episodes e
              JOIN episode_urls eu ON eu.episode_id = e.id
              WHERE eu.url = ? AND e.podcast_id = ?",
@@ -750,7 +774,7 @@ pub async fn episode_data(
     // `url` is the episode's primary URL (lowest "order", as `primary_urls`
     // and History read it), the one the episode list shows, whichever of its
     // URLs the caller sent (as mygpo does).
-    let (url, title, description, link, released, duration, filesize, mimetype) =
+    let (url, title, description, link, released, duration, filesize, mimetype, image_url) =
         episode.ok_or(StatusCode::NOT_FOUND)?;
     let link = link.filter(|l| !l.is_empty());
     let media = is_media(mimetype.as_deref(), link.as_deref(), &url);
@@ -771,6 +795,7 @@ pub async fn episode_data(
         mimetype,
         link,
         media,
+        cover_url: cover_for(state.images.as_deref(), image_url.as_deref()),
     }))
 }
 
@@ -1055,11 +1080,28 @@ impl From<PodcastRow> for rpodder_core::types::Podcast {
     }
 }
 
+/// Podcast Index results with rpodder's cover URL in `logo_url` (a web-only
+/// struct).
+pub(crate) fn external_covers(
+    images: Option<&ImageCache>,
+    list: Vec<crate::podcast_index::ExternalPodcast>,
+) -> Vec<crate::podcast_index::ExternalPodcast> {
+    list.into_iter()
+        .map(|e| crate::podcast_index::ExternalPodcast {
+            logo_url: cover_for(images, e.logo_url.as_deref()),
+            ..e
+        })
+        .collect()
+}
+
 pub(crate) fn podcast_to_response(
     p: rpodder_core::types::Podcast,
     url_hint: &str,
+    images: Option<&ImageCache>,
 ) -> PodcastResponse {
     PodcastResponse {
+        scaled_logo_url: scaled_logo_for(images, p.logo_url.as_deref()),
+        cover_url: cover_for(images, p.logo_url.as_deref()),
         url: if url_hint.is_empty() {
             String::new()
         } else {
@@ -1110,7 +1152,7 @@ async fn podcasts_to_responses(
             continue;
         }
         seen_urls.insert(dedup_key);
-        results.push(podcast_to_response(p, &url));
+        results.push(podcast_to_response(p, &url, state.images.as_deref()));
     }
     results
 }
@@ -1155,6 +1197,7 @@ mod tests {
             duration: None,
             filesize: None,
             mimetype: mimetype.map(str::to_string),
+            image_url: None,
             content_hash: 0,
             created_at: Utc::now(),
             updated_at: Utc::now(),

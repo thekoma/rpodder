@@ -12,6 +12,7 @@ mod features;
 mod feed_refresh;
 mod history;
 mod holdings;
+mod images;
 mod listening;
 mod opml_export;
 mod providers;
@@ -86,7 +87,21 @@ impl TestApp {
     /// `with_config`, with `builtins` known to the registry as its built-ins
     /// (not registered: `register` does that), so a Remove can register one
     /// again.
-    pub async fn with_builtins(mut config: Value, builtins: Vec<Arc<dyn Provider>>) -> Self {
+    pub async fn with_builtins(config: Value, builtins: Vec<Arc<dyn Provider>>) -> Self {
+        Self::build(config, builtins, None).await
+    }
+
+    /// `with_config`, with an image cache on a disk store under `dir`, a
+    /// fixed key and a fetcher that may (or may not) reach loopback.
+    pub async fn with_images(dir: &std::path::Path, allow_private: bool, config: Value) -> Self {
+        Self::build(config, Vec::new(), Some((dir.to_path_buf(), allow_private))).await
+    }
+
+    async fn build(
+        mut config: Value,
+        builtins: Vec<Arc<dyn Provider>>,
+        images: Option<(std::path::PathBuf, bool)>,
+    ) -> Self {
         // Test feeds are served on loopback.
         rpodder_feed::allow_private_addresses(true);
         // The process-wide base of rpodder's own feed URLs; every test sets
@@ -106,6 +121,27 @@ impl TestApp {
         let (cache, cache_status) =
             EpisodeCache::from_config(&config, db.clone(), settings.clone(), Some(plugins)).await;
         let feed_base = FeedBase::new(&config.base_url);
+        let images = match images {
+            Some((dir, allow_private)) => Some(
+                crate::images::ImageCache::new(crate::images::ImageCacheParts {
+                    db: db.clone(),
+                    settings: settings.clone(),
+                    store: crate::cache::store::Store::Disk(crate::cache::store::DiskStore::new(
+                        &dir,
+                    )),
+                    dir,
+                    fetcher: rpodder_feed::MediaFetcher::with_private(
+                        "rpodder-test",
+                        allow_private,
+                    ),
+                    key: [7; 32],
+                    base: feed_base.clone(),
+                })
+                .await
+                .expect("image cache"),
+            ),
+            None => None,
+        };
         let state = AppState {
             db: db.clone(),
             config: Arc::new(config),
@@ -116,6 +152,8 @@ impl TestApp {
             feature_tests: Arc::default(),
             providers,
             feed_base,
+            images,
+            images_problem: None,
         };
         let router = crate::api_router(state.clone());
         Self {
@@ -145,6 +183,14 @@ impl TestApp {
             .register(&self.state.db, provider, Origin::BuiltIn)
             .await
             .expect("provider registered")
+    }
+
+    /// The image cache (the test built the app with one).
+    pub fn images(&self) -> &Arc<crate::images::ImageCache> {
+        self.state
+            .images
+            .as_ref()
+            .expect("built with an image cache")
     }
 
     /// The episode cache (the test built the app with one).

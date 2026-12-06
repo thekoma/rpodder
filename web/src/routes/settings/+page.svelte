@@ -42,7 +42,7 @@
       settled = true;
     }
     // ServerSettings scrolls to /settings#cache once its sections exist; with both features off it
-    // renders nothing, so the off line is found here.
+    // has no such section, so the off line is found here.
     if (!showCache && !showAnalysis && !scrolled) {
       scrolled = true;
       await tick();

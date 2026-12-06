@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Covers served by rpodder** — podcast logos, Podcast Index results and, new, episode covers (the item's own `<itunes:image>` or `<media:thumbnail>`) are fetched once, stored at 600 and 160 px and served from `GET /api/2/images/…`, so a publisher CDN that blocks browsers no longer breaks them and no longer sees who looks at which podcast. The player, the mini player, the episode page and Continue listening show an episode's own cover when it has one. Server settings has an **Images** section with the space used and two limits (`RPODDER_IMAGES_MAX_MB`, 512 MB; `RPODDER_IMAGES_RETENTION_DAYS`, 90 days); covers live in `RPODDER_IMAGES_DIR` (`./data/image-cache`), or in the episode cache's S3 bucket. gpodder clients keep the publisher's `logo_url` and gain `scaled_logo_url` when `RPODDER_BASE_URL` is set.
+
 ## 2026.12.1-rc.2 — 2026-12-05
 
 ### Changed

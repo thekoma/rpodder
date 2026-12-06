@@ -8,12 +8,14 @@ pub mod postgres;
 mod postgres_analysis;
 mod postgres_cache;
 mod postgres_copies;
+mod postgres_images;
 mod postgres_providers;
 mod postgres_upnext;
 pub mod sqlite;
 mod sqlite_analysis;
 mod sqlite_cache;
 mod sqlite_copies;
+mod sqlite_images;
 mod sqlite_providers;
 mod sqlite_upnext;
 
@@ -224,6 +226,15 @@ macro_rules! cache_entry_cols {
 }
 pub(crate) use cache_entry_cols;
 
+/// The columns of an `image_sources` row, in the order both backends select them.
+macro_rules! image_source_cols {
+    () => {
+        "id, source_hash, state, ext, bytes, error, attempts, next_attempt_at, fetched_at,
+         last_used_at, created_at"
+    };
+}
+pub(crate) use image_source_cols;
+
 /// The columns of a `providers` row, in the order both backends select them.
 macro_rules! provider_cols {
     () => {
@@ -361,7 +372,7 @@ pub(crate) fn latest_plays_sql(
     let limit = limit.map(|l| format!(" LIMIT {l}")).unwrap_or_default();
     format!(
         "SELECT podcast_url, podcast_title, podcast_logo_url, episode_url, episode_title,
-                mimetype, pos, eff_total, ts, device_uid
+                episode_image_url, mimetype, pos, eff_total, ts, device_uid
          FROM (
            SELECT ea.user_id, ea.episode_id,
                   COALESCE(ea.podcast_ref_url,
@@ -369,6 +380,7 @@ pub(crate) fn latest_plays_sql(
                              WHERE pu.podcast_id = e.podcast_id AND pu.\"order\" = 0)) AS podcast_url,
                   p.title AS podcast_title, p.logo_url AS podcast_logo_url,
                   ea.episode_ref_url AS episode_url, e.title AS episode_title,
+                  e.image_url AS episode_image_url,
                   e.mimetype AS mimetype, ea.position AS pos,
                   COALESCE(NULLIF(ea.total, 0), NULLIF(e.duration, 0)){eff_total_cast} AS eff_total,
                   ea.timestamp AS ts, d.device_id AS device_uid
@@ -458,6 +470,8 @@ const MIGRATIONS: &[Migration] = migrations![
     "017_sso_subject",
     "018_providers",
     "019_provider_resolved",
+    "020_images",
+    "021_episode_image",
 ];
 
 /// Database backend, determined from the connection URL.
@@ -758,6 +772,8 @@ mod tests {
         assert_eq!(sqlite_jobs(&pool, &episodes).await, shifted());
 
         for down in [
+            include_str!("../../../migrations/sqlite/021_episode_image.down.sql"),
+            include_str!("../../../migrations/sqlite/020_images.down.sql"),
             include_str!("../../../migrations/sqlite/019_provider_resolved.down.sql"),
             include_str!("../../../migrations/sqlite/018_providers.down.sql"),
             include_str!("../../../migrations/sqlite/017_sso_subject.down.sql"),

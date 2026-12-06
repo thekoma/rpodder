@@ -1,7 +1,8 @@
 //! Instance settings an admin can change at run time (docs/specs/episode-cache.md,
 //! "Part 1: settings"). The configuration (env, TOML or the built-in default)
 //! is the default, and a row in `instance_settings` overrides it. Readers take
-//! a snapshot with [`LiveSettings::analysis`] or [`LiveSettings::cache`]; an
+//! a snapshot with [`LiveSettings::analysis`], [`LiveSettings::cache`] or
+//! [`LiveSettings::images`]; an
 //! admin update rebuilds it, so no restart is needed. There is no periodic
 //! reload: the only writers are this process's admin PUT and the cache's
 //! `state.*` warning, which is ignored here.
@@ -35,8 +36,9 @@ macro_rules! with_repo {
 }
 
 const GIB: i64 = 1 << 30;
+const MIB: i64 = 1 << 20;
 /// Groups a patch may hold. `state.*` keys belong to the server.
-const GROUPS: [&str; 2] = ["analysis", "cache"];
+const GROUPS: [&str; 3] = ["analysis", "cache", "images"];
 const STATE_PREFIX: &str = "state.";
 
 /// One admin-editable setting.
@@ -162,8 +164,23 @@ static CACHE_ENABLED: Setting = Setting {
     set: |c, v| c.cache_enabled = v == 1,
 };
 
+static IMAGES_MAX_MB: Setting = Setting {
+    key: "images.max_mb",
+    min: 16,
+    max: 100_000,
+    get: |c| from_u64(c.images_max_mb),
+    set: |c, v| c.images_max_mb = to_u64(v),
+};
+static IMAGES_RETENTION_DAYS: Setting = Setting {
+    key: "images.retention_days",
+    min: 1,
+    max: 365,
+    get: |c| i64::from(c.images_retention_days),
+    set: |c, v| c.images_retention_days = to_u32(v),
+};
+
 /// Every editable setting, in the order the admin API lists them.
-pub static SETTINGS: [&Setting; 11] = [
+pub static SETTINGS: [&Setting; 13] = [
     &BACKFILL_EPISODES,
     &EPISODES_PER_PODCAST,
     &DAILY_MB,
@@ -175,6 +192,8 @@ pub static SETTINGS: [&Setting; 11] = [
     &LOW_SPACE_GB,
     &CACHE_ENABLED,
     &PREFETCH_EPISODES,
+    &IMAGES_RETENTION_DAYS,
+    &IMAGES_MAX_MB,
 ];
 
 fn find(key: &str) -> Option<&'static Setting> {
@@ -208,11 +227,29 @@ impl From<&AppConfig> for CacheLimits {
     }
 }
 
+/// The image cache limits in effect (docs/specs/image-cache.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageLimits {
+    pub max_bytes: u64,
+    pub retention_days: u32,
+}
+
+/// Configuration values outside the range are clamped to it.
+impl From<&AppConfig> for ImageLimits {
+    fn from(cfg: &AppConfig) -> Self {
+        Self {
+            max_bytes: to_u64(IMAGES_MAX_MB.clamped(cfg).saturating_mul(MIB)),
+            retention_days: to_u32(IMAGES_RETENTION_DAYS.clamped(cfg)),
+        }
+    }
+}
+
 /// One snapshot of the settings in effect.
 #[derive(Clone)]
 pub struct Effective {
     pub analysis: AnalysisSettings,
     pub cache: CacheLimits,
+    pub images: ImageLimits,
     /// Keys with a stored override.
     pub overridden: BTreeSet<&'static str>,
     /// Each key's value as stored, or else as configured, in the units of
@@ -301,6 +338,10 @@ impl LiveSettings {
         self.read().cache
     }
 
+    pub fn images(&self) -> ImageLimits {
+        self.read().images
+    }
+
     pub fn snapshot(&self) -> Effective {
         self.read().clone()
     }
@@ -310,8 +351,8 @@ impl LiveSettings {
         (setting.get)(&self.defaults)
     }
 
-    /// `patch`: `{"analysis": {name: int|null}, "cache": {name: int|null}}`,
-    /// both groups optional; null removes the override. Everything is
+    /// `patch`: `{"analysis": {name: int|null}, "cache": {name: int|null},
+    /// "images": {name: int|null}}`, every group optional; null removes the override. Everything is
     /// validated first, then written in one transaction, then the snapshot is
     /// rebuilt from the database. An empty patch writes nothing.
     pub async fn update(
@@ -373,6 +414,7 @@ fn effective(cfg: &AppConfig, rows: &[(String, String)]) -> Effective {
     Effective {
         analysis: AnalysisSettings::from(&merged),
         cache: CacheLimits::from(&merged),
+        images: ImageLimits::from(&merged),
         values: SETTINGS.iter().map(|s| (s.key, (s.get)(&merged))).collect(),
         overridden,
     }
@@ -467,6 +509,30 @@ mod tests {
             }
         );
         assert_eq!(e.values["cache.enabled"], 1);
+        assert_eq!(
+            e.images,
+            ImageLimits {
+                max_bytes: 512 << 20,
+                retention_days: 90,
+            }
+        );
+    }
+
+    #[test]
+    fn image_limits_follow_rows_and_clamp() {
+        let e = effective(
+            &config(json!({"images_max_mb": 1})),
+            &rows(&[("images.retention_days", "7")]),
+        );
+        assert_eq!(e.images.max_bytes, 16 << 20, "clamped to 16");
+        assert_eq!(e.images.retention_days, 7);
+        assert_eq!(e.values["images.max_mb"], 1, "shown as configured");
+        let e = effective(&config(json!({})), &rows(&[("images.max_mb", "1024")]));
+        assert_eq!(e.images.max_bytes, 1024 << 20);
+        assert!(e.overridden.contains("images.max_mb"));
+        assert!(validate(&json!({"images": {"max_mb": 15}})).is_err());
+        assert!(validate(&json!({"images": {"retention_days": 366}})).is_err());
+        assert!(validate(&json!({"images": {"max_mb": 16, "retention_days": null}})).is_ok());
     }
 
     #[test]

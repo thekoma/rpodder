@@ -102,7 +102,7 @@ docker compose --profile sqlite exec rpodder-sqlite rpodder user create myuser m
 ```
 crates/
   rpodder-core/     Domain types, error types, repo traits, URL normalization, privacy detection
-  rpodder-db/       sqlx implementations for PostgreSQL + SQLite (all 20 repo traits)
+  rpodder-db/       sqlx implementations for PostgreSQL + SQLite (all 22 repo traits)
   rpodder-feed/     Feed fetching (reqwest + retry) & parsing (feed-rs), plus the media fetcher for audio analysis
   rpodder-audio/    Audio analysis: decode, Chromaprint fingerprints, matcher, recurring-segment derivation
   rpodder-server/   axum HTTP server, route handlers, auth, CLI, email, OAuth, web UI embed
@@ -120,7 +120,7 @@ config/             Example config, systemd service
 
 ## Key Design Decisions
 
-- **Repo trait pattern**: `rpodder-core/src/repo.rs` defines 20 async traits. `rpodder-db` implements them for PG + SQLite.
+- **Repo trait pattern**: `rpodder-core/src/repo.rs` defines 22 async traits. `rpodder-db` implements them for PG + SQLite.
 - **Multi-DB via sqlx**: Raw queries with `query_as::<_, Row>()` + `FromRow`. No compile-time macros (no DATABASE_URL needed).
 - **UUID v7**: all entity IDs, time-sorted.
 - **Auth**: HTTP Basic Auth + session cookies (gpodder compat) + OAuth2/OIDC SSO. Admin/user roles with `is_admin` flag.
@@ -131,6 +131,7 @@ config/             Example config, systemd service
 - **Episode actions**: Accepts both `{"actions":[...]}` and bare `[...]` array (Kasts compat). Timestamp as string or integer.
 - **AppState**: `{ db: Arc<Db>, config: Arc<AppConfig> }`.
 - **Feature map**: `/status` (ex `/admin`, which redirects) lists the ten optional features from `crates/rpodder-server/src/features/` with a lamp (Off, On, Attention, Failing, Not in this build), requirements, a Test button where a probe exists, and recipes (Helm, compose, Env). Server settings (`/settings`, behind the gear in the bar, admins only) holds the limits by feature and the Users list; personal settings are `/account`. A brass count badge on the Status tab counts features in Attention or Failing (`attention` in `/api/2/me`, admins only), and `rpodder_feature_state{feature,state}` exports the same. The Helm and compose recipes are `include_str!`ed from `deploy/helm/rpodder/ci/` and `deploy/compose/`, so a change there is a binary change. Spec: `docs/specs/server-status-settings.md`.
+- **Image cache**: covers (podcast logos, episode covers from the item's `<itunes:image>`/`<media:thumbnail>`, Podcast Index results) are fetched once through `MediaFetcher`, resized to 600 and 160 px (JPEG q80, PNG with alpha) and served from `GET /api/2/images/{mac}?u=&w=` (HMAC-signed, public, always on, independent of the episode cache). Web structs carry `cover_url` (relative); gpodder `logo_url` stays the publisher's URL and gains `scaled_logo_url` (absolute, 160 px, only with `RPODDER_BASE_URL`). Code in `crates/rpodder-server/src/images/`. Spec: `docs/specs/image-cache.md`.
 
 ## Configuration
 
@@ -175,12 +176,15 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_CACHE_MAX_GB` | `20` | Cache size cap in GiB (1-100000); editable in Server settings |
 | `RPODDER_CACHE_LOW_SPACE_GB` | `2` | Disk backend: keep this much free space in GiB, `0` = off; editable in Server settings |
 | `RPODDER_CACHE_PREFETCH_EPISODES` | `3` | Newest episodes of each followed plugin podcast without a public audio link downloaded ahead into the cache (0-50, `0` = only on play); counts in `ANALYSIS_DAILY_MB`; editable in Server settings |
+| `RPODDER_IMAGES_DIR` | `./data/image-cache` | Image cache: resized covers served from `/api/2/images/…` (always on; in the episode cache's S3 bucket under `images/` when `RPODDER_CACHE_BACKEND=s3`); `tmp/` lives here on both backends; must not equal `RPODDER_CACHE_DIR` |
+| `RPODDER_IMAGES_MAX_MB` | `512` | Image cache size cap in MiB (16-100000); editable in Server settings |
+| `RPODDER_IMAGES_RETENTION_DAYS` | `90` | Delete a cover nobody viewed for this many days (1-365); editable in Server settings |
 | `RPODDER_PROVIDERS_DIR` | `./data/providers` | External provider plugin files and their `.state/`; `/app/data/providers` in the image and the Helm chart (on `sqlite-data` or `providers-data`) |
 | `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` | `12` | Check GitHub for new releases of installed plugins every N hours (1-168); env or config file only |
 | `RPODDER_PROVIDERS_GITHUB_API` | `https://api.github.com` | GitHub API for the plugin installer; tests point it at a mock |
 | `RPODDER_GITHUB_TOKEN` | | GitHub token for plugin installs and update checks (raises the API rate limit); a token saved in Server settings → Providers takes its place; never logged or returned by an API |
 
-The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`), the four cache limits (retention, size, low space, prefetch) and the cache switch can be overridden in Server settings (the gear in the bar, admins only; /status links there); the env var is the default and a row in `instance_settings` overrides it.
+The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`), the four cache limits (retention, size, low space, prefetch) the cache switch and the two image limits (size, retention) can be overridden in Server settings (the gear in the bar, admins only; /status links there); the env var is the default and a row in `instance_settings` overrides it.
 
 ## Gotchas / Known Issues
 

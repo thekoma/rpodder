@@ -1,3 +1,4 @@
+use crate::images::{ImageCache, cover_for};
 use axum::{
     Extension,
     extract::{Json, Path, Query, State},
@@ -480,9 +481,14 @@ pub struct PositionsQuery {
 pub struct PlayItem {
     pub podcast_url: String,
     pub podcast_title: Option<String>,
+    /// The podcast's cover through the image cache.
     pub podcast_logo_url: Option<String>,
     pub episode_url: String,
     pub episode_title: Option<String>,
+    /// The episode's own cover through the image cache; absent when the
+    /// item has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
     pub mimetype: Option<String>,
     pub position: i32,
     pub total: Option<i32>,
@@ -490,20 +496,20 @@ pub struct PlayItem {
     pub device: Option<String>,
 }
 
-impl From<LatestPlay> for PlayItem {
-    fn from(p: LatestPlay) -> Self {
-        PlayItem {
-            podcast_url: p.podcast_url,
-            podcast_title: p.podcast_title,
-            podcast_logo_url: p.podcast_logo_url,
-            episode_url: p.episode_url,
-            episode_title: p.episode_title,
-            mimetype: p.mimetype,
-            position: p.position,
-            total: p.total,
-            timestamp: p.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string(),
-            device: p.device_uid,
-        }
+/// A play with its covers rewritten through the image cache.
+fn play_item(p: LatestPlay, images: Option<&ImageCache>) -> PlayItem {
+    PlayItem {
+        podcast_logo_url: cover_for(images, p.podcast_logo_url.as_deref()),
+        cover_url: cover_for(images, p.episode_image_url.as_deref()),
+        podcast_url: p.podcast_url,
+        podcast_title: p.podcast_title,
+        episode_url: p.episode_url,
+        episode_title: p.episode_title,
+        mimetype: p.mimetype,
+        position: p.position,
+        total: p.total,
+        timestamp: p.timestamp.format("%Y-%m-%dT%H:%M:%S").to_string(),
+        device: p.device_uid,
     }
 }
 
@@ -523,7 +529,10 @@ pub async fn in_progress(
     })
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(
-        plays.into_iter().map(PlayItem::from).collect::<Vec<_>>(),
+        plays
+            .into_iter()
+            .map(|p| play_item(p, state.images.as_deref()))
+            .collect::<Vec<_>>(),
     ))
 }
 
@@ -550,5 +559,10 @@ pub async fn positions(
         EpisodeActionRepo::latest_plays(&repo, auth_user.0.id, &filter).await
     })
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(plays.into_iter().map(PlayItem::from).collect()))
+    Ok(Json(
+        plays
+            .into_iter()
+            .map(|p| play_item(p, state.images.as_deref()))
+            .collect(),
+    ))
 }

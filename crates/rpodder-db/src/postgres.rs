@@ -894,6 +894,7 @@ pub(crate) struct EpisodeRow {
     duration: Option<i64>,
     filesize: Option<i64>,
     mimetype: Option<String>,
+    image_url: Option<String>,
     content_hash: i64,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -912,6 +913,7 @@ impl From<EpisodeRow> for Episode {
             duration: r.duration,
             filesize: r.filesize,
             mimetype: r.mimetype,
+            image_url: r.image_url,
             content_hash: r.content_hash,
             created_at: r.created_at,
             updated_at: r.updated_at,
@@ -923,7 +925,7 @@ impl PgRepo {
     async fn episode_by_url(&self, url: &str) -> Result<Option<Episode>> {
         let row: Option<EpisodeRow> = sqlx::query_as(
             "SELECT e.id, e.podcast_id, e.guid, e.title, e.description, e.link,
-                    e.released, e.duration, e.filesize, e.mimetype, e.content_hash,
+                    e.released, e.duration, e.filesize, e.mimetype, e.image_url, e.content_hash,
                     e.created_at, e.updated_at
              FROM episodes e
              JOIN episode_urls eu ON eu.episode_id = e.id
@@ -992,7 +994,7 @@ impl repo::EpisodeRepo for PgRepo {
             "INSERT INTO episodes (id, podcast_id, title, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $4)
              RETURNING id, podcast_id, guid, title, description, link,
-                       released, duration, filesize, mimetype, content_hash,
+                       released, duration, filesize, mimetype, image_url, content_hash,
                        created_at, updated_at",
         )
         .bind(id)
@@ -1031,7 +1033,7 @@ impl repo::EpisodeRepo for PgRepo {
     async fn find_by_id(&self, id: Uuid) -> Result<Option<Episode>> {
         let row: Option<EpisodeRow> = sqlx::query_as(
             "SELECT id, podcast_id, guid, title, description, link,
-                    released, duration, filesize, mimetype, content_hash, created_at, updated_at
+                    released, duration, filesize, mimetype, image_url, content_hash, created_at, updated_at
              FROM episodes WHERE id = $1",
         )
         .bind(id)
@@ -1049,7 +1051,7 @@ impl repo::EpisodeRepo for PgRepo {
     ) -> Result<Vec<Episode>> {
         let rows: Vec<EpisodeRow> = sqlx::query_as(
             "SELECT id, podcast_id, guid, title, description, link,
-                    released, duration, filesize, mimetype, content_hash, created_at, updated_at
+                    released, duration, filesize, mimetype, image_url, content_hash, created_at, updated_at
              FROM episodes WHERE podcast_id = $1
              ORDER BY released DESC NULLS LAST, created_at DESC, id DESC
              LIMIT $2 OFFSET $3",
@@ -1087,7 +1089,7 @@ impl repo::EpisodeRepo for PgRepo {
         sqlx::query(
             "UPDATE episodes SET guid = $2, title = $3, description = $4, link = $5,
                     released = $6, duration = $7, filesize = $8, mimetype = $9,
-                    content_hash = $10, updated_at = $11
+                    content_hash = $10, updated_at = $11, image_url = $12
              WHERE id = $1",
         )
         .bind(episode.id)
@@ -1101,6 +1103,7 @@ impl repo::EpisodeRepo for PgRepo {
         .bind(&episode.mimetype)
         .bind(episode.content_hash)
         .bind(episode.updated_at)
+        .bind(&episode.image_url)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1110,7 +1113,7 @@ impl repo::EpisodeRepo for PgRepo {
     async fn find_by_url(&self, podcast_id: Uuid, url: &str) -> Result<Option<Episode>> {
         let row: Option<EpisodeRow> = sqlx::query_as(
             "SELECT e.id, e.podcast_id, e.guid, e.title, e.description, e.link,
-                    e.released, e.duration, e.filesize, e.mimetype, e.content_hash,
+                    e.released, e.duration, e.filesize, e.mimetype, e.image_url, e.content_hash,
                     e.created_at, e.updated_at
              FROM episodes e
              JOIN episode_urls eu ON eu.episode_id = e.id
@@ -1303,6 +1306,7 @@ impl repo::EpisodeActionRepo for PgRepo {
                 podcast_url: r.podcast_url,
                 podcast_logo_url: r.podcast_logo_url,
                 episode_url: r.episode_url,
+                episode_image_url: r.episode_image_url,
                 mimetype: r.mimetype,
                 position: r.pos,
                 total: r.eff_total.and_then(|t| i32::try_from(t).ok()),
@@ -1320,6 +1324,7 @@ struct PgLatestPlayRow {
     podcast_logo_url: Option<String>,
     episode_url: String,
     episode_title: Option<String>,
+    episode_image_url: Option<String>,
     mimetype: Option<String>,
     pos: i32,
     eff_total: Option<i64>,
@@ -1824,7 +1829,7 @@ impl repo::FavoriteRepo for PgRepo {
     async fn list_for_user(&self, user_id: Uuid) -> Result<Vec<Episode>> {
         let rows: Vec<EpisodeRow> = sqlx::query_as(
             "SELECT e.id, e.podcast_id, e.guid, e.title, e.description, e.link,
-                    e.released, e.duration, e.filesize, e.mimetype, e.created_at, e.updated_at
+                    e.released, e.duration, e.filesize, e.mimetype, e.image_url, e.content_hash, e.created_at, e.updated_at
              FROM episodes e
              JOIN favorite_episodes fe ON fe.episode_id = e.id
              WHERE fe.user_id = $1

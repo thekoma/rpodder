@@ -4,6 +4,7 @@ use crate::analysis::copy_queue::CopyQueue;
 use crate::cache::{CacheStatus, EpisodeCache};
 use crate::config::AppConfig;
 use crate::features::FeatureTests;
+use crate::images::ImageCache;
 use crate::providers::Providers;
 use crate::settings::LiveSettings;
 use rpodder_core::own_feeds::FeedBase;
@@ -31,6 +32,10 @@ pub struct AppState {
     /// core code without a state reads the process-wide copy
     /// (`own_feeds::feed_base`), which `main` sets from the same value.
     pub feed_base: Option<FeedBase>,
+    /// The image cache (docs/specs/image-cache.md); `None` when it could not
+    /// start, with the reason in `images_problem`.
+    pub images: Option<Arc<ImageCache>>,
+    pub images_problem: Option<String>,
 }
 
 impl AppState {

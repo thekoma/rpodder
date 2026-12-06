@@ -20,7 +20,7 @@ rpodder-server
 Zero infrastructure dependencies. Contains:
 
 - **`types.rs`** — All domain structs: Podcast, Episode, User, Device, Subscription, SubscriptionChange, EpisodeAction, UserSettings, SyncGroup, Tag, PodcastList, Chapter, FavoriteEpisode, Category, Session.
-- **`repo.rs`** — Async repository traits (one per aggregate root): UserRepo, DeviceRepo, SubscriptionRepo, EpisodeActionRepo, PodcastRepo, EpisodeRepo, SessionRepo, SettingsRepo, SyncGroupRepo, TagRepo, PodcastListRepo, ChapterRepo, FavoriteRepo, UpNextRepo (and the analysis, cache and settings repos).
+- **`repo.rs`** — Async repository traits (one per aggregate root): UserRepo, DeviceRepo, SubscriptionRepo, EpisodeActionRepo, PodcastRepo, EpisodeRepo, SessionRepo, SettingsRepo, SyncGroupRepo, TagRepo, PodcastListRepo, ChapterRepo, FavoriteRepo, UpNextRepo (and the analysis, cache, image cache and settings repos).
 - **`error.rs`** — AppError enum covering NotFound, Unauthorized, BadRequest, Conflict, Internal.
 
 All types use `Uuid` (v7) for IDs and `chrono::DateTime<Utc>` for timestamps.

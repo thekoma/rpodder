@@ -26,6 +26,7 @@ use rpodder_core::types::{Podcast, ProviderAccess, ProviderRow, ProviderSettings
 use rpodder_provider_sdk::{ConfigField, FieldKind, ProcessStatus, validate_value};
 
 use crate::filing::{catalog_key, file_letter};
+use crate::images::cover_for;
 use crate::middleware::auth::AuthUser;
 use crate::providers::config::{effective_config, missing_required, parse_stored};
 use crate::providers::icon::icon_url;
@@ -126,7 +127,7 @@ pub async fn my_providers(
         let strip = provider
             .podcasts
             .iter()
-            .filter_map(|e| e.podcast.logo_url.clone())
+            .filter_map(|e| cover_for(state.images.as_deref(), e.podcast.logo_url.as_deref()))
             .take(STRIP_MAX)
             .collect();
         let total = provider.podcasts.len();
@@ -140,7 +141,7 @@ pub async fn my_providers(
                 title: entry.podcast.title,
                 description: entry.podcast.description,
                 author: entry.podcast.author,
-                logo_url: entry.podcast.logo_url,
+                logo_url: cover_for(state.images.as_deref(), entry.podcast.logo_url.as_deref()),
                 subscribed: true,
             })
             .collect();
@@ -261,7 +262,7 @@ pub async fn provider_podcasts(
             url: entry.url,
             title: entry.podcast.title,
             author: entry.podcast.author,
-            logo_url: entry.podcast.logo_url,
+            logo_url: cover_for(state.images.as_deref(), entry.podcast.logo_url.as_deref()),
             subscribed: entry.subscribed,
             letter,
         })
@@ -484,7 +485,7 @@ pub(crate) async fn search(
                     title: entry.podcast.title,
                     description: entry.podcast.description,
                     author: entry.podcast.author,
-                    logo_url: entry.podcast.logo_url,
+                    logo_url: cover_for(state.images.as_deref(), entry.podcast.logo_url.as_deref()),
                     subscribed: entry.subscribed,
                 })
                 .collect();

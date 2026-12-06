@@ -827,6 +827,14 @@ pub trait InstanceSettingsRepo: Send + Sync {
         by: Option<Uuid>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Inserts the row only when the key is absent; never overwrites. Used
+    /// for server state such as `state.image_key`, shared by every replica.
+    fn insert_setting_if_absent(
+        &self,
+        key: &str,
+        value: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
 }
 
 /// At most one cached file per episode. Every write after a download is
@@ -1151,4 +1159,59 @@ pub trait ProviderRepo: Send + Sync {
         &self,
         token: &str,
     ) -> impl std::future::Future<Output = Result<Option<User>>> + Send;
+}
+
+// ---------------------------------------------------------------------------
+// Image cache (docs/specs/image-cache.md)
+// ---------------------------------------------------------------------------
+
+/// One row per cached cover source, keyed by the sha256 of its URL.
+pub trait ImageRepo: Send + Sync {
+    fn image(
+        &self,
+        source_hash: &str,
+    ) -> impl std::future::Future<Output = Result<Option<ImageSource>>> + Send;
+    /// Upsert ON CONFLICT (source_hash): state ready, ext, bytes, attempts 0,
+    /// error null, next_attempt_at null, fetched_at = last_used_at = now (id v7
+    /// on insert).
+    fn image_ready(
+        &self,
+        source_hash: &str,
+        ext: &str,
+        bytes: i64,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Upsert ON CONFLICT (source_hash): state failed, attempts = attempts + 1,
+    /// error = code, next_attempt_at; ext and bytes are kept (null and 0 on
+    /// insert), so eviction can still delete the files a formerly ready row
+    /// left; last_used_at = now. Returns the new attempts.
+    fn image_failed(
+        &self,
+        source_hash: &str,
+        code: &str,
+        next_attempt_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<i32>> + Send;
+    fn touch_image(
+        &self,
+        source_hash: &str,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Rows of either state with last_used_at < before, oldest first.
+    fn images_to_expire(
+        &self,
+        before: DateTime<Utc>,
+        limit: i64,
+    ) -> impl std::future::Future<Output = Result<Vec<ImageSource>>> + Send;
+    /// Rows with ext set (either state), least recently used first.
+    fn evictable_images(
+        &self,
+        limit: i64,
+    ) -> impl std::future::Future<Output = Result<Vec<ImageSource>>> + Send;
+    /// DELETE WHERE source_hash; deleting a missing row is not an error.
+    fn delete_image(
+        &self,
+        source_hash: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn image_usage(&self) -> impl std::future::Future<Output = Result<ImageUsage>> + Send;
 }

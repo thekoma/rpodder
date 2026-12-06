@@ -22,7 +22,7 @@ struct UpNextRow {
 
 const LIST_SQL: &str = r#"
 SELECT e.id, e.podcast_id, e.guid, e.title, '' AS description, e.link, e.released, e.duration,
-       e.filesize, e.mimetype, e.content_hash, e.created_at, e.updated_at,
+       e.filesize, e.mimetype, e.image_url, e.content_hash, e.created_at, e.updated_at,
        (SELECT s.ref_url FROM subscriptions s
          WHERE s.user_id = u.user_id AND s.podcast_id = e.podcast_id
          ORDER BY s.created_at, s.id LIMIT 1) AS podcast_url,

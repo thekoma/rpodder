@@ -59,6 +59,12 @@ pub fn new_key(ext: Option<&str>) -> String {
     format!("{EPISODES_DIR}/{}.{ext}", Uuid::now_v7())
 }
 
+/// The image cache's key for one variant: `images/<hash>-<width>.<ext>`
+/// (docs/specs/image-cache.md, "Disk layout"). Disk and S3 use the same keys.
+pub fn image_key(hash: &str, width: u32, ext: &str) -> String {
+    format!("images/{hash}-{width}.{ext}")
+}
+
 /// A key is a relative path of plain segments: ASCII alphanumerics, `.`,
 /// `-` and `_`, never `.` or `..`.
 fn check_key(key: &str) -> anyhow::Result<()> {
@@ -140,6 +146,16 @@ impl Store {
         match self {
             Store::Disk(d) => d.read_to_temp(key, tmp).await,
             Store::S3(s) => s.get_to_file(key, tmp).await,
+        }
+    }
+
+    /// The whole object in memory: `Ok(None)` when it is missing (disk
+    /// `NotFound`, S3 404), `Err` past `max` bytes or on any other error.
+    pub async fn read_bytes(&self, key: &str, max: u64) -> anyhow::Result<Option<Vec<u8>>> {
+        check_key(key)?;
+        match self {
+            Store::Disk(d) => d.read_bytes(key, max).await,
+            Store::S3(s) => s.get_bytes(key, max).await,
         }
     }
 
@@ -260,6 +276,25 @@ impl DiskStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e).context("delete cache file"),
         }
+    }
+
+    async fn read_bytes(&self, key: &str, max: u64) -> anyhow::Result<Option<Vec<u8>>> {
+        use tokio::io::AsyncReadExt;
+        let file = match tokio::fs::File::open(self.path(key)?).await {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("open cache file"),
+        };
+        let mut body = Vec::new();
+        // One byte past the cap tells a file of exactly `max` from a longer one.
+        file.take(max.saturating_add(1))
+            .read_to_end(&mut body)
+            .await
+            .context("read cache file")?;
+        if body.len() as u64 > max {
+            bail!("cache file larger than {max} bytes");
+        }
+        Ok(Some(body))
     }
 
     async fn read_to_temp(&self, key: &str, tmp: &Path) -> anyhow::Result<()> {
@@ -444,6 +479,25 @@ mod tests {
         let lost = dir.0.join("tmp/lost");
         assert!(store.read_to_temp(&key, &lost).await.is_err());
         assert!(!lost.exists());
+    }
+
+    #[tokio::test]
+    async fn disk_read_bytes_reads_caps_and_misses() {
+        let dir = TestDir::new();
+        let store = Store::Disk(DiskStore::new(&dir.0));
+        let key = image_key("abc", 160, "png");
+        assert_eq!(key, "images/abc-160.png");
+        assert_eq!(store.read_bytes(&key, 10).await.unwrap(), None);
+        store
+            .put_file(&key, &temp_file(&dir.0, "img", b"0123456789"), "image/png")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.read_bytes(&key, 10).await.unwrap().as_deref(),
+            Some(&b"0123456789"[..])
+        );
+        assert!(store.read_bytes(&key, 9).await.is_err());
+        assert!(store.read_bytes("../x", 10).await.is_err());
     }
 
     #[tokio::test]

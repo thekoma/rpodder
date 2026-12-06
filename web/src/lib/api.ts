@@ -92,7 +92,12 @@ export interface PodcastInfo {
   description: string;
   website?: string;
   subscribers: number;
+  /** The publisher's URL (gpodder field); markup shows `cover_url`. */
   logo_url?: string;
+  /** The cached cover (`/api/2/images/…`), or `logo_url` when the image cache is off. */
+  cover_url?: string;
+  /** Absolute 160 px cover for gpodder clients; absent without `RPODDER_BASE_URL`. */
+  scaled_logo_url?: string;
   author?: string;
   language?: string;
   /** Set when a provider plugin publishes the podcast and the caller can read it. */
@@ -130,6 +135,8 @@ export interface EpisodeListItem {
   analysis?: EpisodeAnalysis;
   /** Same condition as `analysis`; absent when the episode has no stored segments. */
   cut_map?: CutMap;
+  /** The item's own cover; absent when the feed gives none. */
+  cover_url?: string;
 }
 
 /** The podcast's cut totals for the caller (reported and suppressed segments left out). */
@@ -775,6 +782,8 @@ export interface PlayItem {
   podcast_url: string;
   podcast_title: string | null;
   podcast_logo_url: string | null;
+  /** The episode's own cover; absent when the feed gives none. */
+  cover_url?: string;
   episode_url: string;
   episode_title: string | null;
   mimetype: string | null;
@@ -1018,6 +1027,8 @@ export interface UpNextItem {
   podcast_url: string;
   podcast_title: string;
   podcast_logo_url: string | null;
+  /** The episode's own cover; absent when the feed gives none. */
+  cover_url?: string;
   episode_url: string;
   title: string;
   duration: number | null;
@@ -1080,6 +1091,8 @@ export interface EpisodeData {
   mimetype?: string | null;
   /** Whether `url` is the audio rather than the episode's web page. */
   media?: boolean;
+  /** The item's own cover; absent when the feed gives none. */
+  cover_url?: string;
 }
 
 /** The episode's description and dates (the mygpo `data/episode.json`); null on any failure. */
@@ -1186,15 +1199,16 @@ export interface SettingField { value: number; config: number; source: 'config' 
 export interface AdminSettings {
   analysis: Record<string, SettingField>;
   cache: Record<string, SettingField>;
+  images: Record<string, SettingField>;
   fixed: Record<string, string | number | boolean>;
 }
-export type SettingsGroup = 'analysis' | 'cache';
+export type SettingsGroup = 'analysis' | 'cache' | 'images';
 /** A name set to `null` goes back to the configuration value. */
-export type SettingsPatch = { analysis?: Record<string, number | null>; cache?: Record<string, number | null> };
+export type SettingsPatch = Partial<Record<SettingsGroup, Record<string, number | null>>>;
 export type SettingsSaveResult = { ok: true; settings: AdminSettings } | { ok: false; field?: string; error: string };
 
 function isAdminSettings(v: unknown): v is AdminSettings {
-  return isObject(v) && isObject(v.analysis) && isObject(v.cache) && isObject(v.fixed);
+  return isObject(v) && isObject(v.analysis) && isObject(v.cache) && isObject(v.images) && isObject(v.fixed);
 }
 
 export async function getAdminSettings(): Promise<AdminSettings | null> {
@@ -1248,6 +1262,27 @@ export async function getAdminCache(): Promise<AdminCache | null> {
     if (!resp.ok) return null;
     const body: unknown = await resp.json();
     return isObject(body) && typeof body.backend === 'string' && isObject(body.limits) ? (body as unknown as AdminCache) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `GET /api/admin/images` (docs/specs/image-cache.md, "Admin card"). */
+export interface AdminImages {
+  on: boolean;
+  /** Why the cache is off: a configuration problem, or null. */
+  problem: string | null;
+  backend: 'disk' | 's3' | null;
+  where: string | null;
+  usage: { images: number; bytes: number };
+}
+
+export async function getAdminImages(): Promise<AdminImages | null> {
+  try {
+    const resp = await request('/api/admin/images');
+    if (!resp.ok) return null;
+    const body: unknown = await resp.json();
+    return isObject(body) && typeof body.on === 'boolean' && isObject(body.usage) ? (body as unknown as AdminImages) : null;
   } catch {
     return null;
   }

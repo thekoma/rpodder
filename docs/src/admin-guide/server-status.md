@@ -2,7 +2,7 @@
 
 **Status** is the page where an administrator sees which optional features of the server are on, what each one needs, and how to turn one on. It is at `/status`, in the top bar for administrators only. The old `/admin` address redirects to it.
 
-Server settings sit behind the gear in the top bar (`/settings`). Your own settings (profile, theme, web player, export, password) are under **Account** (`/account`).
+Server settings sit behind the gear in the top bar (`/settings`). Its **Images** section shows where the [image cache](images.md) keeps covers, the space they use and its two limits. Your own settings (profile, theme, web player, export, password) are under **Account** (`/account`).
 
 ## What the page shows
 

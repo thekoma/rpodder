@@ -149,7 +149,7 @@
             {#each localResults as podcast (podcast.url)}
               <li>
                 <a href="/discover/podcast?url={encodeURIComponent(podcast.url)}" class="group flex gap-4 px-4 py-3 hover:bg-panel-2 transition-colors">
-                  <Cover src={podcast.logo_url} title={podcast.title} size="md" />
+                  <Cover src={podcast.cover_url} title={podcast.title} size="md" />
                   <span class="min-w-0">
                     <span class="font-semibold leading-snug line-clamp-2 sm:line-clamp-1 group-hover:underline">{podcast.title}</span>
                     {#if podcast.author}<span class="block text-sm text-ink-2 truncate">{podcast.author}</span>{/if}
@@ -219,7 +219,7 @@
           {#each topPodcasts as podcast (podcast.url)}
             <li>
               <a href="/discover/podcast?url={encodeURIComponent(podcast.url)}" class="group block space-y-2">
-                <Cover src={podcast.logo_url} title={podcast.title} size="fill" />
+                <Cover src={podcast.cover_url} title={podcast.title} size="fill" />
                 <span class="block text-sm font-semibold leading-snug line-clamp-2 group-hover:underline">{podcast.title}</span>
               </a>
             </li>
@@ -240,7 +240,7 @@
               {#each podcasts as podcast (podcast.url)}
                 <li>
                   <a href="/discover/podcast?url={encodeURIComponent(podcast.url)}" class="group flex items-center gap-3 px-3 py-2.5 hover:bg-panel-2 transition-colors">
-                    <Cover src={podcast.logo_url} title={podcast.title} size="xs" />
+                    <Cover src={podcast.cover_url} title={podcast.title} size="xs" />
                     <span class="min-w-0">
                       <span class="block text-sm font-semibold line-clamp-1 group-hover:underline">{podcast.title}</span>
                       {#if podcast.author}<span class="block text-xs text-ink-2 truncate">{podcast.author}</span>{/if}

@@ -48,7 +48,7 @@ export function toPlayerEpisode(item: UpNextItem | null): PlayerEpisode | null {
     title: item.title,
     podcastUrl: item.podcast_url,
     podcastTitle: item.podcast_title,
-    imageUrl: item.podcast_logo_url ?? undefined,
+    imageUrl: item.cover_url ?? item.podcast_logo_url ?? undefined,
     duration: item.duration ?? undefined,
   };
 }

@@ -5,6 +5,7 @@ mod email;
 mod features;
 mod feed_updater;
 mod filing;
+mod images;
 mod middleware;
 mod podcast_index;
 mod providers;
@@ -228,6 +229,11 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
     let plugins = providers::media::PluginMediaHandle::new(provider_registry.clone(), db.clone());
     let (episode_cache, cache_status) =
         cache::EpisodeCache::from_config(&cfg, db.clone(), live.clone(), Some(plugins)).await;
+    let (image_cache, images_problem) =
+        images::ImageCache::from_config(&cfg, db.clone(), live.clone(), feed_base.clone()).await;
+    if let Some(images) = &image_cache {
+        images.spawn_eviction();
+    }
     let state = AppState {
         db: db.clone(),
         config: Arc::new(cfg.clone()),
@@ -238,6 +244,8 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
         feature_tests: Arc::default(),
         providers: provider_registry,
         feed_base: feed_base.clone(),
+        images: image_cache,
+        images_problem,
     };
     let app = api_router(state.clone());
 
@@ -678,6 +686,7 @@ fn api_router(state: AppState) -> Router {
             get(routes::admin_settings::get_settings).put(routes::admin_settings::put_settings),
         )
         .route("/api/admin/cache", get(routes::admin_settings::get_cache))
+        .route("/api/admin/images", get(routes::admin_settings::get_images))
         .route("/api/admin/features", get(routes::features::list))
         .route(
             "/api/admin/features/{id}/test",
@@ -721,6 +730,9 @@ fn api_router(state: AppState) -> Router {
     // Public routes (no auth required)
     let public = Router::new()
         .route("/health", get(routes::health::health))
+        // Cached covers: public whatever RPODDER_PUBLIC_DIRECTORY says, as
+        // an <img> sends no credentials (docs/specs/image-cache.md).
+        .route("/api/2/images/{mac}", get(routes::images::image))
         .route(
             "/api/2/auth/{username}/logout.json",
             post(routes::auth::logout),

@@ -965,6 +965,7 @@ pub(crate) struct SqliteEpisodeRow {
     duration: Option<i64>,
     filesize: Option<i64>,
     mimetype: Option<String>,
+    image_url: Option<String>,
     content_hash: i64,
     created_at: String,
     updated_at: String,
@@ -983,6 +984,7 @@ impl From<SqliteEpisodeRow> for Episode {
             duration: r.duration,
             filesize: r.filesize,
             mimetype: r.mimetype,
+            image_url: r.image_url,
             content_hash: r.content_hash,
             created_at: r.created_at.parse().unwrap_or_default(),
             updated_at: r.updated_at.parse().unwrap_or_default(),
@@ -994,7 +996,7 @@ impl SqliteRepo {
     async fn episode_by_url(&self, url: &str) -> Result<Option<Episode>> {
         let row: Option<SqliteEpisodeRow> = sqlx::query_as(
             "SELECT e.id, e.podcast_id, e.guid, e.title, e.description, e.link,
-                    e.released, e.duration, e.filesize, e.mimetype, e.content_hash,
+                    e.released, e.duration, e.filesize, e.mimetype, e.image_url, e.content_hash,
                     e.created_at, e.updated_at
              FROM episodes e
              JOIN episode_urls eu ON eu.episode_id = e.id
@@ -1119,6 +1121,7 @@ impl repo::EpisodeRepo for SqliteRepo {
             duration: None,
             filesize: None,
             mimetype: None,
+            image_url: None,
             content_hash: 0,
             created_at: now,
             updated_at: now,
@@ -1130,7 +1133,7 @@ impl repo::EpisodeRepo for SqliteRepo {
     async fn find_by_id(&self, id: Uuid) -> Result<Option<Episode>> {
         let row: Option<SqliteEpisodeRow> = sqlx::query_as(
             "SELECT id, podcast_id, guid, title, description, link,
-                    released, duration, filesize, mimetype, content_hash, created_at, updated_at
+                    released, duration, filesize, mimetype, image_url, content_hash, created_at, updated_at
              FROM episodes WHERE id = ?",
         )
         .bind(uuid_str(&id))
@@ -1148,7 +1151,7 @@ impl repo::EpisodeRepo for SqliteRepo {
     ) -> Result<Vec<Episode>> {
         let rows: Vec<SqliteEpisodeRow> = sqlx::query_as(
             "SELECT id, podcast_id, guid, title, description, link,
-                    released, duration, filesize, mimetype, content_hash, created_at, updated_at
+                    released, duration, filesize, mimetype, image_url, content_hash, created_at, updated_at
              FROM episodes WHERE podcast_id = ?
              ORDER BY released DESC, created_at DESC, id DESC
              LIMIT ? OFFSET ?",
@@ -1193,7 +1196,7 @@ impl repo::EpisodeRepo for SqliteRepo {
         sqlx::query(
             "UPDATE episodes SET guid = ?, title = ?, description = ?, link = ?,
                     released = ?, duration = ?, filesize = ?, mimetype = ?,
-                    content_hash = ?, updated_at = ?
+                    image_url = ?, content_hash = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(&episode.guid)
@@ -1204,6 +1207,7 @@ impl repo::EpisodeRepo for SqliteRepo {
         .bind(episode.duration)
         .bind(episode.filesize)
         .bind(&episode.mimetype)
+        .bind(&episode.image_url)
         .bind(episode.content_hash)
         .bind(episode.updated_at.to_rfc3339())
         .bind(uuid_str(&episode.id))
@@ -1216,7 +1220,7 @@ impl repo::EpisodeRepo for SqliteRepo {
     async fn find_by_url(&self, podcast_id: Uuid, url: &str) -> Result<Option<Episode>> {
         let row: Option<SqliteEpisodeRow> = sqlx::query_as(
             "SELECT e.id, e.podcast_id, e.guid, e.title, e.description, e.link,
-                    e.released, e.duration, e.filesize, e.mimetype, e.content_hash,
+                    e.released, e.duration, e.filesize, e.mimetype, e.image_url, e.content_hash,
                     e.created_at, e.updated_at
              FROM episodes e
              JOIN episode_urls eu ON eu.episode_id = e.id
@@ -1408,6 +1412,7 @@ impl repo::EpisodeActionRepo for SqliteRepo {
                 podcast_url: r.podcast_url,
                 podcast_logo_url: r.podcast_logo_url,
                 episode_url: r.episode_url,
+                episode_image_url: r.episode_image_url,
                 mimetype: r.mimetype,
                 position: r.pos,
                 total: r.eff_total.and_then(|t| i32::try_from(t).ok()),
@@ -1425,6 +1430,7 @@ struct SqliteLatestPlayRow {
     podcast_logo_url: Option<String>,
     episode_url: String,
     episode_title: Option<String>,
+    episode_image_url: Option<String>,
     mimetype: Option<String>,
     pos: i32,
     eff_total: Option<i64>,
@@ -1911,7 +1917,7 @@ impl repo::FavoriteRepo for SqliteRepo {
     async fn list_for_user(&self, user_id: Uuid) -> Result<Vec<Episode>> {
         let rows: Vec<SqliteEpisodeRow> = sqlx::query_as(
             "SELECT e.id, e.podcast_id, e.guid, e.title, e.description, e.link,
-                    e.released, e.duration, e.filesize, e.mimetype, e.created_at, e.updated_at
+                    e.released, e.duration, e.filesize, e.mimetype, e.image_url, e.content_hash, e.created_at, e.updated_at
              FROM episodes e
              JOIN favorite_episodes fe ON fe.episode_id = e.id
              WHERE fe.user_id = ?

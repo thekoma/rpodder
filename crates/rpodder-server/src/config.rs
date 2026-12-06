@@ -166,6 +166,21 @@ pub struct AppConfig {
     #[serde(default = "default_cache_prefetch_episodes")]
     pub cache_prefetch_episodes: u32,
 
+    // --- Image cache (docs/specs/image-cache.md) ---
+    /// Disk backend: variants under `images/`, temp files under `tmp/`
+    /// (default `./data/image-cache`). Must not equal `cache_dir`. On the S3
+    /// backend the episode cache's bucket holds the images.
+    #[serde(default = "default_images_dir")]
+    pub images_dir: String,
+    /// Size cap in MiB, 16..=100000 (default: 512). Overridable from Server
+    /// settings.
+    #[serde(default = "default_images_max_mb")]
+    pub images_max_mb: u64,
+    /// Delete an image unused for this many days, 1..=365 (default: 90).
+    /// Overridable from Server settings.
+    #[serde(default = "default_images_retention_days")]
+    pub images_retention_days: u32,
+
     // --- Provider plugins (docs/specs/provider-plugins.md) ---
     /// External plugin files, created at startup when missing (default
     /// `./data/providers`).
@@ -262,6 +277,15 @@ fn default_cache_low_space_gb() -> u64 {
 }
 fn default_cache_prefetch_episodes() -> u32 {
     3
+}
+fn default_images_dir() -> String {
+    "./data/image-cache".into()
+}
+fn default_images_max_mb() -> u64 {
+    512
+}
+fn default_images_retention_days() -> u32 {
+    90
 }
 fn default_providers_dir() -> String {
     "./data/providers".into()

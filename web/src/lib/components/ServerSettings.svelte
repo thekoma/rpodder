@@ -1,14 +1,15 @@
 <!-- The instance settings on the Server settings page, grouped by feature: the episode cache (its
-     space, its cleanups and its limits) and the analysis limits. The page shows a section only for
-     a feature that is configured. The environment is the default; a value saved here is stored in
+     space, its cleanups and its limits), the image cache and the analysis limits. The page shows the
+     episode cache and analysis sections only when that feature is configured; the image cache is
+     always built in. The environment is the default; a value saved here is stored in
      the database and overrides it until Reset. -->
 <script lang="ts">
   import { HardDrive, Cloud, RotateCcw, CircleAlert, TriangleAlert } from '@lucide/svelte';
   import { tick } from 'svelte';
   import { browser } from '$app/env';
   import {
-    getAdminSettings, putAdminSettings, getAdminCache,
-    type AdminSettings, type AdminCache, type SettingField, type SettingsGroup, type SettingsPatch,
+    getAdminSettings, putAdminSettings, getAdminCache, getAdminImages,
+    type AdminSettings, type AdminCache, type AdminImages, type SettingField, type SettingsGroup, type SettingsPatch,
   } from '#lib/api.js';
   import { notify, notifyError } from '#lib/toast.svelte.js';
   import { formatDate } from '#lib/format.js';
@@ -19,6 +20,7 @@
 
   let settings = $state<AdminSettings | null>(null);
   let cache = $state<AdminCache | null>(null);
+  let images = $state<AdminImages | null>(null);
   let loadFailed = $state(false);
   let loaded = $state(false);
   // The limit inputs, by `group.name`; null while an input is empty.
@@ -33,10 +35,11 @@
   });
 
   async function load() {
-    const [s, c] = await Promise.all([getAdminSettings(), getAdminCache()]);
+    const [s, c, i] = await Promise.all([getAdminSettings(), getAdminCache(), getAdminImages()]);
     loadFailed = s === null;
     applySettings(s);
     cache = c;
+    images = i;
     // A link from Status (#cache, #analysis) arrives before these sections exist.
     await tick();
     scrollToHash();
@@ -58,6 +61,10 @@
       { name: 'low_space_gb', label: 'Keep free on the disk', unit: 'GB', hint: 'Below it, the least recently played episodes are deleted, 20 at a time. 0: off.' },
       { name: 'prefetch_episodes', label: 'Plugin episodes downloaded ahead', unit: 'episodes', hint: 'Newest episodes of followed plugin podcasts without a public audio link, kept in the cache. 0: only when played.' },
     ],
+    images: [
+      { name: 'retention_days', label: 'Keep unused images', unit: 'days', hint: 'An image nobody viewed for this long is deleted.' },
+      { name: 'max_mb', label: 'Maximum size', unit: 'MB', hint: 'Above it, the least recently viewed images are deleted.' },
+    ],
   };
 
   const draftKey = (group: SettingsGroup, name: string) => `${group}.${name}`;
@@ -76,7 +83,7 @@
     settings = next;
     if (!next) return;
     const d: Record<string, number | null> = {};
-    for (const group of ['analysis', 'cache'] as const) {
+    for (const group of ['analysis', 'cache', 'images'] as const) {
       for (const [name, field] of Object.entries(next[group])) {
         const key = draftKey(group, name);
         const before = prev?.[group][name]?.value;
@@ -88,7 +95,7 @@
   }
 
   const groupPatch = (group: SettingsGroup, values: Record<string, number | null>): SettingsPatch =>
-    group === 'analysis' ? { analysis: values } : { cache: values };
+    ({ [group]: values });
 
   /** Saves `patch`; true when the server took it. */
   async function saveSettings(group: SettingsGroup, patch: SettingsPatch, done: string): Promise<boolean> {
@@ -98,7 +105,8 @@
       if (r.ok) {
         applySettings(r.settings);
         notify(done);
-        cache = await getAdminCache() ?? cache;
+        if (group === 'images') images = await getAdminImages() ?? images;
+        else cache = await getAdminCache() ?? cache;
         onsaved?.();
         return true;
       }
@@ -155,6 +163,12 @@
     await tick();
     document.getElementById(`limit-${group}-${name}`)?.focus();
   }
+
+  // The image cache's cap in bytes, from the effective `max_mb`.
+  let imagesCap = $derived((settings?.images.max_mb?.value ?? 0) * 2 ** 20);
+  let imagesUsage = $derived(images ? usageFraction(images.usage.bytes, imagesCap) : 0);
+  // The label may pass 100%: the cap is enforced hourly, so usage can exceed it for a while.
+  let imagesPercent = $derived(images && imagesCap > 0 ? Math.floor((images.usage.bytes / imagesCap) * 100) : 0);
 
   let cacheIsS3 = $derived(cache?.backend === 's3' || settings?.fixed.cache_backend === 's3');
   let cacheUsage = $derived(cache ? usageFraction(cache.bytes, cache.limits.max_bytes) : 0);
@@ -217,7 +231,6 @@
   {/if}
 {/snippet}
 
-{#if showCache || showAnalysis}
 <div class="space-y-4">
   {#if loadFailed}
     <p class="text-sm text-danger" role="alert">Couldn't load the server settings. Reload the page to try again.</p>
@@ -317,6 +330,57 @@
       </section>
       {/if}
 
+      <!-- Images: the cover cache, always built in -->
+      <section aria-labelledby="images" class="grid gap-4 md:grid-cols-[16rem_1fr] py-7">
+        {@render section('images', 'Images', 'Podcast and episode covers this server keeps, so browsers never load them from other sites.')}
+        <div class="space-y-5 min-w-0">
+          {#if images && !images.on}
+            {#if images.problem}
+              <div class="notice border-danger/40" role="alert">
+                <CircleAlert class="w-5 h-5 text-danger shrink-0" />
+                <p>{images.problem}</p>
+              </div>
+            {/if}
+          {:else if images}
+            <p class="flex items-center gap-2 text-sm text-ink-2 min-w-0">
+              {#if images.backend === 's3'}<Cloud class="w-4 h-4 shrink-0" aria-hidden="true" />{:else}<HardDrive class="w-4 h-4 shrink-0" aria-hidden="true" />{/if}
+              <span>{images.backend === 's3' ? 'S3 object storage' : 'Disk'}</span>
+              {#if images.where}<span class="data truncate" title={images.where}>{images.where}</span>{/if}
+            </p>
+
+            <div class="space-y-1.5">
+              <p class="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
+                <span id="images-usage-label" class="font-semibold">Space used</span>
+                <span class="data">
+                  {formatSize(images.usage.bytes)} of {formatSize(imagesCap)}
+                  <span class="text-ink-3">· {images.usage.bytes > 0 && imagesUsage < 0.01 ? '<1' : imagesPercent}%</span>
+                </span>
+              </p>
+              <div role="meter" aria-labelledby="images-usage-label" aria-valuemin={0} aria-valuemax={imagesCap}
+                aria-valuenow={Math.min(images.usage.bytes, imagesCap)}
+                aria-valuetext="{formatSize(images.usage.bytes)} of {formatSize(imagesCap)}"
+                class="h-2.5 rounded-full bg-sunk border border-rule-strong overflow-hidden">
+                <div class="h-full rounded-full {imagesUsage >= 1 ? 'bg-warning' : 'bg-primary'} transition-[width] duration-200 ease-out"
+                  style="width: {images.usage.bytes > 0 ? Math.max(1, Math.round(imagesUsage * 1000) / 10) : 0}%"></div>
+              </div>
+            </div>
+
+            {#if images.usage.images > 0}
+              <dl aria-label="Images contents" class="flex flex-wrap gap-x-5 gap-y-1 text-sm">
+                <div class="flex items-baseline gap-1.5">
+                  <dt class="order-2 text-ink-2">{images.usage.images === 1 ? 'image' : 'images'}</dt>
+                  <dd class="order-1 data font-semibold text-brass">{images.usage.images.toLocaleString()}</dd>
+                </div>
+              </dl>
+            {:else}
+              <p class="text-sm text-ink-2">No images yet</p>
+            {/if}
+          {/if}
+
+          {@render limitsForm(settings, 'images', [], 'images')}
+        </div>
+      </section>
+
       {#if showAnalysis}
       <!-- Audio analysis -->
       <section aria-labelledby="analysis" class="grid gap-4 md:grid-cols-[16rem_1fr] py-7">
@@ -332,4 +396,3 @@
     </div>
   {/if}
 </div>
-{/if}

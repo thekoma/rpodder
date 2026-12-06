@@ -242,6 +242,29 @@ impl S3Store {
         result
     }
 
+    /// GET `key` into memory: `Ok(None)` on 404, `Err` past `max` bytes or
+    /// on any other failure (a 5xx or a broken body is retried once).
+    pub async fn get_bytes(&self, key: &str, max: u64) -> anyhow::Result<Option<Vec<u8>>> {
+        retry(|| async move {
+            let response = match self.send(Method::GET, key, None).await {
+                Ok(r) => r,
+                Err(e) => return e.step(),
+            };
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND {
+                return Step::Done(Ok(None));
+            }
+            if !status.is_success() {
+                return status_step("GET", status);
+            }
+            match read_capped(response, max).await {
+                Step::Done(body) => Step::Done(body.map(Some)),
+                Step::Retry(e) => Step::Retry(e),
+            }
+        })
+        .await
+    }
+
     /// A presigned GET of `key`, valid for [`PRESIGN_SECONDS`] from `now`,
     /// signed for the endpoint's host. Returns the URL and its expiry.
     pub fn presign_get(&self, key: &str, now: DateTime<Utc>) -> (String, DateTime<Utc>) {
@@ -437,6 +460,27 @@ async fn write_body(mut response: reqwest::Response, path: &Path) -> Step<()> {
     match file.flush().await {
         Ok(()) => Step::Done(Ok(())),
         Err(e) => Step::Done(Err(anyhow!(e).context("S3 GET: write file"))),
+    }
+}
+
+/// Read the body into memory, failing past `max` bytes. A body read error
+/// is a `Retry`.
+async fn read_capped(mut response: reqwest::Response, max: u64) -> Step<Vec<u8>> {
+    if response.content_length().is_some_and(|n| n > max) {
+        return Step::Done(Err(anyhow!("S3 GET: object larger than {max} bytes")));
+    }
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if (body.len() + chunk.len()) as u64 > max {
+                    return Step::Done(Err(anyhow!("S3 GET: object larger than {max} bytes")));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Step::Done(Ok(body)),
+            Err(e) => return Step::Retry(network_error("GET", e)),
+        }
     }
 }
 
@@ -911,6 +955,32 @@ pub(crate) mod tests {
         assert_eq!(s3.head(KEY).await, Presence::Absent);
         s3.delete(KEY).await.expect("404 is Ok");
         assert_eq!(fake.state().bad_auth, 0, "every request verified");
+    }
+
+    #[tokio::test]
+    async fn s3_get_bytes_reads_caps_and_misses() {
+        let (base, fake) = start_fake().await;
+        let s3 = store(&base);
+        let dir = TestDir::new();
+        let key = "images/abc-600.jpg";
+        let body = audio(5_000);
+        s3.put_file(key, &dir.file("upload", &body), "image/jpeg")
+            .await
+            .unwrap();
+
+        assert_eq!(s3.get_bytes(key, 5_000).await.unwrap(), Some(body));
+        let err = s3.get_bytes(key, 4_999).await.unwrap_err();
+        assert_clean(&err, &base, key);
+        assert_eq!(
+            s3.get_bytes("images/missing-600.jpg", 10).await.unwrap(),
+            None
+        );
+
+        fake.fail_next(&[503]);
+        assert!(s3.get_bytes(key, 5_000).await.unwrap().is_some(), "retried");
+        fake.fail_next(&[403]);
+        assert!(s3.get_bytes(key, 5_000).await.is_err());
+        assert_eq!(fake.state().bad_auth, 0);
     }
 
     #[tokio::test]

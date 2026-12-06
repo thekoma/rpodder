@@ -64,7 +64,7 @@
       {#each podcasts as podcast (podcast.url)}
         <li class="flex items-center gap-4 pl-4 pr-3 py-3 hover:bg-panel-2 transition-colors">
           <a href="/discover/podcast?url={encodeURIComponent(podcast.url)}" class="group flex gap-4 flex-1 min-w-0">
-            <Cover src={podcast.logo_url} title={podcast.title} size="md" />
+            <Cover src={podcast.cover_url} title={podcast.title} size="md" />
             <span class="min-w-0">
               <span class="block font-semibold leading-snug line-clamp-1 group-hover:underline">{podcast.title}</span>
               {#if podcast.author}<span class="block text-sm text-ink-2 truncate">{podcast.author}</span>{/if}

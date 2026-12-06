@@ -130,6 +130,26 @@ impl InstanceSettingsRepo for PgRepo {
         }
         tx.commit().await.map_err(pg_err)
     }
+
+    async fn insert_setting_if_absent(
+        &self,
+        key: &str,
+        value: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO instance_settings (key, value, updated_at, updated_by)
+             VALUES ($1, $2, $3, NULL)
+             ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        Ok(())
+    }
 }
 
 impl EpisodeCacheRepo for PgRepo {

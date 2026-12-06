@@ -94,7 +94,7 @@
           {#each topPodcasts as podcast (podcast.url)}
             <li>
               <a href="/discover/podcast?url={encodeURIComponent(podcast.url)}" class="group block space-y-2">
-                <Cover src={podcast.logo_url} title={podcast.title} size="fill" />
+                <Cover src={podcast.cover_url} title={podcast.title} size="fill" />
                 <span class="block text-sm font-semibold leading-snug line-clamp-2 group-hover:underline">{podcast.title}</span>
               </a>
             </li>

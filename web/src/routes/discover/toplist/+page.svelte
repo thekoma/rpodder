@@ -30,7 +30,7 @@
       <li>
         <a href="/discover/podcast?url={encodeURIComponent(podcast.url)}" class="group grid grid-cols-[2rem_auto_1fr] sm:grid-cols-[2.5rem_auto_1fr_12rem] items-center gap-x-4 px-4 py-2.5 hover:bg-panel-2 transition-colors">
           <span class="data text-sm text-ink-3 text-right">{i + 1}</span>
-          <Cover src={podcast.logo_url} title={podcast.title} size="sm" />
+          <Cover src={podcast.cover_url} title={podcast.title} size="sm" />
           <span class="min-w-0">
             <span class="block font-semibold leading-snug truncate group-hover:underline">{podcast.title}</span>
             {#if podcast.author}<span class="block text-sm text-ink-2 truncate">{podcast.author}</span>{/if}

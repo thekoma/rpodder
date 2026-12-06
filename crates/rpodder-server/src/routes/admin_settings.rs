@@ -1,6 +1,7 @@
 //! Admin view and edit of the instance settings: `GET` and
 //! `PUT /api/admin/settings` (docs/specs/episode-cache.md, "Part 1: settings"),
-//! and the episode cache card, `GET /api/admin/cache`.
+//! the episode cache card, `GET /api/admin/cache`, and the Images card,
+//! `GET /api/admin/images` (docs/specs/image-cache.md).
 
 use axum::{
     Extension, Json,
@@ -14,6 +15,7 @@ use serde::{Serialize, Serializer};
 
 use crate::analysis;
 use crate::cache;
+use crate::images;
 use crate::middleware::auth::AuthUser;
 use crate::settings::{SETTINGS, UpdateError};
 use crate::state::AppState;
@@ -51,6 +53,7 @@ pub struct Fixed {
 pub struct AdminSettings {
     pub analysis: Group,
     pub cache: Group,
+    pub images: Group,
     pub fixed: Fixed,
 }
 
@@ -72,7 +75,8 @@ fn bad_request(error: impl Into<String>, field: Option<String>) -> Response {
 fn view(state: &AppState) -> AdminSettings {
     let live = &state.settings;
     let snapshot = live.snapshot();
-    let (mut analysis_group, mut cache_group) = (Vec::new(), Vec::new());
+    let (mut analysis_group, mut cache_group, mut images_group) =
+        (Vec::new(), Vec::new(), Vec::new());
     for setting in SETTINGS {
         let field = SettingField {
             value: snapshot
@@ -91,6 +95,7 @@ fn view(state: &AppState) -> AdminSettings {
         };
         let group = match setting.group() {
             "cache" => &mut cache_group,
+            "images" => &mut images_group,
             _ => &mut analysis_group,
         };
         group.push((setting.name(), field));
@@ -98,6 +103,7 @@ fn view(state: &AppState) -> AdminSettings {
     AdminSettings {
         analysis: Group(analysis_group),
         cache: Group(cache_group),
+        images: Group(images_group),
         fixed: Fixed {
             analysis_enabled: analysis::enabled(&state.config),
             analysis_workers: snapshot.analysis.workers,
@@ -113,8 +119,8 @@ pub async fn get_settings(State(state): State<AppState>) -> Json<AdminSettings> 
 }
 
 /// PUT /api/admin/settings
-/// `{"analysis": {name: int|null}, "cache": {name: int|null}}`; null resets
-/// to the configuration. Nothing is written unless every entry is valid.
+/// `{"analysis": {name: int|null}, "cache": {name: int|null}, "images":
+/// {name: int|null}}`; null resets to the configuration. Nothing is written unless every entry is valid.
 pub async fn put_settings(
     State(state): State<AppState>,
     Extension(auth_user): Extension<AuthUser>,
@@ -216,4 +222,44 @@ pub async fn get_cache(State(state): State<AppState>) -> Result<Json<AdminCache>
     view.free_bytes = cache.store().free_bytes();
     view.warning = cache::read_warning(&state.db).await.map_err(failed)?;
     Ok(Json(view))
+}
+
+/// Ready sources and the bytes of every row that still has files.
+#[derive(Serialize)]
+pub struct ImagesUsage {
+    pub images: i64,
+    pub bytes: i64,
+}
+
+/// The Images card: what `GET /api/admin/settings` lacks.
+#[derive(Serialize)]
+pub struct AdminImages {
+    pub on: bool,
+    pub problem: Option<String>,
+    /// `disk` or `s3`; null when the cache is off.
+    pub backend: Option<&'static str>,
+    /// `RPODDER_IMAGES_DIR`, or `<endpoint>/<bucket>/images/`; never a key.
+    #[serde(rename = "where")]
+    pub location: Option<String>,
+    pub usage: ImagesUsage,
+}
+
+/// GET /api/admin/images. The usage is read from the database whether the
+/// cache is on or off.
+pub async fn get_images(State(state): State<AppState>) -> Result<Json<AdminImages>, StatusCode> {
+    let usage = images::usage(&state.db).await.map_err(|e| {
+        tracing::warn!(error = %e, "admin images view failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let running = state.images.as_deref();
+    Ok(Json(AdminImages {
+        on: running.is_some(),
+        problem: state.images_problem.clone(),
+        backend: running.map(|c| c.backend()),
+        location: running.map(|c| c.location()),
+        usage: ImagesUsage {
+            images: usage.images,
+            bytes: usage.bytes,
+        },
+    }))
 }

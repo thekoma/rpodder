@@ -24,6 +24,9 @@ pub struct ParsedEpisode {
     pub duration: Option<i64>,
     pub filesize: Option<i64>,
     pub mimetype: Option<String>,
+    /// The item's own cover (`<itunes:image>`, `<media:thumbnail>`, else an
+    /// image `<media:content>` that is not the media itself).
+    pub image_url: Option<String>,
 }
 
 /// Parse feed XML into structured data.
@@ -115,6 +118,8 @@ pub fn parse_feed(xml: &str) -> Result<ParsedFeed, ParseError> {
                 .and_then(|mc| mc.content_type.as_ref())
                 .map(|m| m.to_string());
 
+            let image_url = item_image(entry, media_url.as_deref());
+
             ParsedEpisode {
                 guid: Some(guid),
                 title,
@@ -125,6 +130,7 @@ pub fn parse_feed(xml: &str) -> Result<ParsedFeed, ParseError> {
                 duration,
                 filesize,
                 mimetype,
+                image_url,
             }
         })
         .collect();
@@ -139,6 +145,30 @@ pub fn parse_feed(xml: &str) -> Result<ParsedFeed, ParseError> {
         categories,
         episodes,
     })
+}
+
+/// The item's cover (docs/specs/image-cache.md, "Parser"): the first http(s)
+/// thumbnail in feed-rs order (feed-rs 3 puts `<itunes:image>` there, next to
+/// `<media:thumbnail>`), else the first http(s) `image/*` `<media:content>`
+/// that is not `media_url`, so an image-only item gets no cover from itself.
+fn item_image(entry: &feed_rs::model::Entry, media_url: Option<&str>) -> Option<String> {
+    let web = |u: &str| u.starts_with("https://") || u.starts_with("http://");
+    let thumbnail = entry
+        .media
+        .iter()
+        .flat_map(|m| m.thumbnails.iter())
+        .map(|t| t.image.uri.as_str())
+        .find(|u| web(u));
+    let content = || {
+        entry
+            .media
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|mc| mc.content_type.as_ref().is_some_and(|t| t.ty() == "image"))
+            .filter_map(|mc| mc.url.as_ref().map(|u| u.to_string()))
+            .find(|u| web(u) && Some(u.as_str()) != media_url)
+    };
+    thumbnail.map(str::to_string).or_else(content)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -226,5 +256,194 @@ mod tests {
         );
         // Episode 1 should be newer
         assert!(feed.episodes[0].released.unwrap() > feed.episodes[1].released.unwrap());
+    }
+
+    fn item_feed(item: &str) -> ParsedFeed {
+        let rss = format!(
+            r#"<?xml version="1.0"?>
+        <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+             xmlns:media="http://search.yahoo.com/mrss/">
+        <channel><title>Covers</title><description>d</description>
+        <itunes:image href="https://cdn.example/show.jpg"/>
+        <item><title>One</title>{item}</item>
+        </channel></rss>"#
+        );
+        parse_feed(&rss).unwrap()
+    }
+
+    fn cover(item: &str) -> Option<String> {
+        item_feed(item).episodes[0].image_url.clone()
+    }
+
+    const ENCLOSURE: &str =
+        r#"<enclosure url="https://cdn.example/one.mp3" type="audio/mpeg" length="1"/>"#;
+    const MEDIA_CONTENT: &str =
+        r#"<media:content url="https://cdn.example/one.mp3" type="audio/mpeg"/>"#;
+
+    #[test]
+    fn item_cover_from_itunes_image_or_media_thumbnail() {
+        assert_eq!(
+            cover(&format!(
+                r#"<itunes:title>One</itunes:title>
+                   <itunes:image href="https://cdn.example/ep.jpg"/>{ENCLOSURE}"#
+            ))
+            .as_deref(),
+            Some("https://cdn.example/ep.jpg")
+        );
+        assert_eq!(
+            cover(&format!(
+                r#"{MEDIA_CONTENT}<media:thumbnail url="https://cdn.example/thumb.jpg"/>"#
+            ))
+            .as_deref(),
+            Some("https://cdn.example/thumb.jpg")
+        );
+        assert_eq!(cover(ENCLOSURE), None, "no item image, no cover");
+    }
+
+    /// feed-rs 3 keeps an item's iTunes media object (and so its
+    /// `<itunes:image>`) only when it also has an iTunes title, summary or
+    /// another field `MediaObject::is_not_empty` counts, and an item-level
+    /// `<media:thumbnail>` only beside a `<media:content>`. Pinned so a
+    /// feed-rs upgrade that changes either shows up here.
+    #[test]
+    fn a_bare_itunes_image_is_dropped_by_feed_rs() {
+        let bare = format!(r#"<itunes:image href="https://cdn.example/ep.jpg"/>{ENCLOSURE}"#);
+        assert_eq!(cover(&bare), None);
+        let thumb_beside_enclosure =
+            format!(r#"{ENCLOSURE}<media:thumbnail url="https://cdn.example/t.jpg"/>"#);
+        assert_eq!(
+            cover(&thumb_beside_enclosure),
+            None,
+            "needs a media:content"
+        );
+        let with_summary = format!(
+            r#"<itunes:summary>s</itunes:summary>
+               <itunes:image href="https://cdn.example/ep.jpg"/>{ENCLOSURE}"#
+        );
+        assert_eq!(
+            cover(&with_summary).as_deref(),
+            Some("https://cdn.example/ep.jpg")
+        );
+    }
+
+    /// feed-rs 3 lists the `<itunes:image>` media object before the
+    /// `<media:thumbnail>` one when the item names them in that order.
+    #[test]
+    fn item_with_both_gets_the_first_in_feed_rs_order() {
+        let both = format!(
+            r#"<itunes:title>One</itunes:title>
+               <itunes:image href="https://cdn.example/itunes.jpg"/>
+               <media:thumbnail url="https://cdn.example/mrss.jpg"/>{ENCLOSURE}"#
+        );
+        assert_eq!(
+            cover(&both).as_deref(),
+            Some("https://cdn.example/itunes.jpg")
+        );
+    }
+
+    #[test]
+    fn image_media_content_only_without_a_thumbnail() {
+        let content = r#"<media:content url="https://cdn.example/one.mp3" type="audio/mpeg"/>
+               <media:content url="https://cdn.example/art.png" type="image/png"/>"#;
+        let feed = item_feed(content);
+        assert_eq!(
+            feed.episodes[0].media_url.as_deref(),
+            Some("https://cdn.example/one.mp3")
+        );
+        assert_eq!(
+            feed.episodes[0].image_url.as_deref(),
+            Some("https://cdn.example/art.png")
+        );
+        let with_thumb =
+            format!(r#"{content}<media:thumbnail url="https://cdn.example/thumb.jpg"/>"#);
+        assert_eq!(
+            cover(&with_thumb).as_deref(),
+            Some("https://cdn.example/thumb.jpg")
+        );
+    }
+
+    #[test]
+    fn non_http_item_images_are_ignored() {
+        let item = format!(
+            r#"<itunes:title>One</itunes:title>
+               <itunes:image href="ftp://cdn.example/ep.jpg"/>
+               <media:thumbnail url="data:image/png;base64,AAAA"/>
+               <media:thumbnail url="https://cdn.example/ok.jpg"/>{MEDIA_CONTENT}"#
+        );
+        assert_eq!(cover(&item).as_deref(), Some("https://cdn.example/ok.jpg"));
+        let none = format!(
+            r#"<itunes:title>One</itunes:title>
+               <itunes:image href="file:///etc/x.jpg"/>{ENCLOSURE}"#
+        );
+        assert_eq!(cover(&none), None);
+    }
+
+    #[test]
+    fn an_image_only_item_gets_no_cover_from_its_own_media() {
+        let feed =
+            item_feed(r#"<media:content url="https://cdn.example/only.jpg" type="image/jpeg"/>"#);
+        let ep = &feed.episodes[0];
+        assert_eq!(
+            ep.media_url.as_deref(),
+            Some("https://cdn.example/only.jpg")
+        );
+        assert_eq!(ep.image_url, None);
+    }
+
+    /// The real-feed check after a parser change (docs/specs/image-cache.md,
+    /// "Parser"): `cargo test -p rpodder-feed -- --ignored megaphone --nocapture`.
+    #[tokio::test]
+    #[ignore = "needs the network"]
+    async fn megaphone_real_feed() {
+        let xml = reqwest::get("https://feeds.megaphone.fm/RCS6570791877")
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let feed = parse_feed(&xml).unwrap();
+        let with_media = feed
+            .episodes
+            .iter()
+            .filter(|e| e.media_url.is_some())
+            .count();
+        let with_cover = feed
+            .episodes
+            .iter()
+            .filter(|e| e.image_url.is_some())
+            .count();
+        let audio = feed
+            .episodes
+            .iter()
+            .filter(|e| {
+                e.mimetype
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("audio/"))
+            })
+            .count();
+        println!(
+            "episodes={} with_media={with_media} audio={audio} with_image_url={with_cover}",
+            feed.episodes.len()
+        );
+        if let Some(first) = feed.episodes.first() {
+            let host = |u: &Option<String>| {
+                u.as_deref()
+                    .and_then(|u| url::Url::parse(u).ok())
+                    .and_then(|u| u.host_str().map(str::to_string))
+            };
+            println!(
+                "first: title={:?} media_host={:?} image_host={:?} logo={}",
+                first.title,
+                host(&first.media_url),
+                host(&first.image_url),
+                feed.logo_url.is_some()
+            );
+        }
+        assert!(!feed.episodes.is_empty());
+        assert_eq!(
+            with_media,
+            feed.episodes.len(),
+            "every item keeps its enclosure"
+        );
     }
 }

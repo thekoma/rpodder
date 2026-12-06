@@ -272,7 +272,7 @@
                     {#if ri === 0}<span class="tag h-5 px-1.5 bg-brass-soft text-brass data">{drawer.letter}</span>{/if}
                   </span>
                   <a href="/discover/podcast?url={encodeURIComponent(sub.url)}" class="flex items-center gap-3 sm:gap-4 flex-1 min-w-0">
-                    <Cover src={sub.info?.logo_url} title={sub.title} size="md" />
+                    <Cover src={sub.info?.cover_url} title={sub.title} size="md" />
                     <span class="min-w-0">
                       <span class="flex items-start gap-1.5 min-w-0">
                         <span class="font-semibold leading-snug line-clamp-2 group-hover:underline min-w-0">{sub.title}</span>

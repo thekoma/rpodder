@@ -697,7 +697,11 @@ pub async fn combined_updates(
             .await)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if let Some(podcast) = podcast {
-            add.push(super::directory::podcast_to_response(podcast, &url));
+            add.push(super::directory::podcast_to_response(
+                podcast,
+                &url,
+                state.images.as_deref(),
+            ));
         }
     }
 

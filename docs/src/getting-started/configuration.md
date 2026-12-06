@@ -141,6 +141,18 @@ An optional shared cache of episode files for the web player. See [Episode cache
 
 GB and MB mean 2^30 and 2^20 bytes. If the backend is `s3` and a setting is missing, or the cache directory can't be written, the server logs an error and runs with the cache off; **Server settings** shows why, and so does the [Status](../admin-guide/server-status.md) page.
 
+### Image cache
+
+rpodder serves podcast logos and episode covers itself: it fetches each image once, stores it at 600 and 160 px, and the web interface loads it from this server instead of the publisher's CDN. It is always on and does not depend on the episode cache. See [Image cache](../admin-guide/images.md).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RPODDER_IMAGES_DIR` | `./data/image-cache` (`/app/data/image-cache` in the Docker image) | Stored covers under `images/`, and `tmp/` for images being processed. When `RPODDER_CACHE_BACKEND=s3`, the covers go to the episode cache's bucket under `images/` and only `tmp/` stays here. Must not be the same folder as `RPODDER_CACHE_DIR`; a subfolder such as `/app/data/cache/images` is fine |
+| `RPODDER_IMAGES_MAX_MB` | `512` | Size cap in MB (16 to 100000). Above it, the least recently viewed covers are deleted. Editable in **Server settings** (the gear in the top bar) |
+| `RPODDER_IMAGES_RETENTION_DAYS` | `90` | Delete a cover nobody viewed for this many days (1 to 365). Editable in **Server settings** |
+
+Set `RPODDER_BASE_URL` too: gpodder clients then get `scaled_logo_url`, a 160 px copy of each logo served by rpodder.
+
 ### Provider plugins
 
 Plugins that turn podcasts published behind a login into feeds for the users you choose. Il Post is built in; other plugins are executable files in the providers directory, installed from a GitHub release or placed by hand. See [Provider plugins](../admin-guide/providers.md).

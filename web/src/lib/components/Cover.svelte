@@ -1,5 +1,7 @@
 <script lang="ts">
   import { fileLetter } from '#lib/format.js';
+  import { apiUrl } from '#lib/api.js';
+  import { coverRetryDelays, coverSrc } from '#lib/coverLogic.js';
 
   // Covers come in three fixed scales so rows share one baseline.
   let { src = null, title = '', size = 'md', class: extra = '' }: {
@@ -10,8 +12,11 @@
   } = $props();
 
   // A cover that fails to load shows the letter, then tries again after each of these delays: a
-  // one-off network error must not hide it until the page reloads. A new src starts over.
-  const RETRY_DELAYS_MS = [2000, 8000];
+  // one-off network error must not hide it until the page reloads. A new src starts over. A cover
+  // from the image cache waits longer, for the server's first fetch.
+  let retryDelays = $derived(coverRetryDelays(src));
+  // Cached covers ask the 160 px variant at the small sizes, through the API base.
+  let shown = $derived(coverSrc(src, size, apiUrl));
   let failed = $state(false);
   // Plain values, not $state: the effect below resets them and must not re-run on its own writes.
   let failures = 0;
@@ -25,7 +30,7 @@
 
   function onError() {
     failed = true;
-    const delay = RETRY_DELAYS_MS[failures++];
+    const delay = retryDelays[failures++];
     if (delay !== undefined) retryTimer = setTimeout(() => (failed = false), delay);
   }
 
@@ -40,8 +45,8 @@
   };
 </script>
 
-{#if src && !failed}
-  <img src={src} alt="" loading="lazy" decoding="async" onerror={onError}
+{#if shown && !failed}
+  <img src={shown} alt="" loading="lazy" decoding="async" onerror={onError}
     class="{sizes[size]} shrink-0 rounded-[4px] object-cover bg-panel-2 border border-rule {extra}" />
 {:else}
   <div aria-hidden="true"

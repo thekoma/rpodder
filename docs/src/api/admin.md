@@ -172,11 +172,14 @@ GET /api/admin/settings
   "cache": {
     "max_gb": {"value": 20, "config": 20, "source": "config", "min": 1, "max": 100000}
   },
+  "images": {
+    "max_mb": {"value": 512, "config": 512, "source": "config", "min": 16, "max": 100000}
+  },
   "fixed": {"analysis_enabled": true, "analysis_workers": 1, "analysis_start_delay_max_minutes": 60, "cache_backend": "s3"}
 }
 ```
 
-Every editable setting appears, only some are shown above. `analysis` has `backfill_episodes`, `episodes_per_podcast`, `daily_mb`, `user_daily_mb`, `max_rate_kb` and `max_episode_mb`; `cache` has `retention_days`, `max_gb`, `low_space_gb` and `enabled` (the cache switch: `1` on, `0` off). Values are in the unit of their name. `value` is what is in effect, `config` what the environment or config file says, and `source` is `admin` when a value was saved here and `config` otherwise. `-1` and `0` are shown as stored (for `daily_mb` they mean no cap). `fixed` lists settings that can only be changed through the configuration.
+Every editable setting appears, only some are shown above. `analysis` has `backfill_episodes`, `episodes_per_podcast`, `daily_mb`, `user_daily_mb`, `max_rate_kb` and `max_episode_mb`; `cache` has `retention_days`, `max_gb`, `low_space_gb` and `enabled` (the cache switch: `1` on, `0` off); `images` has `max_mb` and `retention_days` (the [image cache](#image-cache)). Values are in the unit of their name. `value` is what is in effect, `config` what the environment or config file says, and `source` is `admin` when a value was saved here and `config` otherwise. `-1` and `0` are shown as stored (for `daily_mb` they mean no cap). `fixed` lists settings that can only be changed through the configuration.
 
 ### Change
 
@@ -188,7 +191,7 @@ PUT /api/admin/settings
 {"analysis": {"daily_mb": 4096}, "cache": {"max_gb": null}}
 ```
 
-Both groups are optional. An integer sets a value; `null` removes the saved value, so the configuration value applies again. The change applies without a restart and returns `200` with the same body as `GET`. Errors write nothing:
+Every group is optional. An integer sets a value; `null` removes the saved value, so the configuration value applies again. The change applies without a restart and returns `200` with the same body as `GET`. Errors write nothing:
 
 | Status | Meaning |
 |--------|---------|
@@ -218,6 +221,24 @@ GET /api/admin/cache
 ```
 
 `problem` is `null` or says why the cache is off despite being configured: incomplete S3 settings, invalid S3 endpoint or bucket ("S3 settings invalid: …"), a cache directory that can't be written, or an unknown backend (reported as `backend: "off"`). `where` is the directory or bucket, never a key. `free_bytes` is `null` for S3 and when the cache is off. `warning` is the last cleanup that deleted files for space, or `null` (always `null` when the cache is off); `reason` is `max_gb` or `low_space`. All admin routes need an admin account (`401`, `403`).
+
+## Image cache
+
+```
+GET /api/admin/images
+```
+
+```json
+{
+  "on": true,
+  "problem": null,
+  "backend": "disk",
+  "where": "/app/data/image-cache",
+  "usage": {"images": 412, "bytes": 31457280}
+}
+```
+
+`on` is `false` when the cache could not start, and `problem` then says why: `RPODDER_IMAGES_DIR` clashes with `RPODDER_CACHE_DIR`, the directory can't be written, the signing key can't be stored in the database, or the S3 settings are incomplete or invalid. `backend` is `disk` or `s3` (`null` when off); `where` is the directory, or `<endpoint>/<bucket>/images/` for S3, never a key. `usage` counts the stored covers (each with its two sizes) and their bytes, read from the database even when the cache is off. The limits are in [Instance settings](#instance-settings), group `images`. See [Image cache](../admin-guide/images.md).
 
 ## Provider plugins
 

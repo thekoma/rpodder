@@ -92,6 +92,14 @@ controllers:
           # RPODDER_CACHE_S3_ACCESS_KEY: # from a Secret, see Secrets above
           # RPODDER_CACHE_S3_SECRET_KEY: # from a Secret, see Secrets above
 
+          # --- Image cache (always on) ---
+          # Covers resized and served by rpodder. Default ./data/image-cache,
+          # i.e. /app/data/image-cache: kept on persistence.data when it is on;
+          # with it off (PostgreSQL) covers are fetched again after a restart.
+          # /app/data/cache/images puts them on persistence.cache instead.
+          # With RPODDER_CACHE_BACKEND=s3 they go to that bucket under images/.
+          # RPODDER_IMAGES_DIR: /app/data/image-cache
+
           # --- Audio analysis (recurring segments such as jingles) ---
           # Downloads episode audio to fingerprint it. It keeps only fingerprints;
           # with the episode cache on, a re-analysis reads the stored copy.

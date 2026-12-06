@@ -202,7 +202,7 @@ fn key_ext(key: &str) -> &str {
 
 /// Clear `tmp` (leftovers of a previous run), creating it if needed, and
 /// check that a file can be written there.
-async fn prepare_tmp(tmp: &Path) -> std::io::Result<()> {
+pub(crate) async fn prepare_tmp(tmp: &Path) -> std::io::Result<()> {
     tokio::fs::create_dir_all(tmp).await?;
     let mut entries = tokio::fs::read_dir(tmp).await?;
     while let Some(entry) = entries.next_entry().await? {
@@ -221,6 +221,34 @@ async fn prepare_tmp(tmp: &Path) -> std::io::Result<()> {
     tokio::fs::remove_file(&probe).await
 }
 
+/// The S3 store of the episode cache's bucket, shared by the image cache
+/// (docs/specs/image-cache.md). `Ok(None)` when the backend is not `s3`;
+/// `Err` with the problem when the S3 settings are missing or invalid. The
+/// problem names the faulty setting, never its value.
+pub(crate) fn s3_store_from_config(cfg: &AppConfig) -> Result<Option<S3Store>, String> {
+    if !cfg.cache_backend.trim().eq_ignore_ascii_case("s3") {
+        return Ok(None);
+    }
+    let required = [
+        &cfg.cache_s3_endpoint,
+        &cfg.cache_s3_bucket,
+        &cfg.cache_s3_access_key,
+        &cfg.cache_s3_secret_key,
+    ];
+    if required.iter().any(|v| v.trim().is_empty()) {
+        return Err(PROBLEM_S3.to_string());
+    }
+    S3Store::new(S3Config {
+        endpoint: cfg.cache_s3_endpoint.clone(),
+        bucket: cfg.cache_s3_bucket.clone(),
+        region: cfg.cache_s3_region.clone(),
+        access_key: cfg.cache_s3_access_key.clone(),
+        secret_key: cfg.cache_s3_secret_key.clone(),
+    })
+    .map(Some)
+    .map_err(|e| format!("S3 settings invalid: {e}"))
+}
+
 impl EpisodeCache {
     /// The cache the configuration asks for, with its status. `None` when the
     /// backend is `off` or misconfigured (logged; the status says why).
@@ -235,34 +263,14 @@ impl EpisodeCache {
         let (name, store) = match backend.as_str() {
             "" | "off" => return (None, CacheStatus::off()),
             "disk" => ("disk", Store::Disk(DiskStore::new(&dir))),
-            "s3" => {
-                let required = [
-                    &cfg.cache_s3_endpoint,
-                    &cfg.cache_s3_bucket,
-                    &cfg.cache_s3_access_key,
-                    &cfg.cache_s3_secret_key,
-                ];
-                if required.iter().any(|v| v.trim().is_empty()) {
-                    error!("episode cache off: {PROBLEM_S3}");
-                    return (None, CacheStatus::broken("s3", PROBLEM_S3));
+            "s3" => match s3_store_from_config(cfg) {
+                Ok(Some(s3)) => ("s3", Store::S3(s3)),
+                Ok(None) => unreachable!("the backend is s3"),
+                Err(problem) => {
+                    error!("episode cache off: {problem}");
+                    return (None, CacheStatus::broken("s3", problem));
                 }
-                let built = S3Store::new(S3Config {
-                    endpoint: cfg.cache_s3_endpoint.clone(),
-                    bucket: cfg.cache_s3_bucket.clone(),
-                    region: cfg.cache_s3_region.clone(),
-                    access_key: cfg.cache_s3_access_key.clone(),
-                    secret_key: cfg.cache_s3_secret_key.clone(),
-                });
-                match built {
-                    Ok(s3) => ("s3", Store::S3(s3)),
-                    Err(e) => {
-                        // The messages name the faulty setting, never its value.
-                        let problem = format!("S3 settings invalid: {e}");
-                        error!("episode cache off: {problem}");
-                        return (None, CacheStatus::broken("s3", problem));
-                    }
-                }
-            }
+            },
             _ => {
                 error!("episode cache off: {PROBLEM_BACKEND}");
                 return (None, CacheStatus::broken("off", PROBLEM_BACKEND));

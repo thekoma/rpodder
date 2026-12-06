@@ -67,9 +67,14 @@ pub struct UpNextItem {
     pub podcast_id: Uuid,
     pub podcast_url: String,
     pub podcast_title: String,
+    /// The podcast's cover through the image cache.
     pub podcast_logo_url: Option<String>,
     pub episode_url: String,
     pub title: String,
+    /// The episode's own cover through the image cache; absent when the item
+    /// has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
     pub duration: Option<i64>,
     pub released: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -206,12 +211,14 @@ async fn build(
         .into_iter()
         .map(|e| {
             let podcast = &podcasts[&e.episode.podcast_id];
+            let images = state.images.as_deref();
             UpNextItem {
+                cover_url: crate::images::cover_for(images, e.episode.image_url.as_deref()),
                 episode_id: e.episode.id,
                 podcast_id: podcast.id,
                 podcast_url: e.podcast_url,
                 podcast_title: podcast.title.clone(),
-                podcast_logo_url: podcast.logo_url.clone(),
+                podcast_logo_url: crate::images::cover_for(images, podcast.logo_url.as_deref()),
                 episode_url: e.episode_url,
                 title: e.episode.title,
                 duration: e.episode.duration,

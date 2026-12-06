@@ -549,6 +549,8 @@ fn map_episodes(
                 duration: e.duration,
                 filesize: e.filesize,
                 mimetype: e.mimetype,
+                // The provider SDK has no episode image.
+                image_url: None,
             })
         })
         .collect();

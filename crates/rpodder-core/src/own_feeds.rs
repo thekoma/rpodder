@@ -137,6 +137,23 @@ impl FeedBase {
         Some(self.media_url(&provider, &podcast, &episode))
     }
 
+    /// The base without a trailing '/', e.g. "https://rp.example.com" or
+    /// "https://h/rp" (the same text as `Display`).
+    pub fn as_str(&self) -> &str {
+        let s = self.base.as_str();
+        s.strip_suffix('/').unwrap_or(s)
+    }
+
+    /// True when `url` parses and has the base's scheme, host and port, and
+    /// its path equals the base path or starts with the base path followed
+    /// by '/'. A base path of "/" matches every path on that origin. Parsed,
+    /// so `https://rp.example.com.evil.net/x` never matches.
+    pub fn serves(&self, url: &str) -> bool {
+        Url::parse(url)
+            .ok()
+            .is_some_and(|u| self.tail(&u).is_some())
+    }
+
     /// The path segments of `url` after the base's own, when `url` has the
     /// base's scheme, host and port and starts with the base's path.
     fn tail<'u>(&self, url: &'u Url) -> Option<Vec<&'u str>> {
@@ -277,6 +294,30 @@ mod tests {
 
     fn base(s: &str) -> FeedBase {
         FeedBase::new(s).unwrap()
+    }
+
+    #[test]
+    fn as_str_and_serves() {
+        let rp = base("https://rp.example.com/rp/");
+        assert_eq!(rp.as_str(), "https://rp.example.com/rp");
+        assert_eq!(base("http://h:3005").as_str(), "http://h:3005");
+        assert!(rp.serves("https://rp.example.com/rp"));
+        assert!(rp.serves("https://rp.example.com/rp/api/2/images/x?u=1"));
+        assert!(rp.serves("https://RP.example.com:443/rp/x"));
+        assert!(!rp.serves("https://rp.example.com/rpx/x"), "sibling path");
+        assert!(!rp.serves("https://rp.example.com/x"));
+        assert!(!rp.serves("http://rp.example.com/rp/x"), "other scheme");
+        assert!(
+            !rp.serves("https://rp.example.com.evil.net/rp/x"),
+            "near-miss host"
+        );
+        assert!(!rp.serves("not a url"));
+        let root = base("http://host.docker.internal:3005");
+        assert!(root.serves("http://host.docker.internal:3005/anything.png"));
+        assert!(
+            !root.serves("http://host.docker.internal:30051/x"),
+            "near-miss port"
+        );
     }
 
     #[test]

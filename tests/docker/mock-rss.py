@@ -32,6 +32,14 @@ Endpoints:
                    25 s clip spliced in at 100 s (175 s), like a host that changes
                    its ads. Answers {"switched": true, "duration_ms": 175000}.
                    /reset undoes it.
+  /logo.png      — 800×800 PNG of noise (counted as "logo"); /feed/static's
+                   channel and first item point at it.
+  /logo-broken   — always 429 with an HTML body (counted as "logo_broken").
+  /feed/broken-logo — one episode; the channel <itunes:image> is /logo-broken.
+  /feed/image-later — one episode with no item image until POST /image-later/on;
+                   from then on the same item carries an <itunes:image> at
+                   /logo.png. /reset turns it back off. (Image cache E2E,
+                   tests/docker/tests/23_images.sh.)
   /stats         — JSON counters: how many times each feed was fetched
                    and how many 304s were returned.
   /reset         — Reset counters and dynamic state.
@@ -58,6 +66,7 @@ import struct
 import sys
 import threading
 import wave
+import zlib
 from array import array
 from datetime import datetime, timezone
 from email.utils import format_datetime
@@ -68,12 +77,15 @@ state = {
     "dynamic_episode_count": 1,
     "repaired_fixed": False,
     "dai_switched": False,
+    "image_later": False,
     "stats": {
         "static_fetched": 0,
         "static_304": 0,
         "dynamic_fetched": 0,
         "jingle_media": 0,
         "dai_media": 0,
+        "logo": 0,
+        "logo_broken": 0,
     },
 }
 
@@ -326,9 +338,35 @@ def make_tone_wav(seconds=TONE_SECONDS, rate=8000, freq=440):
 TONE_WAV = make_tone_wav()
 
 
-def make_episode(n, prefix="static"):
+def make_noise_png(width=800, height=800, seed=7):
+    """An RGB PNG of seeded noise: big enough that the image cache resizes it."""
+    rng = random.Random(seed)
+    raw = bytearray()
+    for _ in range(height):
+        raw.append(0)  # filter: none
+        raw.extend(rng.getrandbits(8) for _ in range(width * 3))
+
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b""))
+
+
+LOGO_PNG = make_noise_png()
+LOGO_URL = f"{INTERNAL_URL}/logo.png"
+LOGO_BROKEN_URL = f"{INTERNAL_URL}/logo-broken"
+
+
+def make_episode(n, prefix="static", image=None):
+    # feed-rs keeps an item's <itunes:image> only beside an iTunes title or summary.
+    item_image = f"""
+      <itunes:title>Episode {n}</itunes:title>
+      <itunes:image href="{image}"/>""" if image else ""
     return f"""    <item>
-      <title>Episode {n}</title>
+      <title>Episode {n}</title>{item_image}
       <description>Description for episode {n}</description>
       <guid>{prefix}-ep-{n}</guid>
       <pubDate>Mon, {n:02d} Mar 2026 10:00:00 +0000</pubDate>
@@ -337,11 +375,13 @@ def make_episode(n, prefix="static"):
     </item>"""
 
 
-def make_feed(title, episodes_xml):
+def make_feed(title, episodes_xml, image=None):
+    channel_image = f"""
+  <itunes:image href="{image}"/>""" if image else ""
     return f"""<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0">
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
 <channel>
-  <title>{title}</title>
+  <title>{title}</title>{channel_image}
   <link>http://host.docker.internal:8888</link>
   <description>Mock feed for testing</description>
   <language>en</language>
@@ -459,6 +499,31 @@ class MockHandler(BaseHTTPRequestHandler):
             self.handle_jingle_media(m.group(1), int(m.group(2)))
         elif re.fullmatch(r"/media/tone(-[\w.-]+)?\.wav", self.path):
             self.handle_tone()
+        elif self.path == "/logo.png":
+            with state_lock:
+                state["stats"]["logo"] += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(LOGO_PNG)))
+            self.end_headers()
+            self.wfile.write(LOGO_PNG)
+        elif self.path == "/logo-broken":
+            with state_lock:
+                state["stats"]["logo_broken"] += 1
+            body = b"<html><body>Too many requests</body></html>"
+            self.send_response(429)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/feed/broken-logo":
+            body = make_feed("Broken Logo Podcast", make_episode(1, "broken"), image=LOGO_BROKEN_URL)
+            self.send_feed(body)
+        elif self.path == "/feed/image-later":
+            with state_lock:
+                on = state["image_later"]
+            body = make_feed("Image Later Podcast", make_episode(1, "later", image=LOGO_URL if on else None))
+            self.send_feed(body)
         elif self.path == "/stats":
             self.handle_stats()
         elif self.path == "/reset":
@@ -471,6 +536,25 @@ class MockHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"\x00" * 100)
         else:
             self.send_error(404)
+
+    def do_POST(self):
+        if self.path == "/image-later/on":
+            with state_lock:
+                state["image_later"] = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"image_later":true}')
+        else:
+            self.send_error(404)
+
+    def send_feed(self, body):
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/rss+xml")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def do_HEAD(self):
         # Only the dai routes answer HEAD (rpodder resolves the final URL of an
@@ -575,8 +659,8 @@ class MockHandler(BaseHTTPRequestHandler):
 
         with state_lock:
             state["stats"]["static_fetched"] += 1
-        episodes = make_episode(1) + "\n" + make_episode(2)
-        body = make_feed("Static Test Podcast", episodes)
+        episodes = make_episode(1, image=LOGO_URL) + "\n" + make_episode(2)
+        body = make_feed("Static Test Podcast", episodes, image=LOGO_URL)
 
         self.send_response(200)
         self.send_header("Content-Type", "application/rss+xml")
@@ -611,12 +695,15 @@ class MockHandler(BaseHTTPRequestHandler):
             state["dynamic_episode_count"] = 1
             state["repaired_fixed"] = False
             state["dai_switched"] = False
+            state["image_later"] = False
             state["stats"] = {
                 "static_fetched": 0,
                 "static_304": 0,
                 "dynamic_fetched": 0,
                 "jingle_media": 0,
                 "dai_media": 0,
+                "logo": 0,
+                "logo_broken": 0,
             }
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

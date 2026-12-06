@@ -1,0 +1,1 @@
+ALTER TABLE episodes DROP COLUMN IF EXISTS image_url;

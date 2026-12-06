@@ -109,6 +109,7 @@ fn item(media: &str, title: &str) -> ParsedEpisode {
         duration: Some(600),
         filesize: Some(1000),
         mimetype: Some("audio/mpeg".to_string()),
+        image_url: None,
     }
 }
 

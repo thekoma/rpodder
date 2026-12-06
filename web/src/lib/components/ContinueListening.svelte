@@ -58,7 +58,7 @@
       {#each rows as r (r.item.episode_url)}
         {@const href = episodeLink(r.item.podcast_url, r.item.episode_url)}
         <li class="panel p-3 flex items-center gap-3 min-w-0">
-          <Cover src={r.item.podcast_logo_url} title={r.podcast} size="sm" />
+          <Cover src={r.item.cover_url ?? r.item.podcast_logo_url} title={r.podcast} size="sm" />
           <div class="min-w-0 flex-1">
             {#if href}
               <a {href} title={r.title}
@@ -78,7 +78,7 @@
             {/if}
           </div>
           <PlayButton
-            episode={{ url: r.item.episode_url, title: r.title, podcastUrl: r.item.podcast_url, podcastTitle: r.podcast, imageUrl: r.item.podcast_logo_url, duration: r.item.total }}
+            episode={{ url: r.item.episode_url, title: r.title, podcastUrl: r.item.podcast_url, podcastTitle: r.podcast, imageUrl: r.item.cover_url ?? r.item.podcast_logo_url, duration: r.item.total }}
             playable={isPlayable({ url: r.item.episode_url, mimetype: r.item.mimetype })} />
         </li>
       {/each}

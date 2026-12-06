@@ -128,6 +128,25 @@ impl InstanceSettingsRepo for SqliteRepo {
         }
         tx.commit().await.map_err(sq_err)
     }
+
+    async fn insert_setting_if_absent(
+        &self,
+        key: &str,
+        value: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO instance_settings (key, value, updated_at, updated_by)
+             VALUES (?, ?, ?, NULL)",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(ts(now))
+        .execute(&self.pool)
+        .await
+        .map_err(sq_err)?;
+        Ok(())
+    }
 }
 
 impl EpisodeCacheRepo for SqliteRepo {

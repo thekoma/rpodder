@@ -550,6 +550,7 @@ pub(crate) async fn store_episodes(
         episode.duration = parsed_ep.duration;
         episode.filesize = parsed_ep.filesize;
         episode.mimetype = parsed_ep.mimetype.clone();
+        episode.image_url = parsed_ep.image_url.clone();
 
         if created {
             out.created += 1;
@@ -983,6 +984,7 @@ mod cap_tests {
             duration: None,
             filesize: None,
             mimetype: None,
+            image_url: None,
         }
     }
 

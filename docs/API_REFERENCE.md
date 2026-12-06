@@ -102,9 +102,10 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
 | GET | `/api/2/me/cache/{id}` | The entry's view; ready entries return a playable `url` (a presigned S3 link carries `expires_at`); `{"state":"off"}` when the cache is off |
 | GET | `/api/2/me/cache/{id}/audio` | Disk backend: the cached file, with Range |
 | GET | `/api/2/me/segments?…&cache={id}` | Segments for the cached file; the response has `cache_entry: true` when the id was used |
-| GET | `/api/admin/settings` | Admin: analysis and cache limits with their source, range and default |
+| GET | `/api/admin/settings` | Admin: analysis, cache and image limits with their source, range and default |
 | PUT | `/api/admin/settings` | Admin: change limits, `{"analysis": {"daily_mb": 4096}, "cache": {"max_gb": 40}}`, or switch the cache off with `{"cache": {"enabled": 0}}`; `null` resets one to the configuration value |
 | GET | `/api/admin/cache` | Admin: cache backend, usage, limits and the last cleanup warning |
+| GET | `/api/admin/images` | Admin: image cache state (`on`, `problem`, `backend`, `where`) and usage (`images`, `bytes`) |
 | POST | `/api/2/me/skips` | Count segments the player skipped: `{"podcast": "…", "episode": "…", "skipped": [{"kind": "ad\|intro\|outro", "seconds": n}]}` (1 to 3 kinds) → `204` (authenticated; `400`, `404`). Counters per user, podcast, UTC day and kind |
 | GET | `/api/2/me/listening?period=30d\|year\|all` | Your listening stats: audio hours from your synced play actions, ad and intro/outro time skipped in the browser, buckets by day, month or year, and one row per podcast (authenticated; `period` defaults to `year`, others → `400`) |
 | POST | `/api/2/me/segments/report` | Report a segment as wrongly marked: `{"segment_id": "…"}` → `{"reported": true}` (authenticated, idempotent) |
@@ -142,6 +143,16 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
 `copy` is `null` unless the request carried a valid `duration_ms` that differs from `analysed_duration_ms` by more than 2 seconds on a finished analysis. Then it is `{"status": …, "reason": …}`: `pending` (queued or being fetched, ask again), `matched` (`analysed_duration_ms` is the copy's duration and the segments are moved onto it, plus copy-only ads) or `unavailable` with a `reason` of `same_copy`, `different_copy`, `rejected_url`, `not_aligned`, `daily_cap`, `failed` or `busy`. `duration_ms` is 1 to 21 600 000 ms, `copy_url` is the final URL of the client's file (at most 2 048 characters), `copy_bytes` its `Content-Length`; invalid values are ignored. See [Episodes API](src/api/episodes.md#copies-with-different-ads).
 
 The report endpoints answer `400` for a body that is not JSON or a malformed `segment_id`, and `404` when analysis is disabled, for an unknown segment, or for a segment of a private-looking feed you don't subscribe to.
+
+## Covers (rpodder extension)
+
+rpodder serves podcast logos and episode covers from its own copy, resized to 600 and 160 px. Details: [Directory API](src/api/directory.md#covers).
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET, HEAD | `/api/2/images/{mac}?u={source}&w=160\|600` | A cover from the image cache (public). `200` image, `302` to the original for a browser image load when the source can't be fetched, `404` otherwise or for a wrong signature, `400` bad `w`, `503` busy |
+
+Fields that point at it: `cover_url` (relative) and `scaled_logo_url` (absolute, 160 px, with `RPODDER_BASE_URL`) on podcast objects, including the `add` of subscription updates, where `logo_url` stays the publisher's URL; `cover_url` on the episodes of `episodes.json`, `episode.json`, `/api/2/me/in-progress` and `/api/2/me/up-next` when the feed item has its own image; `logo_url` of Podcast Index results (external search, combined search, trending).
 
 ## Provider plugins (rpodder extension)
 

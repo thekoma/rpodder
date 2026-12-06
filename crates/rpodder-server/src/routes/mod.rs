@@ -12,6 +12,7 @@ pub mod favorites;
 pub mod features;
 pub mod health;
 pub mod helpers;
+pub mod images;
 pub mod listening;
 pub mod lists;
 pub mod oauth;

@@ -2,9 +2,10 @@
 import { browser } from '$app/env';
 import { SvelteSet } from 'svelte/reactivity';
 import {
-  findCached, getCached, getPositions, getSegments, prepareCached, probeCopy, reportSkips, uploadEpisodeActions,
+  apiUrl, findCached, getCached, getPositions, getSegments, prepareCached, probeCopy, reportSkips, uploadEpisodeActions,
   type CacheReadyView, type CacheView, type CopyProbe, type PlayItem, type Segment, type SegmentsResponse,
 } from './api';
+import { artworkUrl } from './coverLogic';
 import { auth, isAuthError, onSessionEnd, sessionExpired } from './auth.svelte';
 import {
   CACHE_GIVE_UP_MS, CACHE_HEARTBEAT_MS, SILENT_MP3, mediaDurationFor, mediaErrorAction, needsRefresh, nextPollMs, recoveryContinues,
@@ -798,11 +799,14 @@ class Player {
   #setMediaMetadata(ep: PlayerEpisode | null) {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     try {
+      // A cached cover is relative (/api/2/images/…): made absolute first, as MediaSession and
+      // isSafeMediaUrl need; it stays the 600 px variant.
+      const artwork = ep ? artworkUrl(ep.imageUrl, apiUrl, location.origin) : null;
       navigator.mediaSession.metadata = ep && typeof MediaMetadata !== 'undefined'
         ? new MediaMetadata({
           title: ep.title,
           artist: ep.podcastTitle,
-          artwork: ep.imageUrl && isSafeMediaUrl(ep.imageUrl) ? [{ src: ep.imageUrl }] : [],
+          artwork: artwork && isSafeMediaUrl(artwork) ? [{ src: artwork }] : [],
         })
         : null;
     } catch {

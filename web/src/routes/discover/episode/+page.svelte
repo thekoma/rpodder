@@ -159,7 +159,7 @@
     </a>
 
     <article class="catalog-card shadow-[var(--shadow)] p-5 sm:p-6 flex flex-wrap gap-x-6 gap-y-5">
-      <Cover src={info?.logo_url ?? null} title={episode.podcast_title ?? ''} size="panel" class="max-sm:w-[72px] max-sm:h-[72px]" />
+      <Cover src={episode.cover_url ?? info?.cover_url ?? null} title={episode.podcast_title ?? ''} size="panel" class="max-sm:w-[72px] max-sm:h-[72px]" />
       <div class="flex-[999_1_420px] min-w-0 flex flex-col gap-1.5">
         <h1 class="text-[1.75rem] max-sm:text-xl font-bold leading-tight tracking-[-0.02em] [text-wrap:balance] [overflow-wrap:anywhere]">{title}</h1>
         <p class="text-[0.9375rem]">
@@ -180,7 +180,7 @@
 
         <div class="mt-3.5 flex flex-wrap items-center gap-2">
           <PlayButton label={started ? 'Resume' : 'Play'} playable={playable}
-            episode={{ url: epUrl, title, podcastUrl: linkPodcast, podcastTitle: episode.podcast_title ?? '', imageUrl: info?.logo_url ?? null, duration: episode.duration }} />
+            episode={{ url: epUrl, title, podcastUrl: linkPodcast, podcastTitle: episode.podcast_title ?? '', imageUrl: episode.cover_url ?? info?.cover_url ?? null, duration: episode.duration }} />
           <UpNextButton labelled podcastUrl={linkPodcast} episodeUrl={epUrl} {title} {playable} {followed} />
           {#if menu.length}
             <EpisodeMenu large label="More actions for {title}" items={menu} />
