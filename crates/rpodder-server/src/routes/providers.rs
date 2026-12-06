@@ -29,7 +29,7 @@ use crate::filing::{catalog_key, file_letter};
 use crate::middleware::auth::AuthUser;
 use crate::providers::config::{effective_config, missing_required, parse_stored};
 use crate::providers::icon::icon_url;
-use crate::providers::install::{self, GITHUB_TOKEN_KEY, InstallError};
+use crate::providers::install::{self, GITHUB_TOKEN_KEY, InstallError, TokenSource};
 use crate::providers::{Entry, Origin, RegisterError, file_name, sync};
 use crate::routes::auth::generate_token;
 use crate::routes::directory::PodcastProvider;
@@ -691,7 +691,12 @@ impl IntoResponse for ApiError {
 pub struct AdminProviders {
     pub feeds_enabled: bool,
     pub dir: String,
-    pub github_token_set: bool,
+    /// Where the active GitHub token comes from: `"saved"`, `"environment"`
+    /// or null. Never the token.
+    pub github_token_source: Option<TokenSource>,
+    /// Whether `RPODDER_GITHUB_TOKEN` is set, so the form can say that Clear
+    /// goes back to it. Never the value.
+    pub github_token_env: bool,
     pub providers: Vec<AdminProvider>,
 }
 
@@ -718,6 +723,8 @@ pub struct AdminProvider {
     pub installed_tag: Option<String>,
     pub latest_tag: Option<String>,
     pub update_available: bool,
+    /// The last time the latest release was read.
+    pub latest_checked_at: Option<DateTime<Utc>>,
     pub process: Option<&'static str>,
     pub process_message: Option<String>,
     pub config_version: Option<u32>,
@@ -817,6 +824,7 @@ async fn admin_provider(
         installed_tag: row.install_tag,
         latest_tag: row.latest_tag,
         update_available,
+        latest_checked_at: row.latest_checked_at,
         process,
         process_message,
         config_version: entry.map(|e| e.describe.config_version),
@@ -859,21 +867,60 @@ async fn card(state: &AppState, id: &str) -> Result<AdminProvider, ApiError> {
 pub async fn admin_providers(
     State(state): State<AppState>,
 ) -> Result<Json<AdminProviders>, ApiError> {
+    Ok(Json(admin_list(&state).await?))
+}
+
+/// Every plugin row sorted by id, with the token's source.
+async fn admin_list(state: &AppState) -> Result<AdminProviders, ApiError> {
     let mut rows = with_repo!(state, |repo| ProviderRepo::list_providers(&repo).await)?;
     rows.sort_by(|a, b| a.id.cmp(&b.id));
-    let names = usernames(&state).await?;
+    let names = usernames(state).await?;
     let mut providers = Vec::with_capacity(rows.len());
     for row in rows {
         let entry = state.providers.entry(&row.id).await;
-        providers.push(admin_provider(&state, row, entry.as_deref(), &names).await?);
+        providers.push(admin_provider(state, row, entry.as_deref(), &names).await?);
     }
-    let github_token_set = install::github_token(&state).await?.is_some();
-    Ok(Json(AdminProviders {
+    let github_token_source = install::github_token(state)
+        .await?
+        .map(|(_, source)| source);
+    Ok(AdminProviders {
         feeds_enabled: state.feed_base.is_some(),
         dir: state.providers.dir().display().to_string(),
-        github_token_set,
+        github_token_source,
+        github_token_env: !state.config.github_token.is_empty(),
         providers,
-    }))
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckUpdatesResponse {
+    pub check: install::UpdateCheck,
+    pub list: AdminProviders,
+}
+
+/// POST /api/admin/providers/check-updates: reads the latest release of each
+/// plugin installed from GitHub now, then answers with the summary and the
+/// fresh list. 409 `busy` while another check runs; failures are in the
+/// summary, with a 200.
+pub async fn check_provider_updates(
+    State(state): State<AppState>,
+) -> Result<Json<CheckUpdatesResponse>, ApiError> {
+    let check = {
+        let _check = state
+            .providers
+            .update_check_lock()
+            .try_lock()
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::CONFLICT,
+                    "busy",
+                    "An update check is already running.",
+                )
+            })?;
+        install::check_updates(&state).await
+    };
+    let list = admin_list(&state).await?;
+    Ok(Json(CheckUpdatesResponse { check, list }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1219,17 +1266,26 @@ pub struct GithubTokenRequest {
 }
 
 /// PUT /api/admin/providers/github-token: stored in `instance_settings`
-/// under `state.github_token`; null (or an empty string) removes it. Never
+/// under `state.github_token`; null (or a blank string) removes it, and a
+/// value that cannot go in an HTTP header is refused with 400
+/// `invalid_token`. It takes the place of `RPODDER_GITHUB_TOKEN`. Never
 /// returned by any route.
 pub async fn set_github_token(
     State(state): State<AppState>,
     Extension(auth_user): Extension<AuthUser>,
     Json(body): Json<GithubTokenRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let token = body
-        .token
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty());
+    let token = match body.token.as_deref().map(crate::config::clean_token) {
+        Some((_, true)) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_token",
+                "A GitHub token holds only visible characters, without spaces.",
+            ));
+        }
+        Some((token, false)) => Some(token).filter(|t| !t.is_empty()),
+        None => None,
+    };
     let (sets, removes) = match &token {
         Some(token) => (
             vec![(

@@ -127,7 +127,7 @@ pub const CONTRACT_MAJOR: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Describe {
-    pub id: String,        // ^[a-z0-9][a-z0-9-]{0,31}$; "install" and "github-token" are reserved
+    pub id: String,        // ^[a-z0-9][a-z0-9-]{0,31}$; "install", "github-token" and "check-updates" are reserved
     pub name: String,      // non-empty
     pub version: String,   // non-empty; semver recommended
     pub contract: u32,     // the CONTRACT_MAJOR the plugin was built against
@@ -442,6 +442,7 @@ pub struct Providers {
     builtins: BTreeMap<String, Arc<dyn Provider>>,      // by describe().id, kept to re-register after Remove
     entries: tokio::sync::RwLock<BTreeMap<String, Arc<Entry>>>,
     install_lock: tokio::sync::Mutex<()>,               // one install, update or remove at a time
+    update_check_lock: tokio::sync::Mutex<()>,          // one update check at a time (loop or POST check-updates)
 }
 pub struct Entry {
     pub provider: Arc<dyn Provider>,
@@ -781,13 +782,15 @@ Bodies are JSON. Errors are `{"error":"<code>","message":"<text>"}`: `error` is 
 | `POST /api/admin/providers/install` | `{"repo": "owner/name", "accept": true, "replace_builtin"?: bool}` | 200 `AdminProvider`. 400 `accept_required` or `invalid_repo`. 404 `release_not_found`. 409 `busy` or `replaces_builtin` (the plugin's id is a built-in's and `replace_builtin` is not true; the message names the built-in and says that settings the new plugin does not declare are deleted). 422 `no_asset` (the message names the expected asset), `no_digest`, `checksum_mismatch`, `incompatible` or `id_conflict`. 429 `github_rate_limited`. 502 `github_error` or `download_failed` |
 | `POST /api/admin/providers/{id}/update` | none | Like install, from the stored repo; the new binary must report the same id. 409 `not_installed` when the row has no repo; 409 `busy` while that provider syncs |
 | `DELETE /api/admin/providers/{id}` | none | 204: takes the entry's `sync_lock` (`try_lock_owned`; busy gives 409 `busy`), stops the process, deletes the file and `{dir}/.state/<file name>/`, clears `install_repo`, `install_tag`, `latest_tag` and `latest_checked_at` (`set_install(id, None, None, now)`), keeps the row and the mappings, and registers the built-in with the same id again if there is one (its reconcile may disable the row, see "Reconcile"). 409 `builtin` for a built-in entry, `not_loaded` when the plugin is missing |
-| `PUT /api/admin/providers/github-token` | `{"token": string\|null}` | 204. Stored in `instance_settings` under `state.github_token` as a JSON string through `InstanceSettingsRepo::apply_settings` (a removal when null). Read with `settings::all_settings` (`settings.rs:318`, private today; it becomes `pub(crate)`). `LiveSettings::load` already skips `state.*` keys (`settings.rs:324-330`) |
+| `POST /api/admin/providers/check-updates` | none | 200 `{"check": UpdateCheck, "list": AdminProviders}`: runs `install::check_updates` now under `update_check_lock` (`try_lock`; held gives 409 `busy`). Failures are in `check.failed` / `check.error` with a 200 |
+| `PUT /api/admin/providers/github-token` | `{"token": string\|null}` | 204. Stored in `instance_settings` under `state.github_token` as a JSON string through `InstanceSettingsRepo::apply_settings` (a removal when null). Read with `settings::all_settings` (`settings.rs:343`, private today; it becomes `pub(crate)`). `LiveSettings::load` already skips `state.*` keys (`settings.rs:324-330`). It takes the place of `RPODDER_GITHUB_TOKEN` (`AppConfig::github_token`); a removal goes back to it. A value that is not visible ASCII after trimming gives 400 `invalid_token` (`config::clean_token`) |
 
 ```jsonc
 // AdminProviders
 { "feeds_enabled": true,                 // state.feed_base.is_some()
   "dir": "./data/providers",
-  "github_token_set": false,
+  "github_token_source": null,            // "saved" | "environment" | null; never the token
+  "github_token_env": false,              // RPODDER_GITHUB_TOKEN is set
   "providers": [AdminProvider] }          // every row, sorted by id
 
 // AdminProvider
@@ -798,6 +801,7 @@ Bodies are JSON. Errors are `{"error":"<code>","message":"<text>"}`: `error` is 
   "repo": "thekoma/rpodder-provider-ilpost" | null,
   "installed_tag": "v0.1.0" | null,
   "latest_tag": "v0.2.0" | null,
+  "latest_checked_at": "2026-12-05T10:00:00Z" | null,  // the last successful release read
   "update_available": false,             // latest_tag and installed_tag both set and different
   "process": "running" | "down" | null,  // null unless external
   "process_message": string | null,      // Down's last_error
@@ -882,7 +886,7 @@ Each variant gives the status and code in its comment; the message is the text g
 `install(state, repo: &str, expect_id: Option<&str>) -> Result<Arc<Entry>, InstallError>` holds `install_lock` (`try_lock`; busy gives 409 `busy`):
 
 1. `repo` must match `^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$`.
-2. `GET {github_api}/repos/{repo}/releases/latest` with `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`, `User-Agent: rpodder/<version>`, and `Authorization: Bearer <token>` when a token is stored. The token is read at each install, update and `check_updates` with `InstanceSettingsRepo::all_settings()`, key `state.github_token` (a JSON string); there is no cache and no `AppState` field. A plain `reqwest::Client`, built once per `install` call with a 10 s connect timeout and the redirect policy of step 4; this request has a 30 s timeout. `github_api` comes from the environment, never from a request. 404 gives `release_not_found`; 403 or 429 with `x-ratelimit-remaining: 0` gives `github_rate_limited`; any other non-2xx gives `github_error`. Parse `tag_name` and `assets[].{name, browser_download_url, size, digest}`.
+2. `GET {github_api}/repos/{repo}/releases/latest` with `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`, `User-Agent: rpodder/<version>`, and `Authorization: Bearer <token>` when a token is saved or set in `RPODDER_GITHUB_TOKEN`. The token is read at each install, update and `check_updates` by `install::github_token`: the saved one (`settings::all_settings`, `settings.rs:343`, key `state.github_token`, a JSON string), else `config.github_token`; there is no cache. A 401 when a token was sent gives `github_error` with a message that says to check the token. A plain `reqwest::Client`, built once per `install` call with a 10 s connect timeout and the redirect policy of step 4; this request has a 30 s timeout. `github_api` comes from the environment, never from a request. 404 gives `release_not_found`; 403 or 429 with `x-ratelimit-remaining: 0` gives `github_rate_limited`; any other non-2xx gives `github_error`. Parse `tag_name` and `assets[].{name, browser_download_url, size, digest}`.
 3. `name = repo`'s part after the slash. The asset is `{name}-{OS}-{ARCH}`. Missing, or `size > 100 MiB`: `no_asset`. `digest` missing or not `sha256:<64 hex>`: `no_digest`.
 4. Download `browser_download_url` with the client of step 2, which honours `HTTPS_PROXY` (`MediaFetcher` does not; the user's decision), with a 300 s timeout and no `Authorization` header: assets of public repos need none, so the token never leaves the API call of step 2.
    - One predicate guards every URL: `allowed(url)` is true when the scheme is `https`, or when scheme, host and port equal those of `RPODDER_PROVIDERS_GITHUB_API`. The first URL must also have host `github.com` or the API's host (the user's decision); a URL that fails gives `download_failed` before any request.
@@ -921,6 +925,7 @@ New `AppConfig` fields (`config.rs`), parsed like `analysis_daily_mb`; the CLAUD
 |---|---|---|---|
 | `RPODDER_PROVIDERS_DIR` | `providers_dir: String` | `./data/providers` | External plugin files. In the image this is `/app/data/providers`, created by the Dockerfile and owned by the `rpodder` user. It persists on `sqlite-data` (sqlite profile) or `providers-data` (release profile), and the Helm chart sets it to `/app/data/providers`, on `persistence.data` or `persistence.plugins`; a deployment without a volume there loses installed plugins when the container is recreated, and the admin guide says so. Created at startup with `create_dir_all` when missing |
 | `RPODDER_PROVIDERS_GITHUB_API` | `providers_github_api: String` | `https://api.github.com` | For tests |
+| `RPODDER_GITHUB_TOKEN` | `github_token: String` | empty | Token for installs and update checks. Trimmed at load, and dropped with a warning when it holds spaces or control characters. A token saved in Settings → Server (`state.github_token`) takes its place. Never logged or returned |
 | `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` | `providers_update_check_hours: u64` | `12` | Clamped to 1–168. Environment or config file, like every `AppConfig` field; not editable in Settings → Server |
 
 `RPODDER_BASE_URL` (field `base_url`, `config.rs:30`, default empty) becomes necessary for provider feeds. When it is empty, startup logs `providers: RPODDER_BASE_URL is not set, provider feeds are off`. The registry still loads, so admins see and configure the plugins, but the sync loop does not start and `feeds_enabled` is false.
@@ -950,7 +955,7 @@ New `AppConfig` fields (`config.rs`), parsed like `analysis_daily_mb`; the CLAUD
 3. When install answers 409 `replaces_builtin`, the form asks "This plugin replaces the built-in <name>. Settings it does not declare are deleted. Replace it?" and, on yes, sends the same request with `replace_builtin: true`.
 4. When `update_available` is true, the card shows a brass badge "Update available: v1.1.0" and an **Update** button. A 409 `busy` shows "The plugin is syncing; try again in a few minutes."
 5. **Remove** asks "Delete the plugin file? Its podcasts and feeds stay, but stop updating." and sends `DELETE`.
-6. **GitHub token (optional, raises the API rate limit)**: a password field with Save and Clear, and the text "Saved" when `github_token_set`.
+6. **GitHub token (optional, raises the API rate limit)**: a password field with Save and Clear (Clear only for a saved token), and a line saying where the active token comes from (`github_token_source`: saved here, or `RPODDER_GITHUB_TOKEN`). Above the cards, **Check for updates** (`POST check-updates`) with the time of the last read and the result line.
 
 ### User
 

@@ -1271,6 +1271,8 @@ export interface AdminProvider {
   installed_tag: string | null;
   latest_tag: string | null;
   update_available: boolean;
+  /** The last time the latest release was read. */
+  latest_checked_at: string | null;
   /** Null unless the plugin is an external process. */
   process: 'running' | 'down' | null;
   process_message: string | null;
@@ -1294,8 +1296,26 @@ export interface AdminProvider {
 export interface AdminProviders {
   feeds_enabled: boolean;
   dir: string;
-  github_token_set: boolean;
+  /** Where the active GitHub token comes from; never the token. */
+  github_token_source: 'saved' | 'environment' | null;
+  /** Whether RPODDER_GITHUB_TOKEN is set. */
+  github_token_env: boolean;
   providers: AdminProvider[];
+}
+
+export interface CheckFailure {
+  /** The plugin id; empty for a check that could not start. */
+  id: string;
+  code: string;
+  message: string;
+}
+
+/** The outcome of Check for updates. */
+export interface UpdateCheck {
+  checked: number;
+  updates: number;
+  failed: CheckFailure[];
+  error: CheckFailure | null;
 }
 
 /** A key left out of `config` is unchanged; a secret set to `""` is cleared. */
@@ -1385,7 +1405,14 @@ export async function deleteAdminProvider(id: string): Promise<void> {
   await strictRequest(providerPath(id), { method: 'DELETE' });
 }
 
-/** `null` removes the stored token. */
+/** Reads the latest release of every plugin installed from GitHub now. A 409 has `code === 'busy'`. */
+export async function checkProviderUpdates(): Promise<{ check: UpdateCheck; list: AdminProviders }> {
+  return strictJson<{ check: UpdateCheck; list: AdminProviders }>('/api/admin/providers/check-updates', {
+    method: 'POST',
+  });
+}
+
+/** `null` removes the saved token, so RPODDER_GITHUB_TOKEN applies again if set. */
 export async function putGithubToken(token: string | null): Promise<void> {
   await strictRequest('/api/admin/providers/github-token', { method: 'PUT', body: JSON.stringify({ token }) });
 }

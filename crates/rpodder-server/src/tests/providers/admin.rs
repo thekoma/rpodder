@@ -104,7 +104,8 @@ async fn the_admin_card_shows_the_provider() {
 
     let list = admin_list(&app, &a).await;
     assert_eq!(list["feeds_enabled"], json!(true));
-    assert_eq!(list["github_token_set"], json!(false));
+    assert_eq!(list["github_token_source"], json!(null));
+    assert_eq!(list["github_token_env"], json!(false));
     assert!(list["dir"].as_str().is_some());
     let card = admin_card(&app, &a, "fake").await;
     assert_eq!(card["name"], json!("Fake"));

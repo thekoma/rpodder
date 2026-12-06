@@ -1,6 +1,6 @@
 // Pure helpers for the provider plugins' admin cards and the /providers page (only `.ts` imports, so
 // `node --test` can run them).
-import type { ProviderConfigField, ProviderConfigValue, ProviderSyncReport } from './api';
+import type { ProviderConfigField, ProviderConfigValue, ProviderSyncReport, UpdateCheck } from './api';
 import { fileLetter } from './format.ts';
 
 /** One value per config field, as the form edits it: text for inputs, a boolean for checkboxes. */
@@ -179,6 +179,30 @@ export function highlight(text: string, q: string): { text: string; hit: boolean
   ].filter(part => part.text !== '');
 }
 
+/**
+ * A plugin's help text split into plain parts and web links, so the form can make an address
+ * clickable without rendering the text as HTML. Only http(s) addresses become links; trailing
+ * punctuation stays in the text. `label` drops the scheme, which the reader does not need.
+ */
+export function helpParts(text: string): { text: string; href?: string }[] {
+  const parts: { text: string; href?: string }[] = [];
+  let rest = 0;
+  for (const m of text.matchAll(/https?:\/\/[^\s<>"]+/g)) {
+    let href = m[0].replace(/[.,;:!?\]'"]+$/, '');
+    // A closing parenthesis belongs to the sentence unless the address opened one.
+    while (href.endsWith(')') && (href.match(/\(/g)?.length ?? 0) < (href.match(/\)/g)?.length ?? 0)) {
+      href = href.slice(0, -1).replace(/[.,;:!?\]'"]+$/, '');
+    }
+    const at = m.index ?? 0;
+    if (/^https?:\/\/$/.test(href)) continue;
+    if (at > rest) parts.push({ text: text.slice(rest, at) });
+    parts.push({ text: href.replace(/^https?:\/\//, ''), href });
+    rest = at + href.length;
+  }
+  if (rest < text.length) parts.push({ text: text.slice(rest) });
+  return parts;
+}
+
 /** The "+N" after a cover strip. */
 export function moreCount(total: number, shown: number): number {
   return Math.max(0, total - shown);
@@ -221,4 +245,63 @@ export function matchSummary(q: string, ids: string[], results: Record<string, C
     if (typeof r === 'number') sum += r;
   }
   return `${sum} ${sum === 1 ? 'podcast matches' : 'podcasts match'} “${q}”`;
+}
+
+/** The line under the GitHub token field; null when no token is active. Never shows the token. */
+export function tokenSourceText(source: 'saved' | 'environment' | null, env: boolean): string | null {
+  if (source === 'saved') {
+    return env ? 'Saved here. It takes the place of RPODDER_GITHUB_TOKEN; Clear goes back to it.' : 'Saved here.';
+  }
+  if (source === 'environment') return 'From RPODDER_GITHUB_TOKEN. A token saved here takes its place.';
+  return null;
+}
+
+const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/** What Check for updates shows: a head line and one warning per plugin it could not check. */
+export interface UpdateCheckLines {
+  /** The summary; null when the whole check failed. */
+  head: string | null;
+  /**
+   * The head's mark: `update` (brass) when it announces updates, `ok` (green) when every plugin was
+   * checked and none has one, `partial` (neutral) when some were not checked and none has one.
+   */
+  tone: 'ok' | 'update' | 'partial';
+  /** One line per plugin not checked, or the reason the whole check failed. */
+  warnings: string[];
+}
+
+const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`);
+
+/**
+ * The result of Check for updates. Plugins are named as their cards name them (`names`, by id,
+ * falling back to the id), and the server's messages are passed through.
+ */
+export function updateCheckLines(c: UpdateCheck, names: Record<string, string>): UpdateCheckLines {
+  if (c.error) return { head: null, tone: 'partial', warnings: [sentence(`Couldn't check: ${c.error.message}`)] };
+  const warnings = c.failed.map((f) => sentence(`${names[f.id] ?? f.id} not checked: ${f.message}`));
+  if (c.checked === 0) {
+    return { head: warnings.length > 0 ? null : 'No plugin is installed from GitHub.', tone: 'partial', warnings };
+  }
+  // With a plugin not checked, "all up to date" would claim too much.
+  const plugins = warnings.length > 0
+    ? `${c.checked} of ${count(c.checked + c.failed.length, 'plugin', 'plugins')}`
+    : count(c.checked, 'plugin', 'plugins');
+  if (c.updates > 0) {
+    return { head: `Checked ${plugins}: ${count(c.updates, 'update', 'updates')} available.`, tone: 'update', warnings };
+  }
+  return warnings.length > 0
+    ? { head: `Checked ${plugins}: no update found.`, tone: 'partial', warnings }
+    : { head: `Checked ${plugins}: all up to date.`, tone: 'ok', warnings };
+}
+
+/** The newest `latest_checked_at` among the providers, or null. */
+export function lastChecked(providers: { latest_checked_at: string | null }[]): string | null {
+  let newest: string | null = null;
+  for (const p of providers) {
+    if (p.latest_checked_at && (!newest || Date.parse(p.latest_checked_at) > Date.parse(newest))) {
+      newest = p.latest_checked_at;
+    }
+  }
+  return newest;
 }

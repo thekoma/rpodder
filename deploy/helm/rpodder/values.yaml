@@ -22,6 +22,8 @@ controllers:
           # Installed provider plugins, on persistence.plugins, or on
           # persistence.data when plugins is off, so they survive a restart.
           RPODDER_PROVIDERS_DIR: /app/data/providers
+          # GitHub token for plugin installs and update checks (optional; raises the API rate limit)
+          # RPODDER_GITHUB_TOKEN:       # from a Secret, see Secrets below
           # Auto-run DB migrations on startup (default: true)
           # RPODDER_RUN_MIGRATIONS: "true"
 

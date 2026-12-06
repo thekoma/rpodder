@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use reqwest::{Client, StatusCode, Url, redirect};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tracing::{info, warn};
@@ -162,7 +162,10 @@ pub async fn install(
     let api = api_url(state.providers.github_api())?;
     let client = client(&api)?;
     // 2.
-    let token = github_token(state).await.map_err(InstallError::Internal)?;
+    let token = github_token(state)
+        .await
+        .map_err(InstallError::Internal)?
+        .map(|(token, _)| token);
     let release = latest_release(&client, &api, repo, token.as_deref()).await?;
     // 3.
     let name = repo.split_once('/').map_or(repo, |(_, name)| name);
@@ -215,14 +218,64 @@ pub async fn update(state: &AppState, id: &str) -> Result<Arc<Entry>, InstallErr
     install(state, &repo, Some(id), true).await
 }
 
+/// The outcome of one update check (`POST /api/admin/providers/check-updates`).
+#[derive(Debug, Default, Serialize)]
+pub struct UpdateCheck {
+    /// Rows with `install_repo` whose latest release was read and stored.
+    pub checked: usize,
+    /// Of those, rows whose `install_tag` is set and differs from the stored
+    /// tag: the card's `update_available` rule, read after the writes.
+    pub updates: usize,
+    /// One entry per row whose read or store failed, in row order.
+    pub failed: Vec<CheckFailure>,
+    /// Set when nothing could run: the rows could not be listed, the API URL
+    /// is invalid, or the token could not be read.
+    pub error: Option<CheckFailure>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckFailure {
+    /// The row id; empty in [`UpdateCheck::error`].
+    pub id: String,
+    /// [`InstallError::code`]; `internal` for a database error.
+    pub code: &'static str,
+    /// [`InstallError`]'s text, or "internal error". Never holds the token.
+    pub message: String,
+}
+
+impl CheckFailure {
+    fn new(id: &str, e: &InstallError) -> Self {
+        Self {
+            id: id.to_owned(),
+            code: e.code(),
+            message: e.to_string(),
+        }
+    }
+
+    fn internal(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            code: "internal",
+            message: "internal error".to_owned(),
+        }
+    }
+}
+
+/// How many release reads one update check runs at a time.
+const CHECK_READS: usize = 4;
+
 /// For each row installed from GitHub: reads the latest release and stores
-/// its tag. One repo's failure is logged, and the next is tried.
-pub async fn check_updates(state: &AppState) {
+/// its tag. The reads run [`CHECK_READS`] at a time (each has
+/// [`API_TIMEOUT`]); one repo's failure is logged and reported, and the
+/// others go on. The caller holds [`super::Providers::update_check_lock`].
+pub async fn check_updates(state: &AppState) -> UpdateCheck {
+    let mut outcome = UpdateCheck::default();
     let rows = match with_repo!(&*state.db, |repo| ProviderRepo::list_providers(&repo).await) {
         Ok(rows) => rows,
         Err(e) => {
             warn!(error = %e, "providers: update check skipped: database error");
-            return;
+            outcome.error = Some(CheckFailure::internal(""));
+            return outcome;
         }
     };
     let installed: Vec<_> = rows
@@ -230,26 +283,59 @@ pub async fn check_updates(state: &AppState) {
         .filter_map(|row| Some((row.id, row.install_repo?, row.install_tag)))
         .collect();
     if installed.is_empty() {
-        return;
+        return outcome;
     }
-    let checked = async {
+    let ready = async {
         let api = api_url(state.providers.github_api())?;
         let client = client(&api)?;
-        let token = github_token(state).await.map_err(InstallError::Internal)?;
+        let token = github_token(state)
+            .await
+            .map_err(InstallError::Internal)?
+            .map(|(token, _)| token);
         Ok::<_, InstallError>((api, client, token))
     };
-    let (api, client, token) = match checked.await {
+    let (api, client, token) = match ready.await {
         Ok(ready) => ready,
         Err(e) => {
             warn!(code = e.code(), "providers: update check skipped");
-            return;
+            outcome.error = Some(CheckFailure::new("", &e));
+            return outcome;
         }
     };
-    for (id, repo, installed_tag) in installed {
-        let release = match latest_release(&client, &api, &repo, token.as_deref()).await {
-            Ok(release) => release,
-            Err(e) => {
+    // The reads run at most CHECK_READS at a time, so many plugins don't trip
+    // GitHub's secondary rate limit; the handles are awaited in row order, so
+    // the failures come out in that order. A dropped handle detaches its task,
+    // which ends within API_TIMEOUT.
+    let permits = Arc::new(tokio::sync::Semaphore::new(CHECK_READS));
+    let reads: Vec<_> = installed
+        .iter()
+        .map(|(_, repo, _)| {
+            let (client, api, token, repo, permits) = (
+                client.clone(),
+                api.clone(),
+                token.clone(),
+                repo.clone(),
+                permits.clone(),
+            );
+            tokio::spawn(async move {
+                // The semaphore is never closed, so acquiring cannot fail.
+                let _permit = permits.acquire_owned().await;
+                latest_release(&client, &api, &repo, token.as_deref()).await
+            })
+        })
+        .collect();
+    let mut checked = Vec::new();
+    for ((id, repo, installed_tag), read) in installed.into_iter().zip(reads) {
+        let release = match read.await {
+            Ok(Ok(release)) => release,
+            Ok(Err(e)) => {
                 warn!(provider = %id, %repo, code = e.code(), "provider update check failed");
+                outcome.failed.push(CheckFailure::new(&id, &e));
+                continue;
+            }
+            Err(e) => {
+                warn!(provider = %id, error = %e, "provider update check failed: task error");
+                outcome.failed.push(CheckFailure::internal(&id));
                 continue;
             }
         };
@@ -263,35 +349,82 @@ pub async fn check_updates(state: &AppState) {
         .await)
         {
             warn!(provider = %id, error = %e, "provider update check not stored: database error");
+            outcome.failed.push(CheckFailure::internal(&id));
             continue;
         }
         if installed_tag.as_deref() != Some(tag.as_str()) {
             info!("provider {id}: update available {tag}");
         }
+        checked.push(id);
     }
+    outcome.checked = checked.len();
+    // Counted from a fresh read, so an install that ended meanwhile agrees
+    // with the cards.
+    match with_repo!(&*state.db, |repo| ProviderRepo::list_providers(&repo).await) {
+        Ok(rows) => {
+            outcome.updates = rows
+                .iter()
+                .filter(|row| checked.contains(&row.id))
+                .filter(|row| {
+                    matches!(
+                        (&row.latest_tag, &row.install_tag),
+                        (Some(latest), Some(installed)) if latest != installed
+                    )
+                })
+                .count();
+        }
+        Err(e) => {
+            // Without the count the result can't say "all up to date".
+            warn!(error = %e, "providers: update count not read: database error");
+            outcome.error = Some(CheckFailure::internal(""));
+        }
+    }
+    outcome
 }
 
 /// Started from `cmd_serve`: waits 60 s, then checks for updates every
-/// `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS`.
+/// `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS`, holding the update-check lock.
 pub fn spawn_update_loop(state: AppState) {
     tokio::spawn(async move {
         tokio::time::sleep(FIRST_CHECK_DELAY).await;
         loop {
-            check_updates(&state).await;
+            {
+                let _check = state.providers.update_check_lock().lock().await;
+                check_updates(&state).await;
+            }
             tokio::time::sleep(state.config.providers_update_check_interval()).await;
         }
     });
 }
 
-/// The GitHub token an admin stored, if any (`state.github_token`, a JSON
-/// string). Read at each use: there is no cache.
-pub async fn github_token(state: &AppState) -> Result<Option<String>, AppError> {
+/// Where the active GitHub token comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenSource {
+    Saved,
+    Environment,
+}
+
+/// The active GitHub token and its source: the one saved in Server settings
+/// (`state.github_token`, a JSON string), else `RPODDER_GITHUB_TOKEN`, else
+/// none. Read at each use: there is no cache.
+pub async fn github_token(state: &AppState) -> Result<Option<(String, TokenSource)>, AppError> {
     let rows = crate::settings::all_settings(&state.db).await?;
-    Ok(rows
+    let saved = rows
         .into_iter()
         .find(|(key, _)| key == GITHUB_TOKEN_KEY)
-        .and_then(|(_, json)| serde_json::from_str::<String>(&json).ok())
-        .filter(|token| !token.is_empty()))
+        .and_then(|(_, json)| serde_json::from_str::<String>(&json).ok());
+    Ok(pick_token(saved.as_deref(), &state.config.github_token))
+}
+
+/// Saved beats environment, each cleaned first: a value that cannot go in an
+/// HTTP header (a token saved before cleaning existed) counts as none.
+fn pick_token(saved: Option<&str>, env: &str) -> Option<(String, TokenSource)> {
+    let clean = |raw: &str| Some(crate::config::clean_token(raw).0).filter(|t| !t.is_empty());
+    saved
+        .and_then(clean)
+        .map(|token| (token, TokenSource::Saved))
+        .or_else(|| clean(env).map(|token| (token, TokenSource::Environment)))
 }
 
 /// Steps 4-10 for one download; the caller deletes the temporary file when
@@ -590,6 +723,13 @@ async fn latest_release(
     if (status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS) && limited {
         return Err(InstallError::GithubRateLimited);
     }
+    if status == StatusCode::UNAUTHORIZED && token.is_some() {
+        return Err(InstallError::GithubError(
+            "GitHub refused the token (401 Unauthorized): check the GitHub token in Server \
+             settings or RPODDER_GITHUB_TOKEN"
+                .to_owned(),
+        ));
+    }
     if !status.is_success() {
         return Err(InstallError::GithubError(format!(
             "the GitHub API answered {status}"
@@ -681,6 +821,19 @@ fn remove_file_quietly(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_token_prefers_saved_then_environment() {
+        let saved = |t: &str| Some((t.to_owned(), TokenSource::Saved));
+        let env = |t: &str| Some((t.to_owned(), TokenSource::Environment));
+        assert_eq!(pick_token(Some("s"), "e"), saved("s"));
+        assert_eq!(pick_token(None, "e"), env("e"));
+        assert_eq!(pick_token(Some("  "), " e "), env("e"));
+        assert_eq!(pick_token(None, "  "), None);
+        assert_eq!(pick_token(Some(" s "), ""), saved("s"));
+        // A saved value that cannot go in a header counts as none.
+        assert_eq!(pick_token(Some("a b"), "e"), env("e"));
+    }
 
     fn url(s: &str) -> Url {
         Url::parse(s).unwrap()

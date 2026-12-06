@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   configToForm, formToConfig, fieldErrors, healthText, skippedLines, timeAgo, replacedBuiltinName, resolveOutcome,
-  drawerTags, highlight, moreCount, monogram, footerText, appendPage, markSubscribed, matchSummary,
+  drawerTags, highlight, helpParts, tokenSourceText, updateCheckLines, lastChecked, moreCount, monogram, footerText, appendPage, markSubscribed, matchSummary,
 } from './providers.ts';
 
 const field = (key, kind, extra = {}) => ({ key, label: key, kind, required: false, help: null, default: null, options: [], ...extra });
@@ -241,4 +241,73 @@ test('matchSummary waits for every shown card, then sums', () => {
   assert.equal(matchSummary('x', ['a'], { a: 1 }), '1 podcast matches “x”');
   assert.equal(matchSummary('x', ['a', 'b'], { a: 2, b: 'failed' }), '2 podcasts match “x”');
   assert.equal(matchSummary('x', ['a'], { a: 2, gone: 'pending' }), '2 podcasts match “x”');
+});
+
+test('helpParts makes web addresses links and keeps the rest plain', () => {
+  const url = 'https://github.com/thekoma/rpodder-provider-ytdlp#getting-the-cookies';
+  assert.deepEqual(helpParts(`How to get them: ${url}`), [
+    { text: 'How to get them: ' },
+    { text: 'github.com/thekoma/rpodder-provider-ytdlp#getting-the-cookies', href: url },
+  ]);
+  assert.deepEqual(helpParts(`See ${url}. Then save.`), [
+    { text: 'See ' },
+    { text: 'github.com/thekoma/rpodder-provider-ytdlp#getting-the-cookies', href: url },
+    { text: '. Then save.' },
+  ]);
+  assert.deepEqual(helpParts('Seconds; 0 keeps every video.'), [{ text: 'Seconds; 0 keeps every video.' }]);
+  assert.deepEqual(helpParts('javascript:alert(1) and ftp://x'), [{ text: 'javascript:alert(1) and ftp://x' }]);
+  assert.deepEqual(helpParts('(http://a.example/x)'), [
+    { text: '(' }, { text: 'a.example/x', href: 'http://a.example/x' }, { text: ')' },
+  ]);
+  const wiki = 'https://en.wikipedia.org/wiki/Foo_(bar)';
+  assert.deepEqual(helpParts(`See ${wiki}.`), [
+    { text: 'See ' }, { text: 'en.wikipedia.org/wiki/Foo_(bar)', href: wiki }, { text: '.' },
+  ]);
+  assert.deepEqual(helpParts('Not a link: http://.'), [{ text: 'Not a link: http://.' }]);
+});
+
+test('tokenSourceText says where the token comes from, never what it is', () => {
+  assert.equal(tokenSourceText('saved', true), 'Saved here. It takes the place of RPODDER_GITHUB_TOKEN; Clear goes back to it.');
+  assert.equal(tokenSourceText('saved', false), 'Saved here.');
+  assert.equal(tokenSourceText('environment', true), 'From RPODDER_GITHUB_TOKEN. A token saved here takes its place.');
+  assert.equal(tokenSourceText(null, true), null);
+  assert.equal(tokenSourceText(null, false), null);
+});
+
+test('updateCheckLines sums up a check with real plurals and one line per plugin not checked', () => {
+  const check = (extra) => ({ checked: 0, updates: 0, failed: [], error: null, ...extra });
+  const fail = (id, message) => ({ id, code: 'x', message });
+  const names = { ytdlp: 'YouTube' };
+  const lines = (extra) => updateCheckLines(check(extra), names);
+  assert.deepEqual(lines({ error: fail('', 'internal error') }), { head: null, tone: 'partial', warnings: ["Couldn't check: internal error."] });
+  assert.deepEqual(lines({}), { head: 'No plugin is installed from GitHub.', tone: 'partial', warnings: [] });
+  assert.deepEqual(lines({ checked: 1 }), { head: 'Checked 1 plugin: all up to date.', tone: 'ok', warnings: [] });
+  assert.equal(lines({ checked: 2 }).head, 'Checked 2 plugins: all up to date.');
+  assert.deepEqual(lines({ checked: 1, updates: 1 }), { head: 'Checked 1 plugin: 1 update available.', tone: 'update', warnings: [] });
+  assert.equal(lines({ checked: 3, updates: 2 }).head, 'Checked 3 plugins: 2 updates available.');
+  assert.deepEqual(lines({ checked: 1, failed: [fail('ytdlp', 'GitHub refused the token'), fail('other', 'busy.')] }), {
+    head: 'Checked 1 of 3 plugins: no update found.',
+    tone: 'partial',
+    warnings: ['YouTube not checked: GitHub refused the token.', 'other not checked: busy.'],
+  });
+  assert.deepEqual(lines({ checked: 1, updates: 1, failed: [fail('ytdlp', 'm1')] }), {
+    head: 'Checked 1 of 2 plugins: 1 update available.',
+    tone: 'update',
+    warnings: ['YouTube not checked: m1.'],
+  });
+  assert.deepEqual(lines({ failed: [fail('ytdlp', 'm1')] }), { head: null, tone: 'partial', warnings: ['YouTube not checked: m1.'] });
+});
+
+test('lastChecked picks the newest time and skips nulls', () => {
+  assert.equal(lastChecked([]), null);
+  assert.equal(lastChecked([{ latest_checked_at: null }]), null);
+  assert.equal(
+    lastChecked([
+      { latest_checked_at: '2026-12-05T10:00:00Z' },
+      { latest_checked_at: null },
+      { latest_checked_at: '2026-12-05T12:00:00Z' },
+      { latest_checked_at: '2026-12-04T23:00:00Z' },
+    ]),
+    '2026-12-05T12:00:00Z',
+  );
 });

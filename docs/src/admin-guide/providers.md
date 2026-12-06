@@ -150,15 +150,16 @@ If step 4 fails, nothing is replaced. Plugin authors publish statically linked (
 | The download doesn't match the digest | Checksum mismatch, nothing installed |
 | The file doesn't start, or isn't a valid plugin | Incompatible plugin, with the reason |
 | GitHub's rate limit | GitHub rate limit reached; set a GitHub token |
+| GitHub refuses the token | GitHub refused the token; check the token in Server settings or `RPODDER_GITHUB_TOKEN` |
 | The providers directory isn't writable, or is mounted `noexec` | Cannot write the plugin file, or cannot start the plugin |
 
 **Replacing a built-in.** A plugin whose id is a built-in's (an `ilpost` plugin from GitHub, say) replaces the built-in after you confirm. Settings the new plugin does not declare are deleted. Removing it later brings the built-in back.
 
 **Conflicts.** The install is refused when the plugin's id is already installed from another repository or provided by a file you placed yourself, or when a file named like the id is already in the providers directory. Remove or rename it first. Installing the same repository again counts as an update.
 
-**Updates.** rpodder checks each installed repository for a new release every `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` hours (12 by default), the first time a minute after it starts. The card then offers the new version with an **Update** button. An update must have the same id. **Update** and **Remove** don't interrupt a sync: while one runs, they answer that the plugin is syncing, and you try again a few minutes later. An update that can't start is caught before anything is replaced, and the old version keeps running.
+**Updates.** rpodder checks each installed repository for a new release every `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` hours (12 by default), the first time a minute after it starts. The card then offers the new version with an **Update** button. **Check for updates**, at the top of the section, checks now and says how many plugins it checked, how many have an update, and which could not be checked and why. An update must have the same id. **Update** and **Remove** don't interrupt a sync: while one runs, they answer that the plugin is syncing, and you try again a few minutes later. An update that can't start is caught before anything is replaced, and the old version keeps running.
 
-**GitHub token.** Anonymous calls to the GitHub API have a low rate limit. To raise it, save a token in the Providers section. It is write-only: the page only says whether one is saved. rpodder sends it to the GitHub API only, never with the downloads.
+**GitHub token.** Anonymous calls to the GitHub API have a low rate limit. To raise it, set `RPODDER_GITHUB_TOKEN`, or save a token in the Providers section; a saved token takes the place of the variable, and **Clear** goes back to it. A token without any permission is enough. It is write-only: the page only says where the active token comes from. rpodder sends it to the GitHub API only, never with the downloads.
 
 ### By hand
 
@@ -317,9 +318,10 @@ A plugin can declare the sites it handles. When a user pastes the address of a p
 | `RPODDER_PROVIDERS_DIR` | `./data/providers` (`/app/data/providers` in the Docker image) | External plugin files and their state |
 | `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` | `12` | How often to look for new releases of plugins installed from GitHub, in hours (1 to 168) |
 | `RPODDER_PROVIDERS_GITHUB_API` | `https://api.github.com` | The GitHub API the installer calls. Meant for tests |
+| `RPODDER_GITHUB_TOKEN` | | Optional GitHub token for installs and update checks; a token saved in the Providers section takes its place |
 | `RPODDER_CACHE_PREFETCH_EPISODES` | `3` | Newest episodes of each followed podcast downloaded ahead, for plugins that download the audio themselves (0 to 50). Editable in **Settings → Server** |
 
-The same options are available in the TOML file in lower case (`providers_dir`, and so on). Only `RPODDER_CACHE_PREFETCH_EPISODES` can be changed in **Settings → Server**. The GitHub token is saved in the Admin page, not in the configuration. See [Configuration](../getting-started/configuration.md#provider-plugins) and the [Admin API](../api/admin.md#provider-plugins).
+The same options are available in the TOML file in lower case (`providers_dir`, and so on). Only `RPODDER_CACHE_PREFETCH_EPISODES` can be changed in **Settings → Server**, and the GitHub token: a token saved in the Providers section takes the place of `RPODDER_GITHUB_TOKEN`. See [Configuration](../getting-started/configuration.md#provider-plugins) and the [Admin API](../api/admin.md#provider-plugins).
 
 ## Writing a plugin
 

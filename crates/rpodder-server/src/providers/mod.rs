@@ -70,6 +70,8 @@ pub struct Providers {
     entries: RwLock<BTreeMap<String, Arc<Entry>>>,
     /// One install, update or remove at a time.
     install_lock: Mutex<()>,
+    /// One update check at a time (the loop or `POST check-updates`).
+    update_check_lock: Mutex<()>,
     /// False when the start-up check found the directory missing or not
     /// writable (Status, "A writable directory").
     dir_usable: AtomicBool,
@@ -96,6 +98,20 @@ pub enum Origin {
         path: PathBuf,
         process: Arc<ProcessProvider>,
     },
+}
+
+/// Ids the admin routes use as path segments (`/api/admin/providers/{id}`),
+/// beyond those the SDK already reserves: a plugin with one of these ids
+/// could not be configured or removed.
+const HOST_RESERVED_IDS: [&str; 1] = ["check-updates"];
+
+/// The SDK's schema rules, plus the ids reserved by this host's routes.
+fn check_describe(describe: &Describe) -> Result<(), String> {
+    validate_describe(describe)?;
+    if HOST_RESERVED_IDS.contains(&describe.id.as_str()) {
+        return Err(format!("id {} is reserved", describe.id));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -133,6 +149,7 @@ impl Providers {
             builtins,
             entries: RwLock::new(BTreeMap::new()),
             install_lock: Mutex::new(()),
+            update_check_lock: Mutex::new(()),
             dir_usable: AtomicBool::new(true),
         })
     }
@@ -205,6 +222,12 @@ impl Providers {
         &self.install_lock
     }
 
+    /// Held by the update loop around each check; taken with `try_lock` by
+    /// `POST /api/admin/providers/check-updates`.
+    pub fn update_check_lock(&self) -> &Mutex<()> {
+        &self.update_check_lock
+    }
+
     /// The built-in with this id, registered or not.
     pub fn builtin(&self, id: &str) -> Option<Arc<dyn Provider>> {
         self.builtins.get(id).cloned()
@@ -238,7 +261,7 @@ impl Providers {
         origin: Origin,
     ) -> Result<Arc<Entry>, RegisterError> {
         let describe = provider.describe();
-        if let Err(problem) = validate_describe(&describe) {
+        if let Err(problem) = check_describe(&describe) {
             match &origin {
                 Origin::BuiltIn => error!("built-in provider is invalid: {problem}"),
                 Origin::External { path, .. } => {
@@ -520,4 +543,21 @@ pub async fn startup_guard(db: &Db, base: Option<&FeedBase>) -> anyhow::Result<(
     let urls = with_repo!(db, |repo| ProviderRepo::provider_podcast_urls(&repo).await)?;
     let first = urls.first().map(|(_, _, _, url)| url.as_str());
     check_feed_base(base, first).map_err(anyhow::Error::msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpodder_provider_sdk::FakeProvider;
+
+    #[test]
+    fn check_describe_rejects_ids_the_routes_use() {
+        let mut describe = FakeProvider::default().describe();
+        assert_eq!(check_describe(&describe), Ok(()));
+        describe.id = "check-updates".to_owned();
+        assert_eq!(
+            check_describe(&describe),
+            Err("id check-updates is reserved".to_owned())
+        );
+    }
 }

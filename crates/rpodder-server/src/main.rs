@@ -697,6 +697,10 @@ fn api_router(state: AppState) -> Router {
             put(routes::providers::set_github_token),
         )
         .route(
+            "/api/admin/providers/check-updates",
+            post(routes::providers::check_provider_updates),
+        )
+        .route(
             "/api/admin/providers/{id}",
             put(routes::providers::update_provider_settings)
                 .delete(routes::providers::remove_provider),

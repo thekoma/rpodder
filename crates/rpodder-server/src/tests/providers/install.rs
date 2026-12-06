@@ -25,6 +25,11 @@ struct MockState {
     auth: Option<String>,
     /// The `Authorization` header of the last asset download.
     asset_auth: Option<String>,
+    /// When set, the release request answers this status (it wins over an
+    /// empty `tag`); `release` resets it.
+    release_status: Option<u16>,
+    /// The release request of this `owner/name` answers 503.
+    failing_repo: Option<String>,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -34,12 +39,22 @@ struct Mock {
     state: Shared,
 }
 
-async fn latest_release(State(state): State<Shared>, headers: HeaderMap) -> Response {
+async fn latest_release(
+    State(state): State<Shared>,
+    UrlPath((owner, name)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
     let mut s = state.lock().unwrap();
     s.auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    if s.failing_repo.as_deref() == Some(format!("{owner}/{name}").as_str()) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if let Some(status) = s.release_status {
+        return StatusCode::from_u16(status).unwrap().into_response();
+    }
     if s.tag.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -83,6 +98,17 @@ impl Mock {
         let mut s = self.state.lock().unwrap();
         s.tag = tag.to_owned();
         s.assets = assets;
+        s.release_status = None;
+    }
+
+    /// The release request of `repo` answers 503 from now on.
+    fn fail_repo(&self, repo: &str) {
+        self.state.lock().unwrap().failing_repo = Some(repo.to_owned());
+    }
+
+    /// The release request answers `status` until the next `release`.
+    fn release_status(&self, status: u16) {
+        self.state.lock().unwrap().release_status = Some(status);
     }
 
     /// Serves `body` under the mock; returns its URL.
@@ -155,16 +181,28 @@ async fn app(
     mock: &Mock,
     builtins: Vec<Arc<dyn Provider>>,
 ) -> (TestApp, std::path::PathBuf, TestUser) {
+    app_with(tmp, mock, builtins, json!({})).await
+}
+
+/// `app`, with the keys of `extra` added to the config.
+async fn app_with(
+    tmp: &TempDir,
+    mock: &Mock,
+    builtins: Vec<Arc<dyn Provider>>,
+    extra: Value,
+) -> (TestApp, std::path::PathBuf, TestUser) {
     let dir = tmp.0.join("providers");
     std::fs::create_dir_all(&dir).unwrap();
-    let app = TestApp::with_builtins(
-        json!({
-            "providers_dir": dir.display().to_string(),
-            "providers_github_api": mock.base,
-        }),
-        builtins,
-    )
-    .await;
+    let mut config = json!({
+        "providers_dir": dir.display().to_string(),
+        "providers_github_api": mock.base,
+    });
+    if let Value::Object(extra) = extra {
+        for (key, value) in extra {
+            config[key] = value;
+        }
+    }
+    let app = TestApp::with_builtins(config, builtins).await;
     let a = admin(&app, "a").await;
     (app, dir, a)
 }
@@ -307,13 +345,16 @@ async fn install_update_and_remove() {
     // The asset is on the API's own origin, and still gets no token.
     assert_eq!(mock.asset_auth(), None);
     let list = admin_list(&app, &a).await;
-    assert_eq!(list["github_token_set"], json!(true));
+    assert_eq!(list["github_token_source"], json!("saved"));
     assert!(!list.to_string().contains(&secret));
     assert_eq!(plugin_files(&dir), vec!["fake-sh".to_string()]);
     assert!(dir.join(".state/fake-sh").is_dir());
     let (status, _) = api(&app, &a, "PUT", token_uri, Some(json!({"token": null}))).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(admin_list(&app, &a).await["github_token_set"], json!(false));
+    assert_eq!(
+        admin_list(&app, &a).await["github_token_source"],
+        json!(null)
+    );
 
     // The update check.
     let v11 = script(&[("\"version\":\"1.0.0\"", "\"version\":\"1.1.0\"")]);
@@ -545,4 +586,184 @@ async fn replacing_a_built_in_needs_consent() {
     assert_eq!(plugin_files(&dir), Vec::<String>::new());
     let entry = app.state.providers.entry("fake").await.unwrap();
     assert!(matches!(entry.origin, Origin::BuiltIn));
+}
+
+const CHECK_URI: &str = "/api/admin/providers/check-updates";
+const TOKEN_URI: &str = "/api/admin/providers/github-token";
+
+/// `RPODDER_GITHUB_TOKEN` is the default; a saved token takes its place, and
+/// clearing it goes back to the environment's. Neither is ever returned.
+#[tokio::test]
+async fn environment_token_is_the_default() {
+    let tmp = TempDir::new();
+    let mock = Mock::start().await;
+    let env = format!("env-{}", Uuid::now_v7().simple());
+    let saved = format!("saved-{}", Uuid::now_v7().simple());
+    let (app, _dir, a) = app_with(&tmp, &mock, Vec::new(), json!({"github_token": env})).await;
+
+    let list = admin_list(&app, &a).await;
+    assert_eq!(list["github_token_source"], json!("environment"));
+    assert_eq!(list["github_token_env"], json!(true));
+    assert!(!list.to_string().contains(&env));
+
+    mock.publish("fake-sh", "v1.0.0", &script(&[]));
+    let (status, card) = install_repo(&app, &a, json!({"repo": REPO, "accept": true})).await;
+    assert_eq!(status, StatusCode::OK, "{card}");
+    assert_eq!(mock.auth(), Some(format!("Bearer {env}")));
+
+    let (status, _) = api(&app, &a, "PUT", TOKEN_URI, Some(json!({"token": saved}))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = api(&app, &a, "POST", CHECK_URI, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(mock.auth(), Some(format!("Bearer {saved}")));
+    assert_eq!(body["list"]["github_token_source"], json!("saved"));
+    assert!(!body.to_string().contains(&saved) && !body.to_string().contains(&env));
+
+    // A value that cannot go in a header is refused and changes nothing.
+    let (status, err) = api(&app, &a, "PUT", TOKEN_URI, Some(json!({"token": "ghp x"}))).await;
+    assert_error(status, &err, StatusCode::BAD_REQUEST, "invalid_token");
+    assert_eq!(
+        admin_list(&app, &a).await["github_token_source"],
+        json!("saved")
+    );
+
+    let (status, _) = api(&app, &a, "PUT", TOKEN_URI, Some(json!({"token": null}))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = api(&app, &a, "POST", CHECK_URI, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(mock.auth(), Some(format!("Bearer {env}")));
+    assert_eq!(body["list"]["github_token_source"], json!("environment"));
+    assert!(!body.to_string().contains(&env));
+}
+
+/// Check for updates: the summary, the fresh list, the failures and who may
+/// call it.
+#[tokio::test]
+async fn check_updates_endpoint() {
+    let tmp = TempDir::new();
+    let mock = Mock::start().await;
+    let (app, _dir, a) = app(&tmp, &mock, Vec::new()).await;
+
+    // Nothing installed from GitHub.
+    let (status, body) = api(&app, &a, "POST", CHECK_URI, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["check"]["checked"], json!(0));
+    assert_eq!(body["check"]["failed"], json!([]));
+
+    mock.publish("fake-sh", "v1.0.0", &script(&[]));
+    let (status, card) = install_repo(&app, &a, json!({"repo": REPO, "accept": true})).await;
+    assert_eq!(status, StatusCode::OK, "{card}");
+    let v11 = script(&[("\"version\":\"1.0.0\"", "\"version\":\"1.1.0\"")]);
+    mock.publish("fake-sh", "v1.1.0", &v11);
+    let (status, body) = api(&app, &a, "POST", CHECK_URI, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["check"]["checked"], json!(1));
+    assert_eq!(body["check"]["updates"], json!(1));
+    assert_eq!(body["check"]["failed"], json!([]));
+    assert_eq!(body["check"]["error"], json!(null));
+    let card = &body["list"]["providers"][0];
+    assert_eq!(card["update_available"], json!(true));
+    assert!(card["latest_checked_at"].is_string(), "{card}");
+
+    // No release.
+    mock.release("", vec![]);
+    let (status, body) = api(&app, &a, "POST", CHECK_URI, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["check"]["checked"], json!(0));
+    assert_eq!(body["check"]["failed"][0]["id"], json!("fake-sh"));
+    assert_eq!(
+        body["check"]["failed"][0]["code"],
+        json!("release_not_found")
+    );
+
+    // A token GitHub refuses: the message says where to look, not what it is.
+    let secret = format!("gh-{}", Uuid::now_v7().simple());
+    let (status, _) = api(&app, &a, "PUT", TOKEN_URI, Some(json!({"token": secret}))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    mock.release_status(401);
+    let (status, body) = api(&app, &a, "POST", CHECK_URI, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let failure = &body["check"]["failed"][0];
+    assert_eq!(failure["code"], json!("github_error"));
+    assert!(
+        failure["message"]
+            .as_str()
+            .unwrap()
+            .contains("check the GitHub token"),
+        "{failure}"
+    );
+    assert!(!body.to_string().contains(&secret));
+
+    let u = app.create_user("u").await;
+    let (status, _) = api(&app, &u, "POST", CHECK_URI, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// Two plugins, one read failing: the other is still checked and counted,
+/// and the failure names its plugin.
+#[tokio::test]
+async fn check_updates_one_of_two_fails() {
+    let tmp = TempDir::new();
+    let mock = Mock::start().await;
+    let (app, _dir, a) = app(&tmp, &mock, Vec::new()).await;
+    mock.publish("fake-sh", "v1.0.0", &script(&[]));
+    let (status, card) = install_repo(&app, &a, json!({"repo": REPO, "accept": true})).await;
+    assert_eq!(status, StatusCode::OK, "{card}");
+    let other = script(&[(
+        "\"id\":\"fake-sh\",\"name\":\"Fake (sh)\"",
+        "\"id\":\"other-sh\",\"name\":\"Other (sh)\"",
+    )]);
+    mock.publish("other-sh", "v1.0.0", &other);
+    let (status, card) =
+        install_repo(&app, &a, json!({"repo": "mock/other-sh", "accept": true})).await;
+    assert_eq!(status, StatusCode::OK, "{card}");
+
+    let (_, before) = api(&app, &a, "GET", "/api/admin/providers", None).await;
+    let checked_at = |list: &Value, id: &str| {
+        list["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == json!(id))
+            .unwrap()["latest_checked_at"]
+            .clone()
+    };
+    mock.publish("other-sh", "v1.1.0", &other);
+    mock.fail_repo(REPO);
+    let (status, body) = api(&app, &a, "POST", CHECK_URI, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["check"]["checked"], json!(1), "{body}");
+    assert_eq!(body["check"]["updates"], json!(1), "{body}");
+    assert_eq!(
+        body["check"]["failed"].as_array().unwrap().len(),
+        1,
+        "{body}"
+    );
+    assert_eq!(body["check"]["failed"][0]["id"], json!("fake-sh"), "{body}");
+    let providers = body["list"]["providers"].as_array().unwrap();
+    let card = |id: &str| {
+        providers
+            .iter()
+            .find(|p| p["id"] == json!(id))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(card("other-sh")["update_available"], json!(true));
+    assert!(card("other-sh")["latest_checked_at"].is_string());
+    // The failed read leaves the last successful one as it was.
+    assert_eq!(
+        checked_at(&body["list"], "fake-sh"),
+        checked_at(&before, "fake-sh")
+    );
+}
+
+/// One check at a time: a click during another check gets 409 `busy`.
+#[tokio::test]
+async fn check_updates_busy() {
+    let tmp = TempDir::new();
+    let mock = Mock::start().await;
+    let (app, _dir, a) = app(&tmp, &mock, Vec::new()).await;
+    let _held = app.state.providers.update_check_lock().lock().await;
+    let (status, err) = api(&app, &a, "POST", CHECK_URI, None).await;
+    assert_error(status, &err, StatusCode::CONFLICT, "busy");
 }

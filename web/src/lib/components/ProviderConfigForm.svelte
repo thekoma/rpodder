@@ -2,7 +2,7 @@
      state and makes no call; the admin card keeps the values and saves them. -->
 <script lang="ts">
   import type { ProviderConfigField } from '#lib/api.js';
-  import type { ProviderForm } from '#lib/providers.js';
+  import { helpParts, type ProviderForm } from '#lib/providers.js';
 
   let {
     fields,
@@ -100,7 +100,12 @@
         {/if}
       {/if}
       {#if error}<p id="{id}-err" class="text-sm text-danger mt-1 {field.kind === 'bool' ? 'ml-[1.625rem]' : ''}">{error}</p>{/if}
-      {#if field.help}<p id="{id}-hint" class="hint mt-1 {field.kind === 'bool' ? 'ml-[1.625rem]' : ''}">{field.help}</p>{/if}
+      {#if field.help}
+        <p id="{id}-hint" class="hint mt-1 {field.kind === 'bool' ? 'ml-[1.625rem]' : ''}">
+          {#each helpParts(field.help) as part, i (i)}{#if part.href}<a href={part.href} target="_blank" rel="noopener noreferrer"
+            class="font-semibold text-ink-2 underline underline-offset-[3px] [overflow-wrap:anywhere] hover:text-ink">{part.text}</a>{:else}{part.text}{/if}{/each}
+        </p>
+      {/if}
     </div>
   {/each}
 </div>

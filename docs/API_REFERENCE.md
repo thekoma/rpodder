@@ -156,13 +156,14 @@ Not part of the gpodder API. Feeds of podcasts that a provider plugin reads from
 | GET | `/api/2/me/providers/{id}/icon` | The plugin's PNG or WebP icon, `Cache-Control: private, max-age=31536000, immutable`; `?v=` is ignored. `404` with an empty body when there is none or you can't access the provider (authenticated) |
 | POST | `/api/2/me/feed-token` | Replace your feed token → `{"token": "…"}`; links with the old token answer `401` (authenticated) |
 | GET | `/api/2/me` | Gains `"providers": true\|false`: you can access at least one provider that has podcasts |
-| GET | `/api/admin/providers` | Admin: `{"feeds_enabled", "dir", "github_token_set", "providers": [AdminProvider]}`, every plugin row sorted by id |
+| GET | `/api/admin/providers` | Admin: `{"feeds_enabled", "dir", "github_token_source": "saved"\|"environment"\|null, "github_token_env", "providers": [AdminProvider]}`, every plugin row sorted by id |
 | PUT | `/api/admin/providers/{id}` | Admin: `{"enabled"?, "access"?: "all"\|"users", "users"?: [username], "config"?: {key: value\|null}}` → `200` AdminProvider; `404` `not_found`; `409` `not_loaded`; `422` `unknown_user`, `unknown_field`, `invalid_value`, `missing_config` |
 | POST | `/api/admin/providers/{id}/sync` | Admin: sync now, reading every episode → `202` AdminProvider with `syncing: true`; `503` `no_base_url` (checked first); `404` `not_found`; `409` `not_loaded`, `disabled`, `busy` |
 | POST | `/api/admin/providers/install` | Admin: `{"repo": "owner/name", "accept": true, "replace_builtin"?: bool}` → `200` AdminProvider; `400` `accept_required`, `invalid_repo`; `404` `release_not_found`; `409` `busy`, `replaces_builtin`; `422` `no_asset`, `no_digest`, `checksum_mismatch`, `incompatible`, `id_conflict`; `429` `github_rate_limited`; `502` `github_error`, `download_failed` |
 | POST | `/api/admin/providers/{id}/update` | Admin: install the latest release of the stored repo, same id; answers as install, plus `404` `not_found`, `409` `not_installed` and `409` `busy` |
 | DELETE | `/api/admin/providers/{id}` | Admin: stop the plugin, delete its file and state; keeps its settings, podcasts and feeds → `204`; `404` `not_found`; `409` `busy`, `builtin`, `not_loaded`; `422` `incompatible` (the built-in it uncovers can't be registered again); `502` `download_failed` (the file can't be deleted; the plugin keeps running) |
-| PUT | `/api/admin/providers/github-token` | Admin: `{"token": string\|null}` → `204`; `null` or a blank string removes it; write-only |
+| PUT | `/api/admin/providers/github-token` | Admin: `{"token": string\|null}` → `204`; `null` or a blank string removes it (`RPODDER_GITHUB_TOKEN` applies again); `400` `invalid_token` (spaces or control characters); write-only |
+| POST | `/api/admin/providers/check-updates` | Admin: read the latest release of every plugin installed from GitHub now → `200` `{"check": {"checked", "updates", "failed": [{"id", "code", "message"}], "error": {…}\|null}, "list": AdminProviders}`; `409` `busy` while another check runs |
 
 Errors of these endpoints are `{"error": "<code>", "message": "<text>"}`; `invalid_value`, `missing_config` and `unknown_field` add `"fields": [key, …]`.
 

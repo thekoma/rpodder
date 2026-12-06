@@ -150,10 +150,11 @@ Plugins that turn podcasts published behind a login into feeds for the users you
 | `RPODDER_PROVIDERS_DIR` | `./data/providers` (`/app/data/providers` in the Docker image) | External plugin files and their state. Created at startup when missing. Keep it on persistent storage (a volume, or the Helm chart's PVC, where the chart sets `/data/providers`), or installed plugins are lost when the container is recreated. Under systemd it must be inside a `ReadWritePaths=` directory (`/var/lib/rpodder` in `config/rpodder.service`) |
 | `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` | `12` | How often rpodder looks for new releases of plugins installed from GitHub, in hours (1 to 168) |
 | `RPODDER_PROVIDERS_GITHUB_API` | `https://api.github.com` | The GitHub API the installer calls. Meant for tests; leave it unset |
+| `RPODDER_GITHUB_TOKEN` | | Optional GitHub token for installing plugins and checking for updates. It raises GitHub's rate limit; a token without any permission is enough. A token saved in the Providers section of **Settings → Server** takes its place. It is never logged or shown. With Docker Compose, put it in `.env`; with Helm, take it from a Secret |
 
 `RPODDER_BASE_URL` is required for provider feeds. Without it the plugins load and can be configured in the Admin page, but nothing is synced and the feeds answer `404`. Once provider podcasts exist, keep it the same: rpodder refuses to start when it is emptied or changed, and `rpodder providers rebase` moves the feeds to a new address (see [Keeping the address stable](../admin-guide/providers.md#keeping-the-address-stable)).
 
-None of these can be changed in **Settings → Server**. The optional GitHub token is saved in the Admin page, not in the configuration.
+None of these can be changed in **Settings → Server**, except the GitHub token: a token saved in the Providers section there takes the place of `RPODDER_GITHUB_TOKEN`, and clearing it goes back to the variable.
 
 A plugin that fetches the audio itself (episodes without a public link, such as a YouTube channel) needs the episode cache: with the cache off (`RPODDER_CACHE_BACKEND=off`, or switched off in **Server settings**) its episodes are skipped, and users cannot add its pages from **Add feed**. `RPODDER_CACHE_PREFETCH_EPISODES` sets how many of them are downloaded ahead.
 

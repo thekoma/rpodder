@@ -178,6 +178,7 @@ All via `RPODDER_*` env vars or TOML config file (`-c config.toml`):
 | `RPODDER_PROVIDERS_DIR` | `./data/providers` | External provider plugin files and their `.state/`; `/app/data/providers` in the image and the Helm chart (on `sqlite-data` or `providers-data`) |
 | `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS` | `12` | Check GitHub for new releases of installed plugins every N hours (1-168); env or config file only |
 | `RPODDER_PROVIDERS_GITHUB_API` | `https://api.github.com` | GitHub API for the plugin installer; tests point it at a mock |
+| `RPODDER_GITHUB_TOKEN` | | GitHub token for plugin installs and update checks (raises the API rate limit); a token saved in Server settings → Providers takes its place; never logged or returned by an API |
 
 The analysis limits (`BACKFILL_EPISODES`, `EPISODES_PER_PODCAST`, `DAILY_MB`, `USER_DAILY_MB`, `MAX_RATE_KB`, `MAX_EPISODE_MB`), the four cache limits (retention, size, low space, prefetch) and the cache switch can be overridden in Server settings (the gear in the bar, admins only; /status links there); the env var is the default and a row in `instance_settings` overrides it.
 

@@ -1,21 +1,23 @@
 <!-- The Providers section of Server settings (docs/specs/provider-plugins.md, "UX flow"): one card per
      provider row, opened with Settings into its schema form, Enabled and Access; then Install from
-     GitHub and the GitHub token. -->
+     GitHub and the GitHub token. Check for updates sits beside the heading when a plugin comes from
+     GitHub. -->
 <script lang="ts">
   import {
-    RefreshCw, ChevronDown, ChevronUp, Users, TriangleAlert, CircleAlert, CircleArrowUp, Trash2, Download, Check,
+    RefreshCw, ChevronDown, ChevronUp, Users, TriangleAlert, CircleAlert, CircleArrowUp, Trash2, Download, Check, Info,
   } from '@lucide/svelte';
   import { tick } from 'svelte';
   import { browser } from '$app/env';
   import {
     ApiError, getAdminProviders, getAdminUsers, putAdminProvider, syncAdminProvider, installAdminProvider,
-    updateAdminProvider, deleteAdminProvider, putGithubToken,
+    updateAdminProvider, deleteAdminProvider, putGithubToken, checkProviderUpdates,
     type AdminProvider, type AdminProviders, type AdminProviderPatch, type ProviderAccess,
   } from '#lib/api.js';
   import { auth, sessionExpired } from '#lib/auth.svelte.js';
   import { notify } from '#lib/toast.svelte.js';
   import {
     configToForm, formToConfig, fieldErrors, healthText, skippedLines, timeAgo, replacedBuiltinName, type ProviderForm,
+    updateCheckLines, lastChecked, tokenSourceText, type UpdateCheckLines,
   } from '#lib/providers.js';
   import ProviderConfigForm from './ProviderConfigForm.svelte';
 
@@ -67,6 +69,15 @@
   let token = $state('');
   let tokenBusy = $state(false);
   let tokenError = $state('');
+
+  let checking = $state(false);
+  let checkLines = $state<UpdateCheckLines | null>(null);
+  let checkNote = $state('');
+  let checkError = $state('');
+  // The server checks only plugins installed from GitHub, the ones with a repository.
+  let fromGithub = $derived(data?.providers.some(p => p.repo) ?? false);
+  let checkedAt = $derived(data ? lastChecked(data.providers) : null);
+  let tokenLine = $derived(data ? tokenSourceText(data.github_token_source, data.github_token_env) : null);
 
   $effect(() => {
     if (!browser || loaded) return;
@@ -295,6 +306,24 @@
     }
   }
 
+  async function checkUpdates() {
+    checking = true;
+    checkLines = null;
+    checkNote = '';
+    checkError = '';
+    const mine = ++generation;
+    try {
+      const res = await checkProviderUpdates();
+      if (mine === generation) apply(res.list);
+      checkLines = updateCheckLines(res.check, Object.fromEntries(res.list.providers.map(p => [p.id, p.name])));
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'busy') checkNote = err.message;
+      else if (!handleAuth(err)) checkError = "Couldn't check for updates. Try again.";
+    } finally {
+      checking = false;
+    }
+  }
+
   async function saveToken(value: string | null) {
     tokenBusy = true;
     tokenError = '';
@@ -323,8 +352,53 @@
   </p>
 {/snippet}
 
+<!-- The environment variable's name in a sentence, set as data. -->
+{#snippet envText(text: string)}
+  {#each text.split(/(RPODDER_GITHUB_TOKEN)/) as part, i (i)}{#if part === 'RPODDER_GITHUB_TOKEN'}<span class="data">{part}</span>{:else}{part}{/if}{/each}
+{/snippet}
+
 <section id="providers" aria-labelledby="providers-heading" class="flex scroll-mt-20 flex-col gap-3">
-  <h2 id="providers-heading" class="text-base font-bold">Providers</h2>
+  <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+    <h2 id="providers-heading" class="text-base font-bold">Providers</h2>
+    {#if data && fromGithub}
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[0.8125rem] text-ink-3">
+        {#if checkedAt}<span>Last checked <span class="data">{timeAgo(checkedAt, now)}</span></span>{/if}
+        <button type="button" onclick={checkUpdates} disabled={checking} class="btn btn-quiet btn-sm">
+          <RefreshCw class="w-4 h-4 {checking ? 'animate-spin' : ''}" aria-hidden="true" /> Check for updates
+        </button>
+      </div>
+    {/if}
+  </div>
+  {#if data && fromGithub}
+    <!-- Present before a check, so the result is announced when it fills in. Empty, it takes back
+         the section's gap instead of hiding, which could keep the result from being announced. -->
+    <div role="status" class="flex flex-col gap-1.5 {checkLines || checkNote ? '' : '-mt-3'}">
+      {#if checkLines?.head}
+        <p class="flex gap-2 items-start text-sm text-ink-2">
+          {#if checkLines.tone === 'update'}
+            <CircleArrowUp class="w-4 h-4 mt-0.5 shrink-0 text-brass" aria-hidden="true" />
+          {:else if checkLines.tone === 'ok'}
+            <Check class="w-4 h-4 mt-0.5 shrink-0 text-success" aria-hidden="true" />
+          {:else}
+            <Info class="w-4 h-4 mt-0.5 shrink-0 text-ink-3" aria-hidden="true" />
+          {/if}
+          {checkLines.head}
+        </p>
+      {/if}
+      {#if checkLines && checkLines.warnings.length > 0}
+        <div class="flex gap-2 items-start text-sm text-ink-2">
+          <TriangleAlert class="w-4 h-4 mt-0.5 shrink-0 text-warning" aria-hidden="true" />
+          <ul class="flex flex-col gap-1">
+            {#each checkLines.warnings as line, i (i)}<li>{@render envText(line)}</li>{/each}
+          </ul>
+        </div>
+      {/if}
+      {#if checkNote}
+        <p class="flex gap-2 items-start text-sm text-ink-2"><Info class="w-4 h-4 mt-0.5 shrink-0 text-ink-3" aria-hidden="true" />{checkNote}</p>
+      {/if}
+    </div>
+    {#if checkError}{@render errorLine(checkError)}{/if}
+  {/if}
 
   {#if loadFailed}
     {@render errorLine("Couldn't load the providers. Reload the page to try again.")}
@@ -556,10 +630,12 @@
           <input id="github-token" type="password" bind:value={token} disabled={tokenBusy} autocomplete="new-password"
             class="field flex-1 min-w-0 basis-full sm:basis-auto" />
           <button type="submit" disabled={tokenBusy || !token.trim()} class="btn btn-secondary">Save</button>
-          <button type="button" onclick={() => saveToken(null)} disabled={tokenBusy || !data.github_token_set} class="btn btn-quiet">Clear</button>
+          <button type="button" onclick={() => saveToken(null)} disabled={tokenBusy || data.github_token_source !== 'saved'} class="btn btn-quiet">Clear</button>
         </div>
-        {#if data.github_token_set}
-          <p class="flex items-center gap-1.5 text-[0.8125rem] font-semibold text-success"><Check class="w-4 h-4" aria-hidden="true" /> Saved</p>
+        {#if tokenLine}
+          <p class="flex items-start gap-1.5 text-[0.8125rem] font-semibold text-success">
+            <Check class="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" /><span>{@render envText(tokenLine)}</span>
+          </p>
         {/if}
         {#if tokenError}{@render errorLine(tokenError)}{/if}
       </form>

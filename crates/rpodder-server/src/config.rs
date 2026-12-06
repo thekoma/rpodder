@@ -180,6 +180,12 @@ pub struct AppConfig {
     /// [`AppConfig::providers_update_check_interval`].
     #[serde(default = "default_providers_update_check_hours")]
     pub providers_update_check_hours: u64,
+    /// GitHub token for the plugin installer and update check
+    /// (`RPODDER_GITHUB_TOKEN`). The default: a token saved in Server settings
+    /// takes its place. Empty means none. Cleaned by [`clean_token`] at load.
+    /// Never logged or returned by an API.
+    #[serde(default)]
+    pub github_token: String,
 }
 
 fn default_database_url() -> String {
@@ -267,6 +273,18 @@ fn default_providers_update_check_hours() -> u64 {
     12
 }
 
+/// A GitHub token as it will be sent: trimmed; empty when it holds anything
+/// but visible ASCII (`'!'..='~'`), because such a value cannot go in an HTTP
+/// header. The second value says whether a non-empty value was dropped.
+pub(crate) fn clean_token(raw: &str) -> (String, bool) {
+    let token = raw.trim();
+    if token.bytes().all(|b| b.is_ascii_graphic()) {
+        (token.to_owned(), false)
+    } else {
+        (String::new(), true)
+    }
+}
+
 /// Bounds of `providers_update_check_hours`: hourly to weekly.
 const PROVIDERS_UPDATE_CHECK_HOURS: std::ops::RangeInclusive<u64> = 1..=168;
 
@@ -286,7 +304,13 @@ impl AppConfig {
         );
 
         let config = builder.build()?;
-        Ok(config.try_deserialize()?)
+        let mut cfg: Self = config.try_deserialize()?;
+        let (token, dropped) = clean_token(&cfg.github_token);
+        if dropped {
+            tracing::warn!("RPODDER_GITHUB_TOKEN ignored: it holds spaces or control characters");
+        }
+        cfg.github_token = token;
+        Ok(cfg)
     }
 
     pub fn smtp_configured(&self) -> bool {
@@ -334,6 +358,21 @@ mod tests {
             cfg.providers_update_check_interval(),
             std::time::Duration::from_secs(12 * 3600)
         );
+    }
+
+    #[test]
+    fn clean_token_trims_and_rejects_inner_whitespace() {
+        assert_eq!(clean_token("ghp_x\n"), ("ghp_x".to_owned(), false));
+        assert_eq!(clean_token("  "), (String::new(), false));
+        assert_eq!(clean_token(""), (String::new(), false));
+        assert_eq!(clean_token("ghp x"), (String::new(), true));
+        assert_eq!(clean_token("ghp\u{7}x"), (String::new(), true));
+        assert_eq!(clean_token("ghp_é"), (String::new(), true));
+    }
+
+    #[test]
+    fn github_token_defaults_to_empty() {
+        assert_eq!(config(serde_json::json!({})).github_token, "");
     }
 
     #[test]

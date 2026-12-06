@@ -233,7 +233,8 @@ GET /api/admin/providers
 {
   "feeds_enabled": true,
   "dir": "./data/providers",
-  "github_token_set": false,
+  "github_token_source": null,
+  "github_token_env": false,
   "providers": [
     {
       "id": "ilpost",
@@ -243,6 +244,7 @@ GET /api/admin/providers
       "repo": null,
       "installed_tag": null,
       "latest_tag": null,
+      "latest_checked_at": null,
       "update_available": false,
       "process": null,
       "process_message": null,
@@ -269,7 +271,7 @@ GET /api/admin/providers
 }
 ```
 
-- `feeds_enabled` is `false` when `RPODDER_BASE_URL` is not set: plugins can be configured, but nothing syncs and the feeds answer `404`. `dir` is `RPODDER_PROVIDERS_DIR`. `github_token_set` says whether a GitHub token is saved; the token itself is never returned.
+- `feeds_enabled` is `false` when `RPODDER_BASE_URL` is not set: plugins can be configured, but nothing syncs and the feeds answer `404`. `dir` is `RPODDER_PROVIDERS_DIR`. `github_token_source` says where the active GitHub token comes from: `saved` (saved with the route below), `environment` (`RPODDER_GITHUB_TOKEN`) or `null` (none). `github_token_env` says whether the variable is set. The token itself is never returned.
 - `providers` has one entry per plugin rpodder has registered, sorted by `id`, including plugins whose file is gone.
 - `origin` is `builtin`, `file` (a file in the providers directory), `github` (installed from `repo`), or `missing` (no plugin is loaded for this row). For a missing plugin, `name` is the id, `version` and `config_version` are `null`, `config_fields`, `secrets_set` and `config` are empty, and `syncing` is `false`.
 - `installed_tag` is the release installed from GitHub, `latest_tag` the newest release the update check found. `update_available` is `true` when both are set and differ.
@@ -399,4 +401,26 @@ PUT /api/admin/providers/github-token
 {"token": "<github token>"}
 ```
 
-Saves the token used for GitHub API calls, to raise its rate limit; `{"token": null}` or a blank token removes it. Returns `204`. The token is write-only: the list only says whether one is saved.
+Saves the token used for GitHub API calls, to raise its rate limit. It takes the place of `RPODDER_GITHUB_TOKEN`; `{"token": null}` or a blank token removes it, and the variable applies again if set. A token with spaces or control characters is refused with `400` `invalid_token`. Returns `204`. The token is write-only: the list only says where the active one comes from.
+
+### Check for updates
+
+```
+POST /api/admin/providers/check-updates
+```
+
+Reads the latest release of every plugin installed from GitHub now, as the background check does every `RPODDER_PROVIDERS_UPDATE_CHECK_HOURS`. Returns `200`:
+
+```json
+{
+  "check": {"checked": 1, "updates": 1, "failed": [], "error": null},
+  "list": {"feeds_enabled": true, "dir": "./data/providers", "github_token_source": null, "github_token_env": false, "providers": []}
+}
+```
+
+- `checked` counts the plugins whose release was read, and `updates` those of them with a newer release (their card has `update_available`).
+- `failed` has one `{"id", "code", "message"}` per plugin that could not be checked, with the install error codes (`github_rate_limited`, `release_not_found`, `github_error`, or `internal`). A token GitHub refuses gives a `github_error` whose message says to check the token.
+- `error` is set, with an empty `id`, when the check could not start.
+- `list` is the same as `GET /api/admin/providers`; each card has `latest_checked_at`, the last time its release was read.
+
+`409` `busy` while another check runs, including the background one.
