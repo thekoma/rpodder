@@ -8,7 +8,11 @@
   import { page } from '$app/state';
   import PlayButton from '#lib/components/PlayButton.svelte';
   import Cover from '#lib/components/Cover.svelte';
+  import ProviderMark from '#lib/components/ProviderMark.svelte';
   import EpisodeMenu from '#lib/components/EpisodeMenu.svelte';
+  import UpNextButton from '#lib/components/UpNextButton.svelte';
+  import { episodeLink } from '#lib/episodeLink.js';
+  import { queueEpisode } from '#lib/queue.js';
   import AnalysisMark from '#lib/components/AnalysisMark.svelte';
   import EpisodeCutMap from '#lib/components/EpisodeCutMap.svelte';
   import PodcastCuts from '#lib/components/PodcastCuts.svelte';
@@ -21,7 +25,7 @@
   import { shownProgress } from '#lib/progress.svelte.js';
   import { formatDate, formatDuration, minutesLeft, plainText, plural } from '#lib/format.js';
   import { notify, notifyError } from '#lib/toast.svelte.js';
-  import { addUpNext, reloadUpNext, upNext } from '#lib/upNext.svelte.js';
+  import { reloadUpNext } from '#lib/upNext.svelte.js';
   import {
     fetchHoldings, getWebSettingsCached, groupIndex, subscribe, unsubscribe, type Holdings as HoldingsData,
   } from '#lib/webDevice.js';
@@ -139,26 +143,14 @@
     scheduleRefresh();
   }
 
-  async function queueEpisode(episodeUrl: string, at: 'next' | 'end') {
-    const outcome = await addUpNext(dataUrl, episodeUrl, at);
-    if (outcome === 'added') notify(at === 'next' ? 'Plays next' : 'Added to Up next');
-    else if (outcome === 'moved') notify('Plays next');
-    else if (outcome === 'unchanged') notify('Already in Up next');
-    else if (outcome === 'full') notifyError(`Up next is full (${upNext.max} episodes)`);
-    else notifyError("Couldn't add to Up next");
-  }
-
-  // The episode menu: Up next for a playable episode of a followed podcast that is not in the player,
-  // then the analysis requests.
+  // The episode menu: Play next for a playable episode of a followed podcast that is not in the player
+  // (the Up next button beside the menu adds to the end), then the analysis requests.
   function episodeMenu(ep: EpisodeListItem, n: number, loaded: boolean) {
     const items: { label: string; disabled?: boolean; onSelect: () => void }[] = [];
     const url = ep.url;
     if (!url) return items;
     if (auth.loggedIn && isSubscribed && isPlayable(ep) && !loaded) {
-      items.push(
-        { label: 'Play next', onSelect: () => void queueEpisode(url, 'next') },
-        { label: 'Add to Up next', onSelect: () => void queueEpisode(url, 'end') },
-      );
+      items.push({ label: 'Play next', onSelect: () => void queueEpisode(dataUrl, url, 'next') });
     }
     if (ep.analysis) {
       const mi = menuItems(ep.analysis, n > 1, !!ep.released);
@@ -376,6 +368,11 @@
           <div>
             <h1 class="text-[1.625rem] sm:text-[1.875rem] font-bold tracking-[-0.02em] leading-tight">{podcast.title}</h1>
             {#if podcast.author}<p class="text-ink-2 mt-1">{podcast.author}</p>{/if}
+            {#if podcast.provider}
+              <a href="/providers#provider-{podcast.provider.id}" class="mt-1.5 inline-flex items-center gap-2 text-sm text-ink-2 hover:text-ink hover:underline underline-offset-[3px]">
+                <ProviderMark provider={podcast.provider} size="line" /> From {podcast.provider.name}
+              </a>
+            {/if}
           </div>
 
           <div class="flex flex-wrap items-center gap-2">
@@ -466,14 +463,22 @@
           {#each rows as r (r.episode.url ?? r.n)}
             {@const ep = r.episode}
             {@const menu = episodeMenu(ep, r.n, r.loaded)}
+            {@const href = episodeLink(dataUrl, ep.url)}
             <li class="flex gap-3 sm:gap-4 px-3 sm:px-4 py-3.5 {r.loaded ? 'bg-red-soft/40' : ''}">
               <PlayButton
                 episode={{ url: ep.url ?? '', title: ep.title, podcastUrl: dataUrl, podcastTitle: podcast.title, imageUrl: podcast.logo_url, duration: ep.duration }}
                 playable={isPlayable(ep)} />
               <div class="min-w-0 flex-1">
                 <div class="flex items-start justify-between gap-3">
-                  <h3 class="font-semibold leading-snug {r.played ? 'text-ink-2' : ''}">{ep.title}</h3>
+                  <h3 class="font-semibold leading-snug {r.played ? 'text-ink-2' : ''}">
+                    {#if href}
+                      <a {href} class="hover:underline underline-offset-[3px]">{ep.title}</a>
+                    {:else}{ep.title}{/if}
+                  </h3>
                   <div class="flex items-center shrink-0 -mt-1 -mr-1">
+                    {#if ep.url}
+                      <UpNextButton podcastUrl={dataUrl} episodeUrl={ep.url} title={ep.title} playable={isPlayable(ep)} followed={isSubscribed} />
+                    {/if}
                     {#if menu.length}
                       <EpisodeMenu label="More actions for {ep.title}" items={menu} />
                     {/if}

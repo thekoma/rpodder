@@ -16,7 +16,7 @@ use super::s3::S3Store;
 /// Directory of stored files, under the cache dir (disk) or the bucket (S3).
 const EPISODES_DIR: &str = "episodes";
 /// Extension of a key whose URL has none usable.
-const DEFAULT_EXT: &str = "bin";
+pub const DEFAULT_EXT: &str = "bin";
 /// Longest extension a key carries (as `url_extension` allows).
 const MAX_EXT_LEN: usize = 5;
 const MAX_KEY_LEN: usize = 200;

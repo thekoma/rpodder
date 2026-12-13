@@ -4,7 +4,9 @@ use crate::analysis::copy_queue::CopyQueue;
 use crate::cache::{CacheStatus, EpisodeCache};
 use crate::config::AppConfig;
 use crate::features::FeatureTests;
+use crate::providers::Providers;
 use crate::settings::LiveSettings;
+use rpodder_core::own_feeds::FeedBase;
 use rpodder_db::Db;
 
 /// Shared application state, available in all route handlers.
@@ -22,6 +24,13 @@ pub struct AppState {
     pub cache_status: CacheStatus,
     /// The last Server status Test of each feature, since start-up.
     pub feature_tests: Arc<FeatureTests>,
+    /// The loaded provider plugins.
+    pub providers: Arc<Providers>,
+    /// `RPODDER_BASE_URL` as the base of provider feeds; None turns provider
+    /// feeds off. The feed route, the admin API and the sync read this one;
+    /// core code without a state reads the process-wide copy
+    /// (`own_feeds::feed_base`), which `main` sets from the same value.
+    pub feed_base: Option<FeedBase>,
 }
 
 impl AppState {

@@ -6,9 +6,12 @@
 //! PostgreSQL inside a fresh schema (dropped when the test passes), so the
 //! global operations (`claim_next`, `stats`, `purge(None)`, …) see only the
 //! test's own rows. Without the variable the PostgreSQL half is skipped.
+//! The harness is in `common/mod.rs`.
+
+#[macro_use]
+mod common;
 
 use std::collections::{HashMap, HashSet};
-use std::str::FromStr;
 
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use uuid::Uuid;
@@ -187,70 +190,6 @@ impl<T> Repo for T where
 {
 }
 
-async fn sqlite_repo() -> SqliteRepo {
-    let db = Db::connect("sqlite::memory:").await.unwrap();
-    db.migrate().await.unwrap();
-    let Db::Sqlite(pool) = db else {
-        unreachable!("sqlite URL")
-    };
-    SqliteRepo::new(pool)
-}
-
-/// A repo on a fresh schema of the `RPODDER_TEST_PG_URL` database.
-async fn pg_repo() -> Option<(PgRepo, String)> {
-    let url = std::env::var("RPODDER_TEST_PG_URL")
-        .ok()
-        .filter(|u| !u.is_empty())?;
-    let schema = format!("analysis_test_{}", Uuid::now_v7().simple());
-    let admin = sqlx::PgPool::connect(&url)
-        .await
-        .expect("connect to RPODDER_TEST_PG_URL");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
-    let opts = sqlx::postgres::PgConnectOptions::from_str(&url)
-        .unwrap()
-        .options([("search_path", schema.as_str())]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    Db::Postgres(pool.clone()).migrate().await.unwrap();
-    Some((PgRepo::new(pool), schema))
-}
-
-async fn drop_pg_schema(repo: PgRepo, schema: &str) {
-    repo.exec(format!("DROP SCHEMA {schema} CASCADE")).await;
-    repo.pool.close().await;
-}
-
-/// `both!(name, …)` adds `name::sqlite` and `name::postgres` tests that run
-/// the generic `async fn name(&impl Repo)`.
-macro_rules! both {
-    ($($name:ident),+ $(,)?) => {$(
-        mod $name {
-            #[tokio::test]
-            async fn sqlite() {
-                let repo = super::sqlite_repo().await;
-                super::$name(&repo).await;
-            }
-
-            #[tokio::test]
-            async fn postgres() {
-                let Some((repo, schema)) = super::pg_repo().await else {
-                    eprintln!("skipped: RPODDER_TEST_PG_URL is not set");
-                    return;
-                };
-                super::$name(&repo).await;
-                super::drop_pg_schema(repo, &schema).await;
-            }
-        }
-    )+};
-}
-
 both!(
     analysis_tables_and_migration_rerun,
     enqueue_promote_and_delete,
@@ -314,6 +253,7 @@ both!(
     cache_entry_guards,
     cache_entry_adopt,
     cache_eviction_queries_and_usage,
+    cache_entry_prefetch_claims,
 );
 
 // ---------------------------------------------------------------------------
@@ -3934,7 +3874,7 @@ async fn claim_as<R: Repo>(
 ) -> (CacheEntry, bool) {
     match r
         .claim_entry(
-            user,
+            Some(user),
             episode,
             Uuid::now_v7(),
             &fresh_key(),
@@ -3966,7 +3906,7 @@ async fn cache_entry_claim<R: Repo>(r: &R) {
     // No row: the insert starts a download with the given id and key.
     let (id, k1) = (Uuid::now_v7(), fresh_key());
     let ClaimOutcome::Claimed { entry, started } = r
-        .claim_entry(alice, e1.id, id, &k1, false, 2, t0())
+        .claim_entry(Some(alice), e1.id, id, &k1, false, 2, t0())
         .await
         .unwrap()
     else {
@@ -4003,7 +3943,9 @@ async fn cache_entry_claim<R: Repo>(r: &R) {
     assert_eq!(joined, first);
 
     // A failed row restarts for whoever claims it, under the new key.
-    r.entry_failed(id, &k1, "download").await.unwrap();
+    r.entry_failed(id, &k1, "download", t0() + mins(1))
+        .await
+        .unwrap();
     let failed = cache_entry(r, id).await;
     assert_eq!(
         (failed.state, failed.error.as_deref()),
@@ -4011,7 +3953,15 @@ async fn cache_entry_claim<R: Repo>(r: &R) {
     );
     let k2 = fresh_key();
     let ClaimOutcome::Claimed { entry, started } = r
-        .claim_entry(bob, e1.id, Uuid::now_v7(), &k2, false, 2, t0() + mins(2))
+        .claim_entry(
+            Some(bob),
+            e1.id,
+            Uuid::now_v7(),
+            &k2,
+            false,
+            2,
+            t0() + mins(2),
+        )
         .await
         .unwrap()
     else {
@@ -4055,7 +4005,15 @@ async fn cache_entry_claim<R: Repo>(r: &R) {
     // With reset_ready (its object is gone): a new download under a new key.
     let k3 = fresh_key();
     let ClaimOutcome::Claimed { entry, started } = r
-        .claim_entry(alice, e1.id, Uuid::now_v7(), &k3, true, 2, t0() + mins(4))
+        .claim_entry(
+            Some(alice),
+            e1.id,
+            Uuid::now_v7(),
+            &k3,
+            true,
+            2,
+            t0() + mins(4),
+        )
         .await
         .unwrap()
     else {
@@ -4106,7 +4064,7 @@ async fn cache_entry_claim<R: Repo>(r: &R) {
     assert_eq!(ids.len(), 1);
 
     // Concurrent restarts of its failed row: exactly one starts.
-    r.entry_failed(a.0.id, &a.0.storage_key, "download")
+    r.entry_failed(a.0.id, &a.0.storage_key, "download", t0())
         .await
         .unwrap();
     let (a, b, c, d) = tokio::join!(
@@ -4133,9 +4091,17 @@ async fn cache_entry_claim<R: Repo>(r: &R) {
     assert!(started);
     assert!(claim_as(r, carol, e4.id, false, 2, t0()).await.1);
     assert_eq!(
-        r.claim_entry(carol, e5.id, Uuid::now_v7(), &fresh_key(), false, 2, t0())
-            .await
-            .unwrap(),
+        r.claim_entry(
+            Some(carol),
+            e5.id,
+            Uuid::now_v7(),
+            &fresh_key(),
+            false,
+            2,
+            t0()
+        )
+        .await
+        .unwrap(),
         ClaimOutcome::LimitReached
     );
     assert_eq!(r.entry_for_episode(e5.id).await.unwrap(), None);
@@ -4147,13 +4113,21 @@ async fn cache_entry_claim<R: Repo>(r: &R) {
     assert!(!started);
     assert_eq!(joined.id, c5.id);
     // Restarting a failed row needs a slot too.
-    r.entry_failed(c5.id, &c5.storage_key, "download")
+    r.entry_failed(c5.id, &c5.storage_key, "download", t0())
         .await
         .unwrap();
     assert_eq!(
-        r.claim_entry(carol, e5.id, Uuid::now_v7(), &fresh_key(), false, 2, t0())
-            .await
-            .unwrap(),
+        r.claim_entry(
+            Some(carol),
+            e5.id,
+            Uuid::now_v7(),
+            &fresh_key(),
+            false,
+            2,
+            t0()
+        )
+        .await
+        .unwrap(),
         ClaimOutcome::LimitReached
     );
     assert_eq!(cache_entry(r, c5.id).await.state, CacheState::Failed);
@@ -4178,7 +4152,7 @@ async fn cache_entry_guards<R: Repo>(r: &R) {
 
     // A stale key changes nothing, and a preparing row takes no match.
     assert!(!r.entry_ready(id, &stale, &ready_file(5)).await.unwrap());
-    r.entry_failed(id, &stale, "download").await.unwrap();
+    r.entry_failed(id, &stale, "download", t0()).await.unwrap();
     r.delete_entry(id, &stale).await.unwrap();
     assert!(
         !r.entry_matched(id, &key, CacheMatch::Identical, Some(1), None)
@@ -4218,7 +4192,7 @@ async fn cache_entry_guards<R: Repo>(r: &R) {
     assert_eq!(r.pending_matches().await.unwrap(), vec![ready.clone()]);
     assert!(!r.entry_ready(id, &key, &file).await.unwrap());
     // A ready row never turns failed.
-    r.entry_failed(id, &key, "download").await.unwrap();
+    r.entry_failed(id, &key, "download", t0()).await.unwrap();
     assert_eq!(cache_entry(r, id).await, ready);
 
     // Matches: a stale key is dropped; unmatched is not terminal.
@@ -4359,7 +4333,7 @@ async fn cache_entry_adopt<R: Repo>(r: &R) {
 
     // A failed row is replaced, keeping its id.
     let (failed, _) = claim_as(r, u, e2.id, false, 2, t0()).await;
-    r.entry_failed(failed.id, &failed.storage_key, "download")
+    r.entry_failed(failed.id, &failed.storage_key, "download", t0())
         .await
         .unwrap();
     let k2 = fresh_key();
@@ -4428,7 +4402,7 @@ async fn cache_eviction_queries_and_usage<R: Repo>(r: &R) {
     // A preparing and a failed row, both older than any ready one.
     let (prep, _) = claim_as(r, alice, eps[3].id, false, 2, t0() - mins(60)).await;
     let (failed, _) = claim_as(r, alice, eps[4].id, false, 2, t0() - mins(60)).await;
-    r.entry_failed(failed.id, &failed.storage_key, "download")
+    r.entry_failed(failed.id, &failed.storage_key, "download", t0() - mins(60))
         .await
         .unwrap();
 
@@ -4504,15 +4478,20 @@ async fn cache_eviction_queries_and_usage<R: Repo>(r: &R) {
     let bob = user(r, false).await;
     let late = episode(r, p.id, year(2024)).await;
     let (old, _) = claim_as(r, bob, late.id, false, 2, t0() - mins(60)).await;
-    r.entry_failed(old.id, &old.storage_key, "download")
+    r.entry_failed(old.id, &old.storage_key, "download", t0() - mins(60))
         .await
         .unwrap();
     let (restarted, started) = claim_as(r, bob, late.id, false, 2, t0() + mins(30)).await;
     assert!(started);
     assert_eq!(restarted.id, old.id);
-    r.entry_failed(restarted.id, &restarted.storage_key, "busy")
-        .await
-        .unwrap();
+    r.entry_failed(
+        restarted.id,
+        &restarted.storage_key,
+        "busy",
+        t0() + mins(30),
+    )
+    .await
+    .unwrap();
 
     // Failed rows last used strictly before the cutoff, whatever their creation.
     assert_eq!(r.delete_failed_entries(t0() - mins(60)).await.unwrap(), 0);
@@ -4527,4 +4506,64 @@ async fn cache_eviction_queries_and_usage<R: Repo>(r: &R) {
             .await,
         5
     );
+}
+
+/// A claim without a requester (a prefetch) counts only the rows without one,
+/// a user's restart of such a failed row makes it that user's, and a failure
+/// records its time (docs/specs/provider-media.md, "Cache").
+async fn cache_entry_prefetch_claims<R: Repo>(r: &R) {
+    let p = podcast(r, 1).await;
+    let (e1, e2, e3) = (
+        episode(r, p.id, year(2022)).await,
+        episode(r, p.id, year(2023)).await,
+        episode(r, p.id, year(2024)).await,
+    );
+    let alice = user(r, false).await;
+    let claim = |requested_by: Option<Uuid>, episode: Uuid, at: DateTime<Utc>| async move {
+        r.claim_entry(
+            requested_by,
+            episode,
+            Uuid::now_v7(),
+            &fresh_key(),
+            false,
+            1,
+            at,
+        )
+        .await
+    };
+
+    // A user's preparing row does not count against the prefetch's slot.
+    let (mine, _) = claim_as(r, alice, e1.id, false, 1, t0()).await;
+    let ClaimOutcome::Claimed {
+        entry: pre,
+        started,
+    } = claim(None, e2.id, t0()).await.unwrap()
+    else {
+        panic!("the prefetch's slot is free")
+    };
+    assert!(started);
+    assert_eq!(pre.requested_by, None);
+    // The prefetch's one slot is taken; the user's limit is untouched by it.
+    assert_eq!(
+        claim(None, e3.id, t0()).await.unwrap(),
+        ClaimOutcome::LimitReached
+    );
+    assert_eq!(mine.requested_by, Some(alice));
+
+    // A failure records its time.
+    r.entry_failed(pre.id, &pre.storage_key, "download", t0() + mins(90))
+        .await
+        .unwrap();
+    let failed = cache_entry(r, pre.id).await;
+    assert_eq!(failed.state, CacheState::Failed);
+    assert_eq!(failed.last_used_at, t0() + mins(90));
+
+    // A user's play restarts it as that user's download.
+    r.entry_failed(mine.id, &mine.storage_key, "download", t0() + mins(91))
+        .await
+        .unwrap();
+    let (restarted, started) = claim_as(r, alice, e2.id, false, 1, t0() + mins(95)).await;
+    assert!(started);
+    assert_eq!(restarted.id, pre.id);
+    assert_eq!(restarted.requested_by, Some(alice));
 }

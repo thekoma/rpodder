@@ -8,11 +8,13 @@ pub mod postgres;
 mod postgres_analysis;
 mod postgres_cache;
 mod postgres_copies;
+mod postgres_providers;
 mod postgres_upnext;
 pub mod sqlite;
 mod sqlite_analysis;
 mod sqlite_cache;
 mod sqlite_copies;
+mod sqlite_providers;
 mod sqlite_upnext;
 
 /// Rows per bulk insert and keys per postings lookup in the analysis repos.
@@ -221,6 +223,27 @@ macro_rules! cache_entry_cols {
     };
 }
 pub(crate) use cache_entry_cols;
+
+/// The columns of a `providers` row, in the order both backends select them.
+macro_rules! provider_cols {
+    () => {
+        "id, enabled, access, config, settings_rev, plugin_version, config_version,
+         disabled_reason, disabled_detail, install_repo, install_tag, latest_tag,
+         latest_checked_at, health, health_message, health_checked_at, last_sync_at,
+         last_sync_error, last_sync_report, created_at, updated_at"
+    };
+}
+pub(crate) use provider_cols;
+
+/// The `access` column of a `providers` row.
+pub(crate) fn parse_provider_access(
+    id: &str,
+    s: &str,
+) -> rpodder_core::repo::Result<rpodder_core::types::ProviderAccess> {
+    rpodder_core::types::ProviderAccess::parse(s).ok_or_else(|| {
+        rpodder_core::error::AppError::Internal(format!("provider {id}: unknown access '{s}'"))
+    })
+}
 
 /// The `alignment` column of a cache entry.
 pub(crate) fn alignment_to_json(
@@ -433,6 +456,8 @@ const MIGRATIONS: &[Migration] = migrations![
     "015_cache_entries",
     "016_up_next",
     "017_sso_subject",
+    "018_providers",
+    "019_provider_resolved",
 ];
 
 /// Database backend, determined from the connection URL.
@@ -733,6 +758,8 @@ mod tests {
         assert_eq!(sqlite_jobs(&pool, &episodes).await, shifted());
 
         for down in [
+            include_str!("../../../migrations/sqlite/019_provider_resolved.down.sql"),
+            include_str!("../../../migrations/sqlite/018_providers.down.sql"),
             include_str!("../../../migrations/sqlite/017_sso_subject.down.sql"),
             include_str!("../../../migrations/sqlite/016_up_next.down.sql"),
             include_str!("../../../migrations/sqlite/015_cache_entries.down.sql"),

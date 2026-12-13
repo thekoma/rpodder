@@ -203,7 +203,7 @@ impl repo::UserRepo for SqliteRepo {
 }
 
 #[derive(sqlx::FromRow)]
-struct SqliteUserRow {
+pub(crate) struct SqliteUserRow {
     id: String,
     username: String,
     password_hash: String,
@@ -422,6 +422,26 @@ impl repo::PodcastRepo for SqliteRepo {
             .collect())
     }
 
+    async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<Podcast>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One bound JSON array instead of a placeholder per id.
+        let ids_json = serde_json::to_string(&ids.iter().map(uuid_str).collect::<Vec<_>>())
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let rows: Vec<SqlitePodcastRow> = sqlx::query_as(
+            "SELECT id, title, description, link, language, logo_url, author,
+                    subscribers, episode_count, last_update, update_interval_hours,
+                    content_hash, etag, http_last_modified, created_at, updated_at
+             FROM podcasts WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(ids_json)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
     async fn add_url(&self, podcast_id: Uuid, url: &str) -> Result<()> {
         let max_order: Option<(i32,)> = sqlx::query_as(
             "SELECT COALESCE(MAX(\"order\"), -1) FROM podcast_urls WHERE podcast_id = ?",
@@ -601,7 +621,10 @@ impl repo::PodcastRepo for SqliteRepo {
                 "SELECT id, title, description, link, language, logo_url, author,
                         subscribers, episode_count, last_update, update_interval_hours,
                         content_hash, etag, http_last_modified, created_at, updated_at
-                 FROM podcasts WHERE language = ? ORDER BY subscribers DESC LIMIT ?",
+                 FROM podcasts
+                 WHERE (language = ?)
+                   AND NOT EXISTS (SELECT 1 FROM provider_podcasts pp WHERE pp.podcast_id = podcasts.id)
+                 ORDER BY subscribers DESC LIMIT ?",
             )
             .bind(lang)
             .bind(count)
@@ -613,7 +636,9 @@ impl repo::PodcastRepo for SqliteRepo {
                 "SELECT id, title, description, link, language, logo_url, author,
                         subscribers, episode_count, last_update, update_interval_hours,
                         content_hash, etag, http_last_modified, created_at, updated_at
-                 FROM podcasts ORDER BY subscribers DESC LIMIT ?",
+                 FROM podcasts
+                 WHERE NOT EXISTS (SELECT 1 FROM provider_podcasts pp WHERE pp.podcast_id = podcasts.id)
+                 ORDER BY subscribers DESC LIMIT ?",
             )
             .bind(count)
             .fetch_all(&self.pool)
@@ -644,7 +669,8 @@ impl repo::PodcastRepo for SqliteRepo {
                     p.content_hash, p.etag, p.http_last_modified, p.created_at, p.updated_at
              FROM podcasts p
              JOIN podcasts_fts fts ON fts.rowid = (SELECT rowid FROM podcasts WHERE id = p.id)
-             WHERE podcasts_fts MATCH ?
+             WHERE (podcasts_fts MATCH ?)
+               AND NOT EXISTS (SELECT 1 FROM provider_podcasts pp WHERE pp.podcast_id = p.id)
              ORDER BY p.subscribers DESC LIMIT ?",
         )
         .bind(&fts_query)
@@ -664,9 +690,10 @@ impl repo::PodcastRepo for SqliteRepo {
                     subscribers, episode_count, last_update, update_interval_hours,
                     content_hash, etag, http_last_modified, created_at, updated_at
              FROM podcasts
-             WHERE title LIKE ? COLLATE NOCASE
+             WHERE (title LIKE ? COLLATE NOCASE
                 OR author LIKE ? COLLATE NOCASE
-                OR description LIKE ? COLLATE NOCASE
+                OR description LIKE ? COLLATE NOCASE)
+               AND NOT EXISTS (SELECT 1 FROM provider_podcasts pp WHERE pp.podcast_id = podcasts.id)
              ORDER BY subscribers DESC LIMIT ?",
         )
         .bind(&like_pattern)

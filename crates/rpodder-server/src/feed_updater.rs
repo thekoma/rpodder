@@ -8,12 +8,13 @@ use chrono::{DateTime, Duration, Utc};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use rpodder_core::own_feeds;
 use rpodder_core::privacy::is_likely_private_url;
-use rpodder_core::repo::{EpisodeRepo, PodcastRepo, SubscriptionRepo, TagRepo};
-use rpodder_core::types::{Tag, TagSource};
+use rpodder_core::repo::{EpisodeRepo, PodcastRepo, ProviderRepo, SubscriptionRepo, TagRepo};
+use rpodder_core::types::{Episode, Tag, TagSource};
 use rpodder_core::url::normalize_url;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
-use rpodder_feed::{FeedFetcher, parse_feed};
+use rpodder_feed::{FeedFetcher, ParsedEpisode, parse_feed};
 
 macro_rules! with_repo {
     ($db:expr, |$repo:ident| $body:expr) => {
@@ -49,7 +50,8 @@ pub enum FeedOutcome {
 pub const MAX_EPISODES_PER_FEED: usize = 5000;
 
 /// Keep the newest [`MAX_EPISODES_PER_FEED`] episodes (undated ones last).
-fn cap_episodes(episodes: &mut Vec<rpodder_feed::ParsedEpisode>, url: &str) {
+/// `url` names the feed in the warning: a feed URL or a provider label.
+pub(crate) fn cap_episodes(episodes: &mut Vec<ParsedEpisode>, url: &str) {
     if episodes.len() <= MAX_EPISODES_PER_FEED {
         return;
     }
@@ -109,6 +111,11 @@ async fn update_podcast_feed_with(
     force: bool,
     conditional: bool,
 ) -> Result<FeedOutcome, Box<dyn std::error::Error + Send + Sync>> {
+    // rpodder's own feeds (provider podcasts) are kept up to date by their
+    // sync: never fetched here, and never created by a forced read.
+    if own_feeds::parse_own_feed(podcast_url).is_some() {
+        return Ok(FeedOutcome::Skipped);
+    }
     let known = with_repo!(db, |repo| {
         PodcastRepo::find_by_url(&repo, podcast_url).await
     })?
@@ -239,7 +246,23 @@ async fn update_podcast_feed_body(
             let existing_podcast_id = with_repo!(db, |repo| {
                 EpisodeRepo::find_podcast_id_by_episode_url(&repo, &ep_url).await
             })?;
-            if let Some(canonical_id) = existing_podcast_id
+            let provider_owned = match existing_podcast_id {
+                Some(canonical_id) if canonical_id != podcast.id => with_repo!(db, |repo| {
+                    ProviderRepo::provider_for_podcast(&repo, canonical_id).await
+                })?
+                .is_some(),
+                _ => false,
+            };
+            if provider_owned {
+                // An alias would reach the provider podcast through this
+                // feed's URL: store this podcast on its own instead. At debug,
+                // since the line repeats at each read of this feed.
+                tracing::debug!(
+                    "podcast {} shares episodes with provider podcast {}; not merged",
+                    podcast.id,
+                    existing_podcast_id.unwrap_or_default()
+                );
+            } else if let Some(canonical_id) = existing_podcast_id
                 && canonical_id != podcast.id
             {
                 info!(
@@ -325,85 +348,23 @@ async fn update_podcast_feed_body(
     }
 
     // Update episodes — only write when content_hash differs
-    let mut episode_count = 0i64;
-    let mut episodes_updated = 0i64;
-    let mut new_episodes = 0i64;
-    // For the cleanup below: guid and normalized <link> of the items now stored
-    // under their enclosure, and every episode this read stored.
-    let mut enclosure_guids: Vec<String> = Vec::new();
-    let mut enclosure_links: Vec<String> = Vec::new();
-    let mut stored: Vec<Uuid> = Vec::new();
-    // A failed item may be missing from `stored`: then skip the cleanup.
-    let mut incomplete = false;
-    for parsed_ep in &parsed.episodes {
-        let ep_url = parsed_ep.media_url.as_deref().or(parsed_ep.link.as_deref());
-
-        let Some(ep_url) = ep_url else {
-            continue;
-        };
-
-        let normalized = normalize_url(ep_url);
-
-        let episode_result = with_repo!(db, |repo| {
-            EpisodeRepo::get_or_create_for_url(&repo, podcast.id, &normalized).await
-        });
-
-        let (mut episode, created) = match episode_result {
-            Ok(ep) => ep,
-            Err(e) => {
-                warn!(url = ep_url, error = %e, "failed to create episode");
-                incomplete = true;
-                continue;
-            }
-        };
-        stored.push(episode.id);
-
-        episode.title = parsed_ep.title.clone();
-        episode.description = parsed_ep.description.clone();
-        episode.link = parsed_ep.link.clone();
-        episode.guid = parsed_ep.guid.clone();
-        episode.released = parsed_ep.released;
-        episode.duration = parsed_ep.duration;
-        episode.filesize = parsed_ep.filesize;
-        episode.mimetype = parsed_ep.mimetype.clone();
-
-        if created {
-            new_episodes += 1;
-        }
-        let new_hash = episode.compute_content_hash();
-        if created || new_hash != episode.content_hash {
-            episode.content_hash = new_hash;
-            episode.updated_at = Utc::now();
-
-            if let Err(e) = with_repo!(db, |repo| EpisodeRepo::update(&repo, &episode).await) {
-                warn!(url = ep_url, error = %e, "failed to update episode");
-                incomplete = true;
-                continue;
-            }
-            episodes_updated += 1;
-        }
-
-        if parsed_ep.media_url.is_some()
-            && let (Some(guid), Some(link)) = (&parsed_ep.guid, &parsed_ep.link)
-        {
-            enclosure_guids.push(guid.clone());
-            enclosure_links.push(normalize_url(link));
-        }
-        episode_count += 1;
-    }
+    let label = format!("podcast {}", podcast.id);
+    let stored = store_episodes(db, podcast.id, &parsed.episodes, &label, Foreign::Share).await;
+    let (episode_count, episodes_updated, new_episodes) =
+        (stored.count, stored.updated, stored.created);
 
     // 2026.10.1-2026.10.2 missed enclosures that followed iTunes tags and stored
     // those items under their <link> page: drop those copies now.
-    let cleanup = if incomplete {
+    let cleanup = if stored.incomplete {
         Ok(0)
     } else {
         with_repo!(db, |repo| {
             EpisodeRepo::delete_superseded(
                 &repo,
                 podcast.id,
-                &enclosure_guids,
-                &enclosure_links,
-                &stored,
+                &stored.enclosure_guids,
+                &stored.enclosure_links,
+                &stored.stored,
             )
             .await
         })
@@ -440,6 +401,184 @@ async fn update_podcast_feed_body(
     );
 
     Ok(FeedOutcome::Updated { new_episodes })
+}
+
+/// How [`store_episodes`] treats an episode whose URL already belongs to
+/// another podcast (`episode_urls.url` is unique in the whole database).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Foreign {
+    /// A feed read: update it in place, unless a provider podcast owns it.
+    Share,
+    /// A provider sync: adopt it from a stub or a private podcast, otherwise
+    /// leave it alone (docs/specs/provider-plugins.md, "Episodes that belong
+    /// to another podcast").
+    AdoptFromPrivate,
+}
+
+/// What [`store_episodes`] did. `updated` counts every created or changed
+/// episode; an adopted one is never in `created`.
+#[derive(Debug, Default)]
+pub(crate) struct StoredEpisodes {
+    pub count: i64,
+    pub updated: i64,
+    pub created: i64,
+    pub adopted: i64,
+    pub skipped_foreign: i64,
+    /// Every episode this call stored, for `delete_superseded`.
+    pub stored: Vec<Uuid>,
+    /// guid and normalized `<link>` of the items stored under their enclosure.
+    pub enclosure_guids: Vec<String>,
+    pub enclosure_links: Vec<String>,
+    /// An episode could not be created, updated or adopted.
+    pub incomplete: bool,
+}
+
+/// A stub (an episode no feed ever filled in) is adopted only when it is
+/// older than this: a feed read creates each new episode with the same shape
+/// and fills it in right after.
+pub(crate) const STUB_MIN_AGE: Duration = Duration::minutes(5);
+
+/// What to do with an episode another podcast owns.
+enum ForeignVerdict {
+    /// Store it where it is (a feed read meeting another feed's episode).
+    Update,
+    /// Move it to this podcast, then store it.
+    Adopt,
+    /// Leave it untouched. `public` when its owner is an ordinary public
+    /// podcast (logged), false when it is a provider podcast.
+    Skip { public: bool },
+}
+
+/// Whether the episode is a stub old enough to adopt: no guid, media type or
+/// release date, and still titled with the URL it was created for.
+fn is_adoptable_stub(episode: &Episode, url: &str, now: DateTime<Utc>) -> bool {
+    episode.guid.is_none()
+        && episode.mimetype.is_none()
+        && episode.released.is_none()
+        && episode.title == url
+        && episode.created_at < now - STUB_MIN_AGE
+}
+
+async fn foreign_verdict(
+    db: &Db,
+    episode: &Episode,
+    url: &str,
+    foreign: Foreign,
+) -> Result<ForeignVerdict, rpodder_core::error::AppError> {
+    let owner = episode.podcast_id;
+    let provider = with_repo!(db, |repo| ProviderRepo::provider_for_podcast(&repo, owner)
+        .await)?;
+    if provider.is_some() {
+        return Ok(ForeignVerdict::Skip { public: false });
+    }
+    if foreign == Foreign::Share {
+        return Ok(ForeignVerdict::Update);
+    }
+    if is_adoptable_stub(episode, url, Utc::now())
+        || crate::analysis::primary_url_is_private(db, owner).await?
+    {
+        return Ok(ForeignVerdict::Adopt);
+    }
+    Ok(ForeignVerdict::Skip { public: true })
+}
+
+/// Store the episodes of one read of `podcast_id`, writing only those whose
+/// content changed. `log_url` names the podcast in log lines; it must not be a
+/// feed or enclosure URL (they can hold tokens). Errors are logged, and the
+/// episode is skipped with `incomplete` set.
+pub(crate) async fn store_episodes(
+    db: &Db,
+    podcast_id: Uuid,
+    episodes: &[ParsedEpisode],
+    log_url: &str,
+    foreign: Foreign,
+) -> StoredEpisodes {
+    let mut out = StoredEpisodes::default();
+    let mut public_skips = 0i64;
+    for parsed_ep in episodes {
+        let Some(ep_url) = parsed_ep.media_url.as_deref().or(parsed_ep.link.as_deref()) else {
+            continue;
+        };
+        let normalized = normalize_url(ep_url);
+
+        let episode_result = with_repo!(db, |repo| {
+            EpisodeRepo::get_or_create_for_url(&repo, podcast_id, &normalized).await
+        });
+        let (mut episode, created) = match episode_result {
+            Ok(ep) => ep,
+            Err(e) => {
+                warn!(url = log_url, error = %e, "failed to create episode");
+                out.incomplete = true;
+                continue;
+            }
+        };
+
+        if episode.podcast_id != podcast_id {
+            match foreign_verdict(db, &episode, &normalized, foreign).await {
+                Ok(ForeignVerdict::Update) => {}
+                Ok(ForeignVerdict::Adopt) => {
+                    let adopted = with_repo!(db, |repo| {
+                        ProviderRepo::adopt_episode(&repo, episode.id, podcast_id).await
+                    });
+                    if let Err(e) = adopted {
+                        warn!(url = log_url, episode = %episode.id, error = %e, "failed to adopt episode");
+                        out.incomplete = true;
+                        continue;
+                    }
+                    episode.podcast_id = podcast_id;
+                    out.adopted += 1;
+                }
+                Ok(ForeignVerdict::Skip { public }) => {
+                    out.skipped_foreign += 1;
+                    public_skips += i64::from(public);
+                    continue;
+                }
+                Err(e) => {
+                    warn!(url = log_url, episode = %episode.id, error = %e, "failed to check the episode's podcast");
+                    out.incomplete = true;
+                    continue;
+                }
+            }
+        }
+        out.stored.push(episode.id);
+
+        episode.title = parsed_ep.title.clone();
+        episode.description = parsed_ep.description.clone();
+        episode.link = parsed_ep.link.clone();
+        episode.guid = parsed_ep.guid.clone();
+        episode.released = parsed_ep.released;
+        episode.duration = parsed_ep.duration;
+        episode.filesize = parsed_ep.filesize;
+        episode.mimetype = parsed_ep.mimetype.clone();
+
+        if created {
+            out.created += 1;
+        }
+        let new_hash = episode.compute_content_hash();
+        if created || new_hash != episode.content_hash {
+            episode.content_hash = new_hash;
+            episode.updated_at = Utc::now();
+
+            if let Err(e) = with_repo!(db, |repo| EpisodeRepo::update(&repo, &episode).await) {
+                warn!(url = log_url, episode = %episode.id, error = %e, "failed to update episode");
+                out.incomplete = true;
+                continue;
+            }
+            out.updated += 1;
+        }
+
+        if parsed_ep.media_url.is_some()
+            && let (Some(guid), Some(link)) = (&parsed_ep.guid, &parsed_ep.link)
+        {
+            out.enclosure_guids.push(guid.clone());
+            out.enclosure_links.push(normalize_url(link));
+        }
+        out.count += 1;
+    }
+    if public_skips > 0 {
+        info!("provider {log_url}: {public_skips} episodes belong to another podcast");
+    }
+    out
 }
 
 /// Run a single feed update cycle. Only updates feeds that are due.
@@ -634,6 +773,10 @@ pub async fn refresh_if_stale(
 ) -> PageRefresh {
     use std::sync::atomic::Ordering;
 
+    // A provider podcast is kept up to date by its sync alone.
+    if own_feeds::parse_own_feed(url).is_some() {
+        return PageRefresh::Fresh;
+    }
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let permit = {
         let mut recent = RECENT_PAGE_REFRESH
@@ -707,7 +850,7 @@ pub async fn first_read(db: Arc<Db>, url: &str) {
 
 /// Get podcast URLs that are due for update based on their update_interval_hours.
 /// Podcasts with more subscribers get shorter intervals (min 1h, max 168h/7d).
-async fn get_due_podcast_urls(db: &Db) -> Vec<String> {
+pub(crate) async fn get_due_podcast_urls(db: &Db) -> Vec<String> {
     // Select podcasts where last_update is NULL (never updated) or
     // last_update + update_interval_hours has passed
     let result: Result<Vec<(String,)>, _> = match db {

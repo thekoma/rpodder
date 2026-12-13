@@ -10,7 +10,8 @@
       "additionalProperties": true,
       "properties": {
         "data": { "$ref": "#/definitions/volume" },
-        "cache": { "$ref": "#/definitions/volume" }
+        "cache": { "$ref": "#/definitions/volume" },
+        "plugins": { "$ref": "#/definitions/volume" }
       }
     }
   },

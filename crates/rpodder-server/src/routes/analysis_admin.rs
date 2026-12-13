@@ -14,7 +14,7 @@ use uuid::Uuid;
 use rpodder_core::error::AppError;
 use rpodder_core::repo::{AnalysisRepo, PodcastRepo, SegmentRepo};
 use rpodder_core::types::{AnalysisStats, ReportedSegment};
-use rpodder_core::url::normalize_url;
+use rpodder_core::url::podcast_key;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
 use crate::analysis;
@@ -78,7 +78,7 @@ pub async fn scope(db: &Db, podcast_url: Option<&str>) -> Result<Scope, AppError
     let Some(url) = podcast_url else {
         return Ok(Scope::All);
     };
-    let url = normalize_url(url);
+    let url = podcast_key(url);
     let podcast = with_repo!(db, |repo| PodcastRepo::find_by_url(&repo, &url).await)?;
     Ok(podcast.map_or(Scope::Unknown, |p| Scope::Podcast(p.id)))
 }

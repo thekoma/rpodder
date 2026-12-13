@@ -35,6 +35,11 @@ let _episodeCache = $state<boolean>(
 // Admins only: features in attention or failing, for the Status badge. In memory: /api/2/me and the
 // Status page refresh it, so a stale count never outlives the page.
 let _attention = $state<number>(0);
+// The user can read provider podcasts (`providers` of /api/2/me): the nav shows Providers.
+const PROVIDERS_KEY = 'rpodder_providers';
+let _providers = $state<boolean>(
+  browser ? localStorage.getItem(PROVIDERS_KEY) === 'true' : false
+);
 
 export const auth = {
   get username() { return _username; },
@@ -47,6 +52,7 @@ export const auth = {
   setAttention(n: number | undefined) {
     _attention = typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
   },
+  get providers() { return _providers; },
 
   login(username: string, isAdmin: boolean = false) {
     // Logging in as someone else without logging out first ends the old session.
@@ -75,6 +81,17 @@ export const auth = {
     }
   },
 
+  /** From /api/2/me; false when the server does not send `providers`. */
+  setProviders(on: boolean) {
+    _providers = on;
+    if (!browser) return;
+    try {
+      localStorage.setItem(PROVIDERS_KEY, String(on));
+    } catch {
+      // storage unavailable: the flag still holds for this page
+    }
+  },
+
   logout() {
     const mine = _username;
     fireSessionEnd();
@@ -82,11 +99,13 @@ export const auth = {
     _isAdmin = false;
     _episodeCache = false;
     _attention = 0;
+    _providers = false;
     // Only clear storage that is still ours: another tab may have logged in as someone else.
     if (browser && sameUser(localStorage.getItem('rpodder_user'), mine)) {
       localStorage.removeItem('rpodder_user');
       localStorage.removeItem('rpodder_admin');
       localStorage.removeItem(EPISODE_CACHE_KEY);
+      localStorage.removeItem(PROVIDERS_KEY);
     }
   }
 };

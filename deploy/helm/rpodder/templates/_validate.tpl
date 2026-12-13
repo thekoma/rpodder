@@ -99,4 +99,12 @@ start a pod that loses data or cannot reach its cache.
       {{- fail "RPODDER_CACHE_BACKEND=s3 needs RPODDER_CACHE_S3_ACCESS_KEY and RPODDER_CACHE_S3_SECRET_KEY (env with valueFrom.secretKeyRef, or envFrom)" -}}
     {{- end -}}
   {{- end -}}
+
+  {{- /* Rule 7: the plugins volume mounts at /app/data/providers only */ -}}
+  {{- if include "rpodder.isEnabled" (get $persistence "plugins") -}}
+    {{- $dir := get $env "RPODDER_PROVIDERS_DIR" -}}
+    {{- if and (kindIs "string" $dir) (ne $dir "") (ne (trimSuffix "/" $dir) "/app/data/providers") -}}
+      {{- fail "persistence.plugins mounts at /app/data/providers: set RPODDER_PROVIDERS_DIR to /app/data/providers (or remove it)" -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}

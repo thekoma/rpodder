@@ -86,7 +86,17 @@ async fn settings_config_then_admin_override_then_reset() {
     );
     assert_eq!(
         names("cache"),
-        ["enabled", "low_space_gb", "max_gb", "retention_days"]
+        [
+            "enabled",
+            "low_space_gb",
+            "max_gb",
+            "prefetch_episodes",
+            "retention_days"
+        ]
+    );
+    assert_eq!(
+        body["cache"]["prefetch_episodes"],
+        json!({"value": 3, "config": 3, "source": "config", "min": 0, "max": 50})
     );
     assert_eq!(body["fixed"]["analysis_workers"], 1);
     assert_eq!(body["fixed"]["analysis_start_delay_max_minutes"], 60);
@@ -195,6 +205,14 @@ async fn settings_put_validates_all_or_nothing() {
             "analysis.max_episode_mb",
         ),
         (json!({"cache": "max_gb"}), "cache"),
+        (
+            json!({"cache": {"max_gb": 40, "prefetch_episodes": 51}}),
+            "cache.prefetch_episodes",
+        ),
+        (
+            json!({"cache": {"max_gb": 40, "prefetch_episodes": -1}}),
+            "cache.prefetch_episodes",
+        ),
     ];
     for (patch, field) in refused {
         let (status, body) = put_json(&app, &root.cookie, patch.clone()).await;
@@ -236,6 +254,21 @@ async fn settings_put_validates_all_or_nothing() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(app.state.settings.cache().retention_days, 365);
     assert_eq!(app.state.settings.cache().low_space_bytes, 0);
+    // The prefetch: 0 (only on play) through 50.
+    for n in [0, 50] {
+        let (status, body) = put_json(
+            &app,
+            &root.cookie,
+            json!({"cache": {"prefetch_episodes": n}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["cache"]["prefetch_episodes"]["value"], n);
+        assert_eq!(
+            app.state.settings.cache().prefetch_episodes,
+            u32::try_from(n).unwrap()
+        );
+    }
 }
 
 #[tokio::test]

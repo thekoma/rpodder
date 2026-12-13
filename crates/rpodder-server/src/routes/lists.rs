@@ -8,10 +8,13 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use rpodder_core::own_feeds::parse_own_feed;
 use rpodder_core::repo::{PodcastListRepo, PodcastRepo};
 use rpodder_core::types::PodcastList;
+use rpodder_core::url::podcast_key;
 
 use crate::middleware::auth::AuthUser;
+use crate::routes::helpers::podcast_provider;
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -208,10 +211,18 @@ pub async fn update_list(
     if let Some(podcast_urls) = &body.podcasts {
         let mut podcast_ids = Vec::new();
         for url in podcast_urls {
+            // Public lists never hold provider podcasts: neither their own
+            // feed URLs nor another URL of one.
+            if parse_own_feed(&podcast_key(url)).is_some() {
+                continue;
+            }
             let (podcast, _) = with_repo!(state, |repo| {
                 PodcastRepo::get_or_create_for_url(&repo, url).await
             })
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if podcast_provider(&state, podcast.id).await?.is_some() {
+                continue;
+            }
             podcast_ids.push(podcast.id);
         }
 

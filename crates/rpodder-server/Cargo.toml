@@ -42,13 +42,22 @@ rpodder-audio = { workspace = true, optional = true }
 libc = "0.2"
 hmac = "0.13"
 sha2 = "0.11"
+unicode-normalization = "0.1"
+# Provider plugins (docs/specs/provider-plugins.md), from their GitHub tags.
+rpodder-provider-sdk = { git = "https://github.com/thekoma/rpodder-provider-sdk", tag = "v0.3.0", features = ["host"] }
+rpodder-provider-ilpost = { git = "https://github.com/thekoma/rpodder-provider-ilpost", tag = "v0.3.0", optional = true }
 
 [features]
-default = ["web-ui", "audio-analysis"]
+default = ["web-ui", "audio-analysis", "provider-ilpost"]
 web-ui = ["dep:rust-embed", "dep:mime_guess"]
 # Recurring jingle and ad detection (decoding, Chromaprint, matching).
 audio-analysis = ["dep:rpodder-audio"]
+# The Il Post provider, compiled in (docs/specs/provider-plugins.md).
+provider-ilpost = ["dep:rpodder-provider-ilpost"]
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
 rpodder-audio = { workspace = true, features = ["testkit"] }
+rpodder-provider-sdk = { git = "https://github.com/thekoma/rpodder-provider-sdk", tag = "v0.3.0", features = ["host", "fake"] }
+# A test provider wrapping the SDK's FakeProvider implements its async trait.
+async-trait = "0.1"

@@ -1,0 +1,12 @@
+# CI only: PostgreSQL without the data volume, plugins on their own volume.
+persistence:
+  data:
+    enabled: false
+  plugins:
+    enabled: true
+controllers:
+  rpodder:
+    containers:
+      main:
+        env:
+          RPODDER_DATABASE_URL: postgres://rpodder:change-me@postgres:5432/rpodder

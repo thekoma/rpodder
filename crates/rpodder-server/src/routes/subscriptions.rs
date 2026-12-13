@@ -2,20 +2,22 @@ use axum::{
     Extension,
     body::Body,
     extract::{Json, Path, Query, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
+use rpodder_core::own_feeds::own_feed_token;
 use rpodder_core::repo::{
-    DeviceRepo, EpisodeActionRepo, EpisodeRepo, PodcastRepo, SubscriptionRepo,
+    DeviceRepo, EpisodeActionRepo, EpisodeRepo, PodcastRepo, ProviderRepo, SubscriptionRepo,
 };
 use rpodder_core::types::{Episode, EpisodeActionType, SubscriptionAction, SubscriptionChange};
-use rpodder_core::url::normalize_url;
+use rpodder_core::url::{normalize_url, podcast_key};
 
 use super::directory::PodcastResponse;
 use crate::middleware::auth::AuthUser;
+use crate::routes::helpers::{FeedLinks, UploadGate, xml_escape};
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -131,13 +133,6 @@ fn extract_xml_attr(element: &str, attr_name: &str) -> Option<String> {
     let rest = &element[start..];
     let end = rest.find('"')?;
     Some(rest[..end].to_string())
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 fn xml_unescape(s: &str) -> String {
@@ -260,6 +255,32 @@ async fn feeds_with_titles(
         .collect()
 }
 
+/// `feeds` with the caller's token on own feed URLs (`FeedLinks`). Titles
+/// were matched against the stored canonical URLs before this runs.
+async fn link_feeds(
+    state: &AppState,
+    headers: &HeaderMap,
+    user_id: uuid::Uuid,
+    feeds: Vec<(String, Option<String>)>,
+) -> Result<Vec<(String, Option<String>)>, StatusCode> {
+    let links = FeedLinks::for_urls(
+        state,
+        headers,
+        user_id,
+        feeds.iter().map(|(u, _)| u.as_str()),
+    )
+    .await?;
+    Ok(feeds
+        .into_iter()
+        .map(|(url, title)| (links.link(&url), title))
+        .collect())
+}
+
+/// `add` and `remove` with the caller's token on own feed URLs.
+fn link_all(links: &FeedLinks, urls: Vec<String>) -> Vec<String> {
+    urls.iter().map(|u| links.link(u)).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Simple API: GET /subscriptions/{username}/{deviceid}.{format}
 // ---------------------------------------------------------------------------
@@ -268,6 +289,7 @@ pub async fn get_device_subscriptions(
     State(state): State<AppState>,
     Path((username_raw, deviceid_raw)): Path<(String, String)>,
     Extension(auth_user): Extension<AuthUser>,
+    headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     let (username, _) = parse_format_suffix(&username_raw);
     let (deviceid, format) = parse_format_suffix(&deviceid_raw);
@@ -284,6 +306,7 @@ pub async fn get_device_subscriptions(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let feeds = feeds_with_titles(&state, subs, format).await;
+    let feeds = link_feeds(&state, &headers, auth_user.0.id, feeds).await?;
     let title = format!("{username} — {deviceid} subscriptions");
     Ok(respond_urls(
         &feeds,
@@ -319,9 +342,6 @@ pub async fn put_device_subscriptions(
         Format::Txt => txt_to_urls(&body),
     };
 
-    // Normalize URLs
-    let urls: Vec<String> = urls.into_iter().map(|u| normalize_url(&u)).collect();
-
     let device = super::helpers::find_or_create_device(&state, auth_user.0.id, deviceid).await?;
 
     let current_subs = with_repo!(state, |repo| {
@@ -331,7 +351,23 @@ pub async fn put_device_subscriptions(
 
     let current_urls: std::collections::HashSet<String> =
         current_subs.iter().map(|s| s.ref_url.clone()).collect();
-    let new_urls: std::collections::HashSet<String> = urls.into_iter().collect();
+    // A URL the gate refuses is not added, but one the device already holds
+    // stays: a user who lost access keeps the subscription.
+    let mut gate = UploadGate::new(auth_user.0.id);
+    let mut new_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in &urls {
+        match gate.accept(&state, raw).await? {
+            Some(key) => {
+                new_urls.insert(key);
+            }
+            None => {
+                let key = podcast_key(raw);
+                if current_urls.contains(&key) {
+                    new_urls.insert(key);
+                }
+            }
+        }
+    }
 
     for sub in &current_subs {
         if !new_urls.contains(&sub.ref_url) {
@@ -368,6 +404,7 @@ pub async fn get_user_subscriptions(
     State(state): State<AppState>,
     Path(username_raw): Path<String>,
     Extension(auth_user): Extension<AuthUser>,
+    headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     let (username, format) = parse_format_suffix(&username_raw);
 
@@ -381,6 +418,7 @@ pub async fn get_user_subscriptions(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let feeds = feeds_with_titles(&state, subs, format).await;
+    let feeds = link_feeds(&state, &headers, auth_user.0.id, feeds).await?;
     let title = format!("{username} subscriptions");
     Ok(respond_urls(
         &feeds,
@@ -428,7 +466,20 @@ pub async fn upload_subscription_changes(
     }
 
     for url in &remove_urls {
-        let podcast = with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, url).await)
+        // An old link (after a reset) or another user's never removes the
+        // subscription its canonical URL points to.
+        if let Some(token) = own_feed_token(url) {
+            let owner = with_repo!(state, |repo| ProviderRepo::user_by_feed_token(
+                &repo, &token
+            )
+            .await)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if owner.map(|u| u.id) != Some(auth_user.0.id) {
+                continue;
+            }
+        }
+        let key = podcast_key(url);
+        let podcast = with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, &key).await)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
         if let Some(podcast) = podcast {
@@ -443,21 +494,25 @@ pub async fn upload_subscription_changes(
                 auth_user.0.id,
                 &device,
                 podcast.id,
-                url,
+                &key,
                 false,
             )
             .await;
         }
     }
 
+    let mut gate = UploadGate::new(auth_user.0.id);
     for url in &add_urls {
+        let Some(key) = gate.accept(&state, url).await? else {
+            continue;
+        };
         let (podcast, _) = with_repo!(state, |repo| {
-            PodcastRepo::get_or_create_for_url(&repo, url).await
+            PodcastRepo::get_or_create_for_url(&repo, &key).await
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
         with_repo!(state, |repo| {
-            SubscriptionRepo::subscribe(&repo, auth_user.0.id, device.id, podcast.id, url).await
+            SubscriptionRepo::subscribe(&repo, auth_user.0.id, device.id, podcast.id, &key).await
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -467,7 +522,7 @@ pub async fn upload_subscription_changes(
             auth_user.0.id,
             &device,
             podcast.id,
-            url,
+            &key,
             true,
         )
         .await;
@@ -529,6 +584,7 @@ pub async fn download_subscription_changes(
     Path((username, deviceid_raw)): Path<(String, String)>,
     Extension(auth_user): Extension<AuthUser>,
     Query(params): Query<SinceQuery>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
     let (deviceid, _) = parse_format_suffix(&deviceid_raw);
 
@@ -552,10 +608,19 @@ pub async fn download_subscription_changes(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let (add, remove) = split_changes(changes);
+    let links = FeedLinks::for_urls(
+        &state,
+        &headers,
+        auth_user.0.id,
+        add.iter()
+            .map(|(_, u)| u.as_str())
+            .chain(remove.iter().map(String::as_str)),
+    )
+    .await?;
 
     Ok(Json(DeltaResponse {
-        add: add.into_iter().map(|(_, url)| url).collect(),
-        remove,
+        add: add.into_iter().map(|(_, url)| links.link(&url)).collect(),
+        remove: link_all(&links, remove),
         update_urls: vec![],
         timestamp,
     }))
@@ -602,6 +667,7 @@ pub async fn combined_updates(
     Path((username, deviceid_raw)): Path<(String, String)>,
     Extension(auth_user): Extension<AuthUser>,
     Query(params): Query<SinceQuery>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
     let (deviceid, _) = parse_format_suffix(&deviceid_raw);
 
@@ -636,6 +702,38 @@ pub async fn combined_updates(
     }
 
     let updates = episode_updates(&state, auth_user.0.id, device.id, since).await?;
+
+    // Own feed URLs (provider podcasts) carry the caller's feed token.
+    let links = FeedLinks::for_urls(
+        &state,
+        &headers,
+        auth_user.0.id,
+        add.iter()
+            .map(|p| p.url.as_str())
+            .chain(remove.iter().map(String::as_str))
+            .chain(
+                updates
+                    .iter()
+                    .flat_map(|u| [u.podcast_url.as_str(), u.url.as_str()]),
+            ),
+    )
+    .await?;
+    let add = add
+        .into_iter()
+        .map(|p| PodcastResponse {
+            url: links.link(&p.url),
+            ..p
+        })
+        .collect();
+    let remove = link_all(&links, remove);
+    let updates = updates
+        .into_iter()
+        .map(|u| EpisodeUpdate {
+            podcast_url: links.link(&u.podcast_url),
+            url: links.link(&u.url),
+            ..u
+        })
+        .collect();
 
     Ok(Json(CombinedUpdatesResponse {
         add,
@@ -758,7 +856,7 @@ pub async fn holdings(
 
     // Resolved like a subscription upload: removing this URL from the devices
     // listed unsubscribes every one of them.
-    let wanted = match params.podcast.as_deref().map(normalize_url) {
+    let wanted = match params.podcast.as_deref().map(podcast_key) {
         None => None,
         Some(url) => {
             let podcast = with_repo!(state, |repo| PodcastRepo::find_by_url(&repo, &url).await)

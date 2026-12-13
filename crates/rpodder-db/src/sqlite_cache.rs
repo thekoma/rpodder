@@ -150,7 +150,7 @@ impl EpisodeCacheRepo for SqliteRepo {
 
     async fn claim_entry(
         &self,
-        user_id: Uuid,
+        requested_by: Option<Uuid>,
         episode_id: Uuid,
         new_id: Uuid,
         new_key: &str,
@@ -158,7 +158,8 @@ impl EpisodeCacheRepo for SqliteRepo {
         max_preparing: i64,
         now: DateTime<Utc>,
     ) -> Result<ClaimOutcome> {
-        let (user, episode, now) = (uuid_str(&user_id), uuid_str(&episode_id), ts(now));
+        let user = requested_by.as_ref().map(uuid_str);
+        let (episode, now) = (uuid_str(&episode_id), ts(now));
         let mut tx = self.pool.begin().await.map_err(sq_err)?;
         let seen = match episode_entry(&mut *tx, &episode).await? {
             Some(e) if !restartable(&e, reset_ready) => {
@@ -170,10 +171,17 @@ impl EpisodeCacheRepo for SqliteRepo {
             }
             seen => seen,
         };
-        let preparing: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM cache_entries WHERE requested_by = ? AND state = 'preparing'",
-        )
-        .bind(&user)
+        // Two forms, so that a NULL requester (a prefetch) counts the NULL rows.
+        let preparing: i64 = match &user {
+            Some(user) => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM cache_entries WHERE requested_by = ? AND state = 'preparing'",
+            )
+            .bind(user),
+            None => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM cache_entries
+                 WHERE requested_by IS NULL AND state = 'preparing'",
+            ),
+        }
         .fetch_one(&mut *tx)
         .await
         .map_err(sq_err)?;
@@ -327,12 +335,19 @@ impl EpisodeCacheRepo for SqliteRepo {
         Ok(done.rows_affected() == 1)
     }
 
-    async fn entry_failed(&self, id: Uuid, key: &str, error: &str) -> Result<()> {
+    async fn entry_failed(
+        &self,
+        id: Uuid,
+        key: &str,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         sqlx::query(
-            "UPDATE cache_entries SET state = 'failed', error = ?
+            "UPDATE cache_entries SET state = 'failed', error = ?, last_used_at = ?
              WHERE id = ? AND state = 'preparing' AND storage_key = ?",
         )
         .bind(error)
+        .bind(ts(now))
         .bind(uuid_str(&id))
         .bind(key)
         .execute(&self.pool)

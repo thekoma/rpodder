@@ -46,8 +46,8 @@ API specification: https://gpoddernet.readthedocs.io/en/latest/api/
 | GET | `/toplist/{count}.{format}` | Top podcasts | TODO |
 | GET | `/api/2/tags/{count}.json` | Top tags | TODO |
 | GET | `/api/2/tag/{tag}/{count}.json` | Podcasts for a tag | TODO |
-| GET | `/api/2/data/podcast.json` | Podcast metadata | TODO |
-| GET | `/api/2/data/episode.json` | Episode metadata. Tries the URLs as given, then their normalised form | Done |
+| GET | `/api/2/data/podcast.json` | Podcast metadata; a provider podcast you can read also carries `provider` (`{"id", "name", "icon_url"}`), as does the `podcast` of `episodes.json` | TODO |
+| GET | `/api/2/data/episode.json` | Episode metadata. Tries the URLs as given, then their normalised form. `url` is the episode's primary URL, whichever spelling matched; `link` is its web page (left out when the feed has none); `media` is true when `url` is an audio or video file | Done |
 | GET | `/api/2/data/podcast/episodes.json` | Episodes of a podcast; each has a `has_segments` boolean and, for subscribed callers with a session, an `analysis` object and a `cut_map`, with the podcast's `cut_summary` (see Recurring segments) | Done |
 | GET | `/suggestions/{count}.{format}` | Podcast suggestions for user | TODO |
 
@@ -115,6 +115,7 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
 | PUT | `/api/2/me/up-next` | Reorder: `{"episode_ids": ["…"]}` → the list. Listed ids take the order given, unknown ids are ignored, stored ids left out keep their order after them; the last write wins (`400` above 1000 ids) |
 | DELETE | `/api/2/me/up-next/{episode_id}` | Remove one episode → the list (idempotent; `400` bad id) |
 | DELETE | `/api/2/me/up-next` | Clear the list → the empty list |
+| GET | `/api/2/history/{username}.json` | Your episode actions, newest first, 50 per page (`?page=`), with podcast and episode titles and the episode's primary URL (`episode_url`, empty for tokened feeds) (authenticated) |
 | GET | `/api/2/chapters/{username}.json` | Also returns segments as chapters (`Intro`, `Outro`, `Ad`), except ones you reported and suppressed ones; a `POST` that writes them back is ignored |
 | GET | `/api/admin/analysis` | Admin: queue, segment and download statistics, and the 10 most recently reported segments |
 | POST | `/api/admin/analysis/reanalyse?podcast={url}` | Admin: queue episodes again (all podcasts without `podcast`) |
@@ -141,6 +142,33 @@ Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads 
 `copy` is `null` unless the request carried a valid `duration_ms` that differs from `analysed_duration_ms` by more than 2 seconds on a finished analysis. Then it is `{"status": …, "reason": …}`: `pending` (queued or being fetched, ask again), `matched` (`analysed_duration_ms` is the copy's duration and the segments are moved onto it, plus copy-only ads) or `unavailable` with a `reason` of `same_copy`, `different_copy`, `rejected_url`, `not_aligned`, `daily_cap`, `failed` or `busy`. `duration_ms` is 1 to 21 600 000 ms, `copy_url` is the final URL of the client's file (at most 2 048 characters), `copy_bytes` its `Content-Length`; invalid values are ignored. See [Episodes API](src/api/episodes.md#copies-with-different-ads).
 
 The report endpoints answer `400` for a body that is not JSON or a malformed `segment_id`, and `404` when analysis is disabled, for an unknown segment, or for a segment of a private-looking feed you don't subscribe to.
+
+## Provider plugins (rpodder extension)
+
+Not part of the gpodder API. Feeds of podcasts that a provider plugin reads from a service behind a login, and the admin endpoints that configure the plugins. Details: [Authentication API](src/api/auth.md#provider-feeds-and-feed-tokens-rpodder-extension), [Admin API](src/api/admin.md#provider-plugins), [admin guide](src/admin-guide/providers.md).
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET, HEAD | `/feeds/{provider}/{feed}` | RSS 2.0 feed of one provider podcast; `{feed}` is `<external id>.xml`. Caller from `?token=<feed token>` alone when present (an unknown token is `401`), else session cookie, else Basic. `200` with `ETag` and `Cache-Control: private, max-age=300`; `304` on a matching `If-None-Match`; `401` with `WWW-Authenticate: Basic realm="rpodder"` (no credentials, unknown token, inactive user); `403` (no access, unknown or disabled provider); `404` (unknown podcast, no `.xml`, or `RPODDER_BASE_URL` not set). Public route |
+| GET, HEAD | `/feeds/{provider}/{podcast}/media/{episode}` | Audio of an episode whose plugin downloads it itself (no public audio link); these links appear in the plugin's feeds with the caller's token. Same caller rules as the feed. A file in the episode cache: `200` (`Range` → `206`, `Content-Disposition: inline`) from disk, or `302` to a presigned URL with S3; every reader with access gets it. Not in the cache: a follower's `GET` starts the download → `503` with `Retry-After: 30` (also while it is downloading), `120` at the daily cap or a full queue; `HEAD` never starts one (`503`, `Retry-After: 30`); a non-follower gets `404`; a download that failed less than an hour ago → `503` with `Retry-After: 3600`. `401`, `403` as the feed; `404` unknown podcast or episode; `503` with the episode cache off. `Cache-Control: private` (`private, no-store` on `503`). Public route |
+| POST | `/api/2/me/providers/resolve` | `{"url": "<page address>"}` → `200` `{"feed_url", "title", "provider", "episodes_ready"}`: the plugin that declares the page's site turns it into a shared provider podcast; `feed_url` is canonical (subscribe to it); `episodes_ready` is false while another sync holds the plugin (the episodes follow). `404` `no_provider` (no plugin you can access handles the host, or not an http(s) URL; Add feed then tries it as RSS); `422` `not_resolvable`; `409` `provider_full` (2000 podcasts); `429` `rate_limited` (20 an hour per user); `502` `provider_unavailable` (the plugin is not running, or refused its credentials, which stops it); `503` `cache_off` (a plugin that downloads the audio, with the episode cache off) (authenticated) |
+| GET | `/api/2/me/providers` | One entry per provider you can access that has podcasts, in id order: `[{"id", "name", "icon_url", "adds_pages", "total", "followed": [{"url", "feed_url", "title", "description", "author", "logo_url", "subscribed"}], "strip": ["<cover url>"]}]`. `followed` holds the podcasts you subscribe to; `url` is the canonical feed URL, `feed_url` the same with your token; `strip` up to 7 covers (authenticated) |
+| GET | `/api/2/me/providers/{id}/podcasts` | A page of one provider's catalogue in catalogue order ("#", then A-Z, ignoring a leading article, case and accents): `?offset=` (0), `?limit=` (20, at most 100), `?q=` (title or author, at most 200 characters) → `{"total", "matched", "offset", "limit", "podcasts": [{"url", "feed_url", "title", "author", "logo_url", "subscribed", "letter"}], "letters": [{"letter", "offset"}]}`. `404` for a provider you can't access, or with provider feeds off (authenticated) |
+| GET | `/api/2/me/providers/{id}/icon` | The plugin's PNG or WebP icon, `Cache-Control: private, max-age=31536000, immutable`; `?v=` is ignored. `404` with an empty body when there is none or you can't access the provider (authenticated) |
+| POST | `/api/2/me/feed-token` | Replace your feed token → `{"token": "…"}`; links with the old token answer `401` (authenticated) |
+| GET | `/api/2/me` | Gains `"providers": true\|false`: you can access at least one provider that has podcasts |
+| GET | `/api/admin/providers` | Admin: `{"feeds_enabled", "dir", "github_token_source": "saved"\|"environment"\|null, "github_token_env", "providers": [AdminProvider]}`, every plugin row sorted by id |
+| PUT | `/api/admin/providers/{id}` | Admin: `{"enabled"?, "access"?: "all"\|"users", "users"?: [username], "config"?: {key: value\|null}}` → `200` AdminProvider; `404` `not_found`; `409` `not_loaded`; `422` `unknown_user`, `unknown_field`, `invalid_value`, `missing_config` |
+| POST | `/api/admin/providers/{id}/sync` | Admin: sync now, reading every episode → `202` AdminProvider with `syncing: true`; `503` `no_base_url` (checked first); `404` `not_found`; `409` `not_loaded`, `disabled`, `busy` |
+| POST | `/api/admin/providers/install` | Admin: `{"repo": "owner/name", "accept": true, "replace_builtin"?: bool}` → `200` AdminProvider; `400` `accept_required`, `invalid_repo`; `404` `release_not_found`; `409` `busy`, `replaces_builtin`; `422` `no_asset`, `no_digest`, `checksum_mismatch`, `incompatible`, `id_conflict`; `429` `github_rate_limited`; `502` `github_error`, `download_failed` |
+| POST | `/api/admin/providers/{id}/update` | Admin: install the latest release of the stored repo, same id; answers as install, plus `404` `not_found`, `409` `not_installed` and `409` `busy` |
+| DELETE | `/api/admin/providers/{id}` | Admin: stop the plugin, delete its file and state; keeps its settings, podcasts and feeds → `204`; `404` `not_found`; `409` `busy`, `builtin`, `not_loaded`; `422` `incompatible` (the built-in it uncovers can't be registered again); `502` `download_failed` (the file can't be deleted; the plugin keeps running) |
+| PUT | `/api/admin/providers/github-token` | Admin: `{"token": string\|null}` → `204`; `null` or a blank string removes it (`RPODDER_GITHUB_TOKEN` applies again); `400` `invalid_token` (spaces or control characters); write-only |
+| POST | `/api/admin/providers/check-updates` | Admin: read the latest release of every plugin installed from GitHub now → `200` `{"check": {"checked", "updates", "failed": [{"id", "code", "message"}], "error": {…}\|null}, "list": AdminProviders}`; `409` `busy` while another check runs |
+
+Errors of these endpoints are `{"error": "<code>", "message": "<text>"}`; `invalid_value`, `missing_config` and `unknown_field` add `"fields": [key, …]`.
+
+**Feed URLs in sync traffic.** Inputs strip the token from rpodder's own feed URLs, so the database holds one URL per provider podcast. The gpodder sync outputs (`/subscriptions/…`, `/api/2/subscriptions/…`, `/api/2/updates/…`, `/api/2/episodes/…`) add the caller's own token. The request header `X-Rpodder-Canonical-Feeds: 1`, which the web UI sends on every request, makes them return the canonical URL without a token. A `remove` of an own feed URL whose token is not the caller's current one is ignored.
 
 ## Response Format Notes
 

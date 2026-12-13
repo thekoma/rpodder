@@ -187,6 +187,12 @@ pub trait PodcastRepo: Send + Sync {
         &self,
         ids: &[Uuid],
     ) -> impl std::future::Future<Output = Result<HashMap<Uuid, String>>> + Send;
+    /// The given podcasts that exist, in no order, in one query; an empty list
+    /// makes no query.
+    fn find_by_ids(
+        &self,
+        ids: &[Uuid],
+    ) -> impl std::future::Future<Output = Result<Vec<Podcast>>> + Send;
     fn get_or_create_for_url(
         &self,
         url: &str,
@@ -209,11 +215,15 @@ pub trait PodcastRepo: Send + Sync {
     /// holding an older copy must not overwrite their count.
     fn update(&self, podcast: &Podcast) -> impl std::future::Future<Output = Result<()>> + Send;
     fn delete(&self, id: Uuid) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// The most subscribed podcasts. Provider podcasts are left out in SQL,
+    /// so they never take a slot under the limit.
     fn toplist(
         &self,
         count: i64,
         language: Option<&str>,
     ) -> impl std::future::Future<Output = Result<Vec<Podcast>>> + Send;
+    /// Full-text search with a substring fallback. Provider podcasts are left
+    /// out in SQL, as in `toplist`.
     fn search(
         &self,
         query: &str,
@@ -834,12 +844,13 @@ pub trait EpisodeCacheRepo: Send + Sync {
     /// One transaction (a plain `pool.begin()`; the SQLite pool has one
     /// connection, so it is serialised):
     /// 1. SELECT the episode's row.
-    /// 2. No row: if the caller's `preparing` rows (requested_by = user) number
+    /// 2. No row: if the caller's `preparing` rows (requested_by = user, or
+    ///    requested_by IS NULL when `requested_by` is None: a prefetch) number
     ///    `max_preparing` or more, `LimitReached`. Otherwise INSERT … ON
     ///    CONFLICT (episode_id) DO NOTHING with state 'preparing', then SELECT
     ///    the row again.
     /// 3. A `failed` row, or a `ready` row with `reset_ready`: the same limit
-    ///    check, then UPDATE … SET state='preparing', requested_by=$user,
+    ///    check, then UPDATE … SET state='preparing', requested_by=$requested_by,
     ///    error=NULL, match_kind='pending', alignment=NULL, duration_ms=NULL,
     ///    bytes=0, storage_key=$new_key, last_used_at=$now WHERE id=$id AND
     ///    state=$seen_state AND storage_key=$seen_key.
@@ -852,7 +863,7 @@ pub trait EpisodeCacheRepo: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn claim_entry(
         &self,
-        user_id: Uuid,
+        requested_by: Option<Uuid>,
         episode_id: Uuid,
         new_id: Uuid,
         new_key: &str,
@@ -890,12 +901,14 @@ pub trait EpisodeCacheRepo: Send + Sync {
         key: &str,
         ready: &ReadyFile,
     ) -> impl std::future::Future<Output = Result<bool>> + Send;
-    /// Sets failed with `error`, with the guard of `entry_ready`.
+    /// Sets failed with `error` and `last_used_at = now` (the failure time),
+    /// with the guard of `entry_ready`.
     fn entry_failed(
         &self,
         id: Uuid,
         key: &str,
         error: &str,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// Writes the match (match_kind, duration_ms, alignment, as given) only
     /// WHERE id=$id AND state='ready' AND storage_key=$key. Returns whether a
@@ -982,4 +995,160 @@ pub trait UpNextRepo: Send + Sync {
         user_id: Uuid,
         wanted: &[Uuid],
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+}
+
+// ---------------------------------------------------------------------------
+// Provider plugins (docs/specs/provider-plugins.md)
+// ---------------------------------------------------------------------------
+
+pub trait ProviderRepo: Send + Sync {
+    fn list_providers(&self) -> impl std::future::Future<Output = Result<Vec<ProviderRow>>> + Send;
+    fn get_provider(
+        &self,
+        id: &str,
+    ) -> impl std::future::Future<Output = Result<Option<ProviderRow>>> + Send;
+    /// Inserts a default row when there is none, then returns the row.
+    fn ensure_provider(
+        &self,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<ProviderRow>> + Send;
+    /// One transaction: the row, then the `provider_users` list replaced.
+    /// Clears `disabled_reason` and `disabled_detail` (the admin has seen the
+    /// update notice); with `enabled = true` and `clear_auth`, also `health`
+    /// when it is `auth`. Always adds 1 to `settings_rev`.
+    fn update_provider_settings(
+        &self,
+        id: &str,
+        s: &ProviderSettings,
+        clear_auth: bool,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Stores the reconciled config and the registered versions.
+    /// `Some(detail)` also disables the row with `disabled_reason =
+    /// 'config_changed'`.
+    fn reconcile_provider(
+        &self,
+        id: &str,
+        config: &str,
+        plugin_version: &str,
+        config_version: i64,
+        disable_detail: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// `None, None` also clears `latest_tag` and `latest_checked_at`.
+    fn set_install(
+        &self,
+        id: &str,
+        repo: Option<&str>,
+        tag: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn set_latest(
+        &self,
+        id: &str,
+        tag: &str,
+        checked_at: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// `Some(rev)` writes only while the row's `settings_rev` is still `rev`,
+    /// so a sync started before a settings change writes nothing after it.
+    fn set_health(
+        &self,
+        id: &str,
+        health: &str,
+        message: Option<&str>,
+        at: DateTime<Utc>,
+        if_rev: Option<i64>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// `report`: the SyncReport as JSON text; None writes NULL.
+    fn set_sync_result(
+        &self,
+        id: &str,
+        at: DateTime<Utc>,
+        error: Option<&str>,
+        report: Option<&str>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn provider_users(
+        &self,
+        id: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<Uuid>>> + Send;
+    /// True when the provider is enabled, the user is active, and the access is
+    /// `all` or lists the user. Admins get no exception.
+    fn user_can_access(
+        &self,
+        provider_id: &str,
+        user_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    /// The providers `user_can_access` allows that have at least one podcast.
+    fn accessible_providers(
+        &self,
+        user_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Vec<String>>> + Send;
+    /// Upsert on `(provider_id, external_id)`. `resolved` is kept with OR on
+    /// conflict, so a later listing never clears it.
+    fn map_podcast(
+        &self,
+        provider_id: &str,
+        external_id: &str,
+        podcast_id: Uuid,
+        resolved: bool,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Sorted by `external_id` in byte order, the same on both databases.
+    fn provider_podcasts(
+        &self,
+        provider_id: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<ProviderPodcastRow>>> + Send;
+    fn provider_for_podcast(
+        &self,
+        podcast_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<Option<String>>> + Send;
+    fn set_podcast_synced(
+        &self,
+        podcast_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// `(podcast_id, provider_id, external_id, url)` for every mapping, with the
+    /// podcast's primary URL (lowest `order`), ordered by `podcast_id`.
+    fn provider_podcast_urls(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<(Uuid, String, String, String)>>> + Send;
+    /// One transaction, one set-based UPDATE per column: `podcast_urls.url`,
+    /// `subscriptions.ref_url`, `subscription_changes.ref_url` and
+    /// `episode_actions.podcast_ref_url`, each `old` becoming `new`. Returns
+    /// the rows each UPDATE changed; `apply = false` rolls back (a dry run).
+    /// In the same transaction, each `MediaMove` rewrites the prefix of the
+    /// `episode_urls.url` and `episode_actions.episode_ref_url` rows of its
+    /// podcast's episodes.
+    fn rebase_feed_urls(
+        &self,
+        pairs: &[(String, String)],
+        media: &[MediaMove],
+        apply: bool,
+    ) -> impl std::future::Future<Output = Result<RebaseCounts>> + Send;
+    /// One transaction: the episode, its `episode_fingerprints` rows and its
+    /// `analysis_jobs` rows move to `podcast_id`. `listening_skips` keep theirs.
+    fn adopt_episode(
+        &self,
+        episode_id: Uuid,
+        podcast_id: Uuid,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// The user's feed token, stored as `candidate` when the user has none.
+    /// A collision with another user's token is an error.
+    fn feed_token(
+        &self,
+        user_id: Uuid,
+        candidate: &str,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<String>> + Send;
+    /// Upsert: the user's token becomes `token`.
+    fn rotate_feed_token(
+        &self,
+        user_id: Uuid,
+        token: &str,
+        now: DateTime<Utc>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn user_by_feed_token(
+        &self,
+        token: &str,
+    ) -> impl std::future::Future<Output = Result<Option<User>>> + Send;
 }

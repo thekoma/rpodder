@@ -22,12 +22,15 @@ use uuid::Uuid;
 
 use rpodder_core::error::AppError;
 use rpodder_core::repo::{EpisodeCacheRepo, InstanceSettingsRepo};
-use rpodder_core::types::{CacheEntry, CacheMatch, CacheState, CacheUsage, ReadyFile};
+use rpodder_core::types::{
+    CacheEntry, CacheMatch, CacheState, CacheUsage, ClaimOutcome, ReadyFile,
+};
 use rpodder_db::Db;
 use rpodder_feed::MediaFetcher;
 
 use crate::analysis;
 use crate::config::AppConfig;
+use crate::providers::media::{PluginEpisode, PluginMediaHandle};
 use crate::settings::LiveSettings;
 
 /// `with_repo!(db, |repo| body)`: run `body` with the repo of `db` (a `&Db`).
@@ -50,6 +53,7 @@ mod download;
 mod evict;
 mod matcher;
 pub mod mime;
+mod prefetch;
 pub mod s3;
 pub mod store;
 
@@ -57,6 +61,9 @@ use matcher::MatchJob;
 use s3::{S3Config, S3Store};
 use store::{DiskStore, Presence, Store};
 
+/// shortcut: a cache download gets 2 hours in all, a plugin's included
+/// (providers/media.rs).
+pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
 /// shortcut: cache downloads run 2 at a time.
 const DOWNLOAD_WORKERS: usize = 2;
 /// shortcut: the download queue holds at most 50 jobs.
@@ -131,6 +138,21 @@ pub enum EnqueueError {
     Busy,
 }
 
+/// What [`EpisodeCache::claim`] found or started.
+#[derive(Debug)]
+pub enum Claim {
+    /// Ready (and touched).
+    Ready(CacheEntry),
+    /// Downloading, or queued.
+    Preparing(CacheEntry),
+    /// Only in a race: another writer failed the row as it was claimed.
+    Failed(CacheEntry),
+    /// The requester already has `max_preparing` downloads in progress.
+    LimitReached,
+    /// The download queue is full; the entry is now `failed: busy`.
+    QueueFull,
+}
+
 pub struct EpisodeCache {
     db: Arc<Db>,
     settings: Arc<LiveSettings>,
@@ -145,6 +167,11 @@ pub struct EpisodeCache {
     analysis_enabled: bool,
     downloads: mpsc::Sender<Uuid>,
     matches: mpsc::Sender<MatchJob>,
+    /// Reaches the plugins for episodes only a plugin can fetch; None in
+    /// tests that build the cache alone (a plugin source then fails).
+    plugins: Option<PluginMediaHandle>,
+    /// Wakes the prefetch (cache/prefetch.rs).
+    prefetch_wake: Notify,
     /// Download jobs queued or running, per entry.
     active: Mutex<HashMap<Uuid, u32>>,
     /// (entry, storage key) of each running download: one job per download.
@@ -201,6 +228,7 @@ impl EpisodeCache {
         cfg: &AppConfig,
         db: Arc<Db>,
         settings: Arc<LiveSettings>,
+        plugins: Option<PluginMediaHandle>,
     ) -> (Option<Arc<Self>>, CacheStatus) {
         let backend = cfg.cache_backend.trim().to_ascii_lowercase();
         let dir = PathBuf::from(&cfg.cache_dir);
@@ -241,7 +269,7 @@ impl EpisodeCache {
             }
         };
         let location = store.location();
-        match Self::new(db, settings, store, &dir, analysis::enabled(cfg)).await {
+        match Self::new(db, settings, store, &dir, analysis::enabled(cfg), plugins).await {
             Ok(cache) => {
                 info!(backend = name, "episode cache on");
                 let status = CacheStatus {
@@ -260,15 +288,16 @@ impl EpisodeCache {
 
     /// Prepares `<dir>/tmp` (the startup sweep clears it), builds the listener
     /// fetcher and, behind `audio-analysis`, the cache's one analysis thread
-    /// ("rpodder-cache"). Starts the download workers, the matcher and the
-    /// eviction loop, then re-enqueues `preparing` rows and re-matches ready
-    /// `pending` ones.
+    /// ("rpodder-cache"). Starts the download workers, the matcher, the
+    /// eviction loop and the prefetch, then re-enqueues `preparing` rows and
+    /// re-matches ready `pending` ones.
     pub async fn new(
         db: Arc<Db>,
         settings: Arc<LiveSettings>,
         store: Store,
         dir: &Path,
         analysis_enabled: bool,
+        plugins: Option<PluginMediaHandle>,
     ) -> anyhow::Result<Arc<Self>> {
         let tmp = dir.join(TMP_DIR);
         prepare_tmp(&tmp).await.context("cache directory")?;
@@ -283,6 +312,8 @@ impl EpisodeCache {
             analysis_enabled,
             downloads,
             matches,
+            plugins,
+            prefetch_wake: Notify::new(),
             active: Mutex::default(),
             running: Mutex::default(),
             progress: Mutex::default(),
@@ -302,6 +333,7 @@ impl EpisodeCache {
         }
         tokio::spawn(matcher::run(cache.clone(), match_rx));
         tokio::spawn(evict::run_loop(cache.clone()));
+        tokio::spawn(prefetch::run_loop(cache.clone()));
         cache.sweep().await;
         Ok(cache)
     }
@@ -430,6 +462,97 @@ impl EpisodeCache {
         lock(&self.active).get(&entry_id).is_some_and(|n| *n > 0)
     }
 
+    /// Queue the entry's download. A full queue marks it `failed: busy` and
+    /// returns false.
+    pub async fn enqueue_or_busy(&self, entry: &CacheEntry) -> bool {
+        if self.enqueue(entry.id).is_ok() {
+            return true;
+        }
+        let (id, key, now) = (entry.id, entry.storage_key.as_str(), Utc::now());
+        let failed = with_repo!(&*self.db, |repo| {
+            EpisodeCacheRepo::entry_failed(&repo, id, key, "busy", now).await
+        });
+        if let Err(e) = failed {
+            warn!(entry_id = %id, error = %e, "cache: cannot mark the entry busy");
+        }
+        false
+    }
+
+    /// Records a use of the entry (eviction is least recently used).
+    pub async fn touch(&self, entry_id: Uuid) {
+        let now = Utc::now();
+        let touched = with_repo!(&*self.db, |repo| {
+            EpisodeCacheRepo::touch_entry(&repo, entry_id, now).await
+        });
+        if let Err(e) = touched {
+            warn!(%entry_id, error = %e, "cache: cannot touch the entry");
+        }
+    }
+
+    /// The episode's entry, starting its download when there is none, it
+    /// failed, or its ready file is gone. `requested_by` None is the
+    /// prefetch. `primary` is the episode's primary URL: the stored file
+    /// keeps its extension. The web player's `prepare`, the plugin media
+    /// route and the prefetch all claim through here.
+    pub async fn claim(
+        self: &Arc<Self>,
+        requested_by: Option<Uuid>,
+        episode_id: Uuid,
+        primary: &str,
+        max_preparing: i64,
+    ) -> Result<Claim, AppError> {
+        // A ready entry whose file is definitely gone is downloaded again.
+        let existing = with_repo!(&*self.db, |repo| {
+            EpisodeCacheRepo::entry_for_episode(&repo, episode_id).await
+        })?;
+        let reset_ready = match &existing {
+            Some(e) if e.state == CacheState::Ready => {
+                self.store.presence(&e.storage_key).await == Presence::Absent
+            }
+            _ => false,
+        };
+        // An own media URL has no extension: the key gets the default one,
+        // and the served file is named from its mime.
+        let ext = if PluginEpisode::parse(primary).is_some() {
+            None
+        } else {
+            analysis::pipeline::url_extension(primary)
+        };
+        let key = store::new_key(ext.as_deref());
+        let now = Utc::now();
+        let claimed = with_repo!(&*self.db, |repo| {
+            EpisodeCacheRepo::claim_entry(
+                &repo,
+                requested_by,
+                episode_id,
+                Uuid::now_v7(),
+                &key,
+                reset_ready,
+                max_preparing,
+                now,
+            )
+            .await
+        })?;
+        let (entry, started) = match claimed {
+            ClaimOutcome::Claimed { entry, started } => (entry, started),
+            ClaimOutcome::LimitReached => return Ok(Claim::LimitReached),
+        };
+        let preparing = entry.state == CacheState::Preparing;
+        if (started || (preparing && !self.is_active(entry.id)))
+            && !self.enqueue_or_busy(&entry).await
+        {
+            return Ok(Claim::QueueFull);
+        }
+        Ok(match entry.state {
+            CacheState::Ready => {
+                self.touch(entry.id).await;
+                Claim::Ready(entry)
+            }
+            CacheState::Preparing => Claim::Preparing(entry),
+            CacheState::Failed => Claim::Failed(entry),
+        })
+    }
+
     pub fn progress(&self, entry_id: Uuid) -> Option<Progress> {
         lock(&self.progress).get(&entry_id).copied()
     }
@@ -464,8 +587,9 @@ impl EpisodeCache {
 
     /// Mark a download failed with `code` (guarded by `key`).
     async fn fail(&self, entry_id: Uuid, key: &str, code: &str) {
+        let now = Utc::now();
         let failed = with_repo!(&*self.db, |repo| {
-            EpisodeCacheRepo::entry_failed(&repo, entry_id, key, code).await
+            EpisodeCacheRepo::entry_failed(&repo, entry_id, key, code, now).await
         });
         match failed {
             Ok(()) => info!(%entry_id, error = code, "cache: download failed"),

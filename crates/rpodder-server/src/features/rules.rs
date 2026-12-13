@@ -17,6 +17,8 @@ use crate::cache::{self, EpisodeCache};
 use crate::config::AppConfig;
 use crate::state::AppState;
 
+mod plugins;
+
 /// What a feature's rules decided.
 pub(super) struct Eval {
     pub(super) in_build: bool,
@@ -124,6 +126,8 @@ pub fn configured(id: FeatureId, cfg: &AppConfig) -> bool {
         FeatureId::Sso => cfg.oauth_configured(),
         FeatureId::Email => cfg.smtp_configured(),
         FeatureId::Registration | FeatureId::Directory => true,
+        // The Providers section of Server settings always exists.
+        FeatureId::Plugins => true,
         FeatureId::PodcastIndex => cfg.podcastindex_configured(),
         FeatureId::Metrics => cfg.metrics_enabled,
         FeatureId::WebUi => cfg!(feature = "web-ui"),
@@ -166,6 +170,7 @@ pub(super) async fn evaluate(state: &AppState, id: FeatureId, now: DateTime<Utc>
             Vec::new(),
             "Search and trending on".to_string(),
         ),
+        FeatureId::Plugins => plugins::plugins_eval(state).await,
         FeatureId::Metrics => standard(
             on,
             "Off",

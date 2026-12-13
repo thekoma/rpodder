@@ -93,6 +93,16 @@ pub(super) const PODCAST_INDEX: &[Recipe] = &[Recipe {
           RPODDER_PODCASTINDEX_SECRET=change-me",
 }];
 
+/// Only the base URL: the data volume already holds the plugins; the Helm
+/// file's comment says when `persistence.plugins` is wanted instead.
+pub(super) const PLUGINS: &[Recipe] = &[Recipe {
+    id: "plugins",
+    label: "",
+    helm: Some(deploy_file!("helm/rpodder/ci/plugins-values.yaml")),
+    compose: None,
+    env: "RPODDER_BASE_URL=https://podcasts.example.com",
+}];
+
 pub(super) const METRICS: &[Recipe] = &[Recipe {
     id: "metrics",
     label: "",

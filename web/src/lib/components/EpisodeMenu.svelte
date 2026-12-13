@@ -6,7 +6,8 @@
 
   // A disclosure, not an ARIA menu: the panel is a group of ordinary buttons reached with Tab.
   // `up` opens the panel above the trigger, for rows near the bottom of a scrolling list.
-  let { label, items, up = false }: { label: string; items: Item[]; up?: boolean } = $props();
+  // `large` gives the trigger a 44 px target on phones, next to full-size buttons (the episode page).
+  let { label, items, up = false, large = false }: { label: string; items: Item[]; up?: boolean; large?: boolean } = $props();
 
   // Unique per instance: the page shows one menu per episode row.
   const uid = $props.id();
@@ -61,7 +62,7 @@
 <div class="relative inline-flex" bind:this={root} onkeydown={onKey} onfocusout={onFocusOut} role="presentation">
   <button bind:this={trigger} onclick={toggle} aria-label={label} title={label}
     aria-expanded={open} aria-controls={id}
-    class="btn btn-quiet btn-sm btn-icon">
+    class="btn btn-quiet btn-sm btn-icon {large ? 'max-sm:h-11 max-sm:w-11' : ''}">
     <Ellipsis class="w-4 h-4" />
   </button>
   <!-- Always in the DOM, so aria-controls has a target. -->

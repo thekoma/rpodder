@@ -152,7 +152,7 @@ impl EpisodeCacheRepo for PgRepo {
 
     async fn claim_entry(
         &self,
-        user_id: Uuid,
+        requested_by: Option<Uuid>,
         episode_id: Uuid,
         new_id: Uuid,
         new_key: &str,
@@ -171,10 +171,18 @@ impl EpisodeCacheRepo for PgRepo {
             }
             seen => seen,
         };
-        let preparing: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM cache_entries WHERE requested_by = $1 AND state = 'preparing'",
-        )
-        .bind(user_id)
+        // Two forms, so that the partial index on requested_by serves the
+        // user's count, and a NULL requester (a prefetch) counts the NULL rows.
+        let preparing: i64 = match requested_by {
+            Some(user) => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM cache_entries WHERE requested_by = $1 AND state = 'preparing'",
+            )
+            .bind(user),
+            None => sqlx::query_scalar(
+                "SELECT COUNT(*) FROM cache_entries
+                 WHERE requested_by IS NULL AND state = 'preparing'",
+            ),
+        }
         .fetch_one(&mut *tx)
         .await
         .map_err(pg_err)?;
@@ -192,7 +200,7 @@ impl EpisodeCacheRepo for PgRepo {
             )
             .bind(new_id)
             .bind(episode_id)
-            .bind(user_id)
+            .bind(requested_by)
             .bind(new_key)
             .bind(now),
             Some(e) => sqlx::query(
@@ -202,7 +210,7 @@ impl EpisodeCacheRepo for PgRepo {
                      last_used_at = $3
                  WHERE id = $4 AND state = $5 AND storage_key = $6",
             )
-            .bind(user_id)
+            .bind(requested_by)
             .bind(new_key)
             .bind(now)
             .bind(e.id)
@@ -327,14 +335,21 @@ impl EpisodeCacheRepo for PgRepo {
         Ok(done.rows_affected() == 1)
     }
 
-    async fn entry_failed(&self, id: Uuid, key: &str, error: &str) -> Result<()> {
+    async fn entry_failed(
+        &self,
+        id: Uuid,
+        key: &str,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         sqlx::query(
-            "UPDATE cache_entries SET state = 'failed', error = $1
+            "UPDATE cache_entries SET state = 'failed', error = $1, last_used_at = $4
              WHERE id = $2 AND state = 'preparing' AND storage_key = $3",
         )
         .bind(error)
         .bind(id)
         .bind(key)
+        .bind(now)
         .execute(&self.pool)
         .await
         .map_err(pg_err)?;

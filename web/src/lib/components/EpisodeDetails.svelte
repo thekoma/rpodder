@@ -12,7 +12,10 @@
   import { player } from '#lib/player.svelte.js';
   import { getEpisodeData } from '#lib/api.js';
   import { normalizeUrl } from '#lib/playerLogic.js';
-  import { formatClock, formatDate, plainText } from '#lib/format.js';
+  import { formatClock, formatDate } from '#lib/format.js';
+  import { episodeLink } from '#lib/episodeLink.js';
+  import { showNotes } from '#lib/showNotes.js';
+  import ShowNotes from './ShowNotes.svelte';
   import Cover from './Cover.svelte';
 
   // `children` is drawn between the meta line and the description, so a long description cannot push it away.
@@ -52,17 +55,20 @@
     return formatDate(r) || formatDate(r.slice(0, 10));
   });
   let length = $derived(player.duration || data?.duration || ep?.duration || 0);
+  // The notes get their own heading, so they don't read as part of the Cuts section above them.
+  let notes = $derived(showNotes(data?.description));
+  const notesId = $props.id();
   let meta = $derived([released, length > 0 ? formatClock(length) : ''].filter(Boolean).join(' · '));
-  let description = $derived(plainText(data?.description));
 </script>
 
 {#if ep}
   <div class="space-y-4">
     {#if !compact}
+      {@const href = episodeLink(ep.podcastUrl, ep.url)}
       <div class="flex gap-4">
         <Cover src={ep.imageUrl} title={ep.podcastTitle} size="panel" />
         <div class="min-w-0">
-          <h3 class="text-base font-bold leading-snug">{ep.title}</h3>
+          <h3 class="text-base font-bold leading-snug">{#if href}<a {href} class="hover:underline underline-offset-[3px]">{ep.title}</a>{:else}{ep.title}{/if}</h3>
           <a href="/discover/podcast?url={encodeURIComponent(ep.podcastUrl)}"
             class="inline-block mt-1 text-sm text-ink-2 hover:text-ink hover:underline">{ep.podcastTitle}</a>
         </div>
@@ -72,8 +78,11 @@
     {@render children?.()}
     {#if loading}
       <p class="text-sm text-ink-3">Loading…</p>
-    {:else if description}
-      <p class="text-sm leading-relaxed text-ink-2 max-w-[70ch]">{description}</p>
+    {:else if notes.length}
+      <section aria-labelledby={notesId} class="space-y-2">
+        <h3 id={notesId} class="text-base font-bold">Episode notes</h3>
+        <ShowNotes blocks={notes} size="sm" headingLevel={4} />
+      </section>
     {/if}
   </div>
 {/if}

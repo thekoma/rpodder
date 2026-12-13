@@ -85,6 +85,7 @@ nav:
     - Feed Management: admin-guide/feeds.md
     - Audio Analysis: admin-guide/audio-analysis.md
     - Episode Cache: admin-guide/episode-cache.md
+    - Provider Plugins: admin-guide/providers.md
   - API Reference:
     - Overview: api/overview.md
     - Authentication: api/auth.md

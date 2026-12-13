@@ -15,6 +15,7 @@ use rpodder_core::repo::{EpisodeRepo, SegmentRepo, SubscriptionRepo};
 
 use crate::analysis;
 use crate::middleware::auth::AuthUser;
+use crate::routes::helpers::require_podcast_access;
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -50,8 +51,9 @@ fn parse_segment_id(body: &[u8]) -> Result<Uuid, StatusCode> {
 }
 
 /// The segment the user may report: 404 when analysis is off, for an unknown
-/// segment, and for a segment of a private feed (by any of its stored
-/// addresses) the user doesn't subscribe to.
+/// segment, for a segment of a provider podcast the user cannot access, and
+/// for a segment of a private feed (by any of its stored addresses) the user
+/// doesn't subscribe to.
 async fn reportable(state: &AppState, user_id: Uuid, body: &[u8]) -> Result<Uuid, StatusCode> {
     if !analysis::enabled(&state.config) {
         return Err(StatusCode::NOT_FOUND);
@@ -66,6 +68,7 @@ async fn reportable(state: &AppState, user_id: Uuid, body: &[u8]) -> Result<Uuid
     })
     .map_err(internal)?
     .ok_or(StatusCode::NOT_FOUND)?;
+    require_podcast_access(state, user_id, episode.podcast_id).await?;
     let private = analysis::podcast_is_private(&state.db, episode.podcast_id)
         .await
         .map_err(internal)?;

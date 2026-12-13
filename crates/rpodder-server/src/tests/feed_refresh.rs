@@ -349,7 +349,8 @@ async fn a_moved_enclosure_keeps_its_old_episode() {
     assert_eq!(titles.len(), 2, "{titles:?}");
 }
 
-async fn serve_xml(xml: String) -> String {
+/// Serves `xml` at `/feed.xml` on loopback; returns the feed URL.
+pub(super) async fn serve_xml(xml: String) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = Router::new().route(

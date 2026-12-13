@@ -105,6 +105,7 @@ Goal: the server fetches and indexes podcast feeds, enabling search and discover
 - [x] Rate limiting per host (implicit via adaptive intervals + retry backoff)
 - [x] Retry with exponential backoff (3 attempts, 500ms/1s/2s)
 - [x] Adaptive update interval (1h popular → 7d inactive)
+- [ ] Keep `itunes:duration` on items whose only iTunes tag is the duration: feed-rs 3 drops an item's iTunes data unless it also has a title, description, content or text, so the parser loses the duration on such feeds
 
 ### 2.2 Background Scheduler
 - [x] Periodic feed update task (tokio spawn, 30min interval)
@@ -177,6 +178,7 @@ Goal: the server fetches and indexes podcast feeds, enabling search and discover
 - [x] Add CI (GitHub Actions: build, test, clippy, fmt)
 - [ ] Automated release builds (cross-compile for linux/amd64, arm64, armv7)
 - [ ] Performance benchmarks
+- [ ] `tests/docker/run-integration.sh` runs `docker compose … down -v` in the default project, so a local run deletes the `sqlite-data`, `pgdata` and `providers-data` volumes; default `COMPOSE_PROJECT_NAME` to an E2E-only name, or refuse to run without one
 
 ## Phase 5 — Web UI (Svelte + Tailwind)
 

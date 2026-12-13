@@ -93,6 +93,27 @@ jobs:
         run: cargo test --workspace
 
   # -------------------------------------------------------------------------
+  # Stage 1b': Web unit tests (runs PR code — same approval gate as check)
+  #
+  # node --test on the .ts files in web/src/lib (Node strips the types).
+  # The tests import only node:test, node:assert and sibling modules, so
+  # no npm install is needed.
+  # -------------------------------------------------------------------------
+  web-test:
+    name: Web unit tests
+    needs: format
+    runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'pull_request' && 'ci' || '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Test
+        working-directory: web
+        run: npm run test
+
+  # -------------------------------------------------------------------------
   # Stage 1c: Calculate release tag (fast — just git operations)
   #
   # Runs early so both amd64 and arm64 builds get the correct version tag.
@@ -104,6 +125,7 @@ jobs:
     outputs:
       tag: ${{ steps.calculate_tag.outputs.tag }}
       is_release: ${{ steps.calculate_tag.outputs.is_release }}
+      prerelease: ${{ steps.calculate_tag.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -133,7 +155,7 @@ jobs:
             # numerically so legacy zero-padded tags (e.g. 2026.05.3) still count
             # and the sequence keeps incrementing across the format switch.
             LAST_SUFFIX=$(git tag --list "${YEAR}.*" \
-              | awk -F. -v m="$MONTH" 'NF==3 && ($2+0)==m {print $3+0}' \
+              | awk -F. -v m="$MONTH" 'NF==3 && ($2+0)==m && $3 ~ /^[0-9]+$/ {print $3+0}' \
               | sort -n | tail -n 1)
 
             if [ -z "$LAST_SUFFIX" ]; then
@@ -145,9 +167,17 @@ jobs:
             TAG="ci-${{ github.sha }}"
           fi
 
+          # A pushed tag with a dash (2026.12.1-rc.1) is a release candidate: a
+          # GitHub pre-release whose image does not move `latest`.
+          PRERELEASE="false"
+          if [[ "$IS_RELEASE" == "true" && "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
           echo "tag=$TAG" >> $GITHUB_OUTPUT
           echo "is_release=$IS_RELEASE" >> $GITHUB_OUTPUT
-          echo "Calculated tag: $TAG (release: $IS_RELEASE)"
+          echo "prerelease=$PRERELEASE" >> $GITHUB_OUTPUT
+          echo "Calculated tag: $TAG (release: $IS_RELEASE, prerelease: $PRERELEASE)"
 
   # -------------------------------------------------------------------------
   # Stage 1d: Build Docker image (amd64, reused by integration tests)
@@ -159,7 +189,7 @@ jobs:
   # -------------------------------------------------------------------------
   docker-build-amd64:
     name: Docker (amd64)
-    needs: [check, release-tag]
+    needs: [check, web-test, release-tag]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -347,7 +377,7 @@ jobs:
           images: ${{ env.REGISTRY_IMAGE }}
           tags: |
             type=raw,value=${{ needs.release-tag.outputs.tag }}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ needs.release-tag.outputs.prerelease != 'true' }}
 
       - name: Create manifest list and push
         run: |
@@ -395,6 +425,8 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.release-tag.outputs.tag }}
+          prerelease: ${{ needs.release-tag.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.release-tag.outputs.prerelease != 'true' }}
           generate_release_notes: true
           append_body: true
           body_path: release-notes.md

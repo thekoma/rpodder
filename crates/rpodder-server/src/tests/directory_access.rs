@@ -173,3 +173,101 @@ async fn episode_data_falls_back_to_normalised_urls() {
     let (status, _) = get("https://feeds.example.com/other.xml", &media).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// A row of `episode_urls` beyond the first: the URL an episode had before
+/// its feed moved it, or a second spelling.
+pub(super) async fn add_secondary_url(app: &TestApp, episode: uuid::Uuid, url: &str) {
+    let rpodder_db::Db::Sqlite(pool) = &*app.db else {
+        panic!("expected sqlite")
+    };
+    sqlx::query("INSERT INTO episode_urls (id, episode_id, url, \"order\") VALUES (?, ?, ?, 1)")
+        .bind(uuid::Uuid::now_v7().to_string())
+        .bind(episode.to_string())
+        .bind(url)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// `data/episode.json` answers with the episode's primary URL and says
+/// whether it is media (the rule of the episode list), computed on that
+/// primary URL whichever URL the caller sent; `link` is the item's page.
+#[tokio::test]
+async fn episode_data_reports_media_and_link() {
+    use rpodder_core::repo::{EpisodeRepo, PodcastRepo};
+
+    let app = TestApp::new().await;
+    let repo = app.repo();
+    let feed = "https://feeds.example.com/media.xml";
+    let (mut p, _) = PodcastRepo::get_or_create_for_url(&repo, feed)
+        .await
+        .unwrap();
+    p.title = "Media show".to_string();
+    p.last_update = Some(chrono::Utc::now());
+    PodcastRepo::update(&repo, &p).await.unwrap();
+
+    let episode =
+        |url: &'static str, mimetype: Option<&'static str>, link: Option<&'static str>| {
+            let repo = repo.clone();
+            async move {
+                let (mut e, _) = EpisodeRepo::get_or_create_for_url(&repo, p.id, url)
+                    .await
+                    .unwrap();
+                e.title = url.to_string();
+                e.mimetype = mimetype.map(str::to_string);
+                e.link = link.map(str::to_string);
+                EpisodeRepo::update(&repo, &e).await.unwrap();
+                e
+            }
+        };
+    episode(
+        "https://media.example.com/a.mp3",
+        Some("audio/mpeg"),
+        Some("https://example.com/a"),
+    )
+    .await;
+    episode(
+        "https://example.com/b",
+        None,
+        Some("https://EXAMPLE.com/b/"),
+    )
+    .await;
+    let c = episode("https://example.com/c", None, Some("https://example.com/c")).await;
+    add_secondary_url(&app, c.id, "https://media.example.com/c-old.mp3").await;
+    episode("https://media.example.com/d.mp3", Some("audio/mpeg"), None).await;
+
+    let get = |url: &str| {
+        let uri = format!(
+            "/api/2/data/episode.json?podcast={}&url={}",
+            urlencoding::encode(feed),
+            urlencoding::encode(url)
+        );
+        let app = app.clone();
+        async move {
+            let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let (status, _, json) = app.send_full(req).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            json
+        }
+    };
+
+    let a = get("https://media.example.com/a.mp3").await;
+    assert_eq!(a["media"], true);
+    assert_eq!(a["link"], "https://example.com/a");
+    assert_eq!(a["url"], "https://media.example.com/a.mp3");
+
+    // Stored under its link, which differs only before normalisation.
+    let b = get("https://example.com/b").await;
+    assert_eq!(b["media"], false, "{b}");
+    assert_eq!(b["link"], "https://EXAMPLE.com/b/");
+
+    // Found through its second URL: named by the primary, and not media
+    // because the primary is its page.
+    let c = get("https://media.example.com/c-old.mp3").await;
+    assert_eq!(c["url"], "https://example.com/c");
+    assert_eq!(c["media"], false, "{c}");
+
+    let d = get("https://media.example.com/d.mp3").await;
+    assert_eq!(d["media"], true);
+    assert!(d.get("link").is_none(), "{d}");
+}

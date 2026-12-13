@@ -145,8 +145,9 @@ docker build \
 | Volume | Profile | Purpose |
 |--------|---------|---------|
 | `pgdata` | default, release | PostgreSQL data |
-| `sqlite-data` | sqlite | SQLite database file |
+| `sqlite-data` | sqlite | SQLite database file, and installed [provider plugins](../admin-guide/providers.md) under `providers/` |
 | `release-cache` | release | Episode cache files (disk backend) |
+| `providers-data` | release | Installed [provider plugins](../admin-guide/providers.md) (`/app/data/providers`) |
 | `cargo-cache` | default (dev) | Rust dependency cache |
 | `target-cache` | default (dev) | Rust build cache |
 

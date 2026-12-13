@@ -472,7 +472,7 @@ async fn copy_busy_when_limiter_exhausted() {
     let (feed, ep, _) = done_episode(&app, &alice).await;
     let now = Instant::now();
     for _ in 0..limiter::PROMOTIONS_PER_HOUR {
-        limiter::try_take(alice.user.id, now);
+        limiter::PROMOTIONS.try_take(alice.user.id, now);
     }
     let body = get_with(&app, &alice, &feed, &ep, "&duration_ms=175000").await;
     assert_eq!(copy_of(&body), ("unavailable", Some("busy")), "{body}");

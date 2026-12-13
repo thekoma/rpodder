@@ -160,6 +160,32 @@ pub struct AppConfig {
     /// from Settings → Server.
     #[serde(default = "default_true")]
     pub cache_enabled: bool,
+    /// Newest episodes of followed plugin podcasts without a public audio
+    /// link downloaded ahead into the cache, 0..=50; 0 = only on play
+    /// (default: 3). Overridable from Settings → Server.
+    #[serde(default = "default_cache_prefetch_episodes")]
+    pub cache_prefetch_episodes: u32,
+
+    // --- Provider plugins (docs/specs/provider-plugins.md) ---
+    /// External plugin files, created at startup when missing (default
+    /// `./data/providers`).
+    #[serde(default = "default_providers_dir")]
+    pub providers_dir: String,
+    /// The GitHub API the installer asks for releases (default
+    /// `https://api.github.com`); tests point it at a mock.
+    #[serde(default = "default_providers_github_api")]
+    pub providers_github_api: String,
+    /// Hours between checks for new plugin releases, clamped to 1..=168
+    /// (default: 12). Read through
+    /// [`AppConfig::providers_update_check_interval`].
+    #[serde(default = "default_providers_update_check_hours")]
+    pub providers_update_check_hours: u64,
+    /// GitHub token for the plugin installer and update check
+    /// (`RPODDER_GITHUB_TOKEN`). The default: a token saved in Server settings
+    /// takes its place. Empty means none. Cleaned by [`clean_token`] at load.
+    /// Never logged or returned by an API.
+    #[serde(default)]
+    pub github_token: String,
 }
 
 fn default_database_url() -> String {
@@ -234,6 +260,33 @@ fn default_cache_max_gb() -> u64 {
 fn default_cache_low_space_gb() -> u64 {
     2
 }
+fn default_cache_prefetch_episodes() -> u32 {
+    3
+}
+fn default_providers_dir() -> String {
+    "./data/providers".into()
+}
+fn default_providers_github_api() -> String {
+    "https://api.github.com".into()
+}
+fn default_providers_update_check_hours() -> u64 {
+    12
+}
+
+/// A GitHub token as it will be sent: trimmed; empty when it holds anything
+/// but visible ASCII (`'!'..='~'`), because such a value cannot go in an HTTP
+/// header. The second value says whether a non-empty value was dropped.
+pub(crate) fn clean_token(raw: &str) -> (String, bool) {
+    let token = raw.trim();
+    if token.bytes().all(|b| b.is_ascii_graphic()) {
+        (token.to_owned(), false)
+    } else {
+        (String::new(), true)
+    }
+}
+
+/// Bounds of `providers_update_check_hours`: hourly to weekly.
+const PROVIDERS_UPDATE_CHECK_HOURS: std::ops::RangeInclusive<u64> = 1..=168;
 
 impl AppConfig {
     /// Load config from environment variables (RPODDER_*) and optional config file.
@@ -251,7 +304,13 @@ impl AppConfig {
         );
 
         let config = builder.build()?;
-        Ok(config.try_deserialize()?)
+        let mut cfg: Self = config.try_deserialize()?;
+        let (token, dropped) = clean_token(&cfg.github_token);
+        if dropped {
+            tracing::warn!("RPODDER_GITHUB_TOKEN ignored: it holds spaces or control characters");
+        }
+        cfg.github_token = token;
+        Ok(cfg)
     }
 
     pub fn smtp_configured(&self) -> bool {
@@ -268,5 +327,63 @@ impl AppConfig {
 
     pub fn podcastindex_configured(&self) -> bool {
         !self.podcastindex_key.is_empty() && !self.podcastindex_secret.is_empty()
+    }
+
+    /// The pause between two checks for new plugin releases:
+    /// `providers_update_check_hours` clamped to 1..=168.
+    pub fn providers_update_check_interval(&self) -> std::time::Duration {
+        let hours = self.providers_update_check_hours.clamp(
+            *PROVIDERS_UPDATE_CHECK_HOURS.start(),
+            *PROVIDERS_UPDATE_CHECK_HOURS.end(),
+        );
+        std::time::Duration::from_secs(hours * 3600)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(json: serde_json::Value) -> AppConfig {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn provider_defaults() {
+        let cfg = config(serde_json::json!({}));
+        assert_eq!(cfg.providers_dir, "./data/providers");
+        assert_eq!(cfg.providers_github_api, "https://api.github.com");
+        assert_eq!(cfg.providers_update_check_hours, 12);
+        assert_eq!(
+            cfg.providers_update_check_interval(),
+            std::time::Duration::from_secs(12 * 3600)
+        );
+    }
+
+    #[test]
+    fn clean_token_trims_and_rejects_inner_whitespace() {
+        assert_eq!(clean_token("ghp_x\n"), ("ghp_x".to_owned(), false));
+        assert_eq!(clean_token("  "), (String::new(), false));
+        assert_eq!(clean_token(""), (String::new(), false));
+        assert_eq!(clean_token("ghp x"), (String::new(), true));
+        assert_eq!(clean_token("ghp\u{7}x"), (String::new(), true));
+        assert_eq!(clean_token("ghp_é"), (String::new(), true));
+    }
+
+    #[test]
+    fn github_token_defaults_to_empty() {
+        assert_eq!(config(serde_json::json!({})).github_token, "");
+    }
+
+    #[test]
+    fn update_check_interval_is_clamped() {
+        for (hours, expected) in [(0, 1), (1, 1), (168, 168), (1000, 168)] {
+            let cfg = config(serde_json::json!({ "providers_update_check_hours": hours }));
+            assert_eq!(
+                cfg.providers_update_check_interval(),
+                std::time::Duration::from_secs(expected * 3600),
+                "{hours} hours"
+            );
+        }
     }
 }

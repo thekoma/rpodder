@@ -37,6 +37,8 @@ GET /api/2/search/all?q={query}
 
 Searches both the local database and Podcast Index in parallel. Deduplicates results (external podcasts that already exist locally are filtered out).
 
+`providers` lists the [provider](../admin-guide/providers.md) podcasts that the caller can read and whose title or author contains the query (case-insensitive), grouped by provider, at most 20 per provider in title order. It is filled only for a request with a session cookie (the web UI), or for any authenticated request when the directory is private (`RPODDER_PUBLIC_DIRECTORY=false`); otherwise it is `[]`. Each `url` is the podcast's canonical feed URL, without a token: the web UI subscribes and opens the podcast page with it. Provider podcasts never appear in `local`. Every response carries `Cache-Control: private, no-store`.
+
 **Response**:
 
 ```json
@@ -46,6 +48,11 @@ Searches both the local database and Podcast Index in parallel. Deduplicates res
   ],
   "external": [
     {"url": "...", "title": "...", "source": "podcastindex", ...}
+  ],
+  "providers": [
+    {"id": "ilpost", "name": "Il Post", "podcasts": [
+      {"url": "https://rpodder.example/feeds/ilpost/123.xml", "title": "...", "description": "...", "author": null, "logo_url": "...", "subscribed": false}
+    ]}
   ]
 }
 ```
@@ -104,6 +111,14 @@ GET /api/2/data/podcast.json?url={feed_url}
 ```
 
 Get metadata for a specific podcast. If the podcast has no metadata yet, rpodder fetches the feed on-demand.
+
+For a provider podcast you can read, the answer, like the `podcast` of `episodes.json`, also names its plugin (rpodder extension):
+
+```json
+"provider": { "id": "ilpost", "name": "Il Post", "icon_url": "/api/2/me/providers/ilpost/icon?v=1f2e3d4c5b6a7980" }
+```
+
+`icon_url` is `null` when the plugin declares no icon. Other podcasts have no `provider` key. A provider podcast asked without credentials answers `404`, even with a tokened link.
 
 ## Episode data
 

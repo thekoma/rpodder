@@ -20,6 +20,11 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$PROJECT_DIR"
 
+# The E2E override (compose.e2e.yml): the base URL the test container uses
+# and the shell provider plugin (20_providers.sh). Anchored to the script's
+# own path, so the script works from any directory.
+compose_files="-f $PROJECT_DIR/docker-compose.yml -f $PROJECT_DIR/tests/docker/compose.e2e.yml"
+
 # Audio analysis for 12_segments.sh: back-fill all four jingle-a episodes and
 # start the background work at once (compose defaults stay 3 and 60).
 export RPODDER_ANALYSIS_BACKFILL_EPISODES=4
@@ -48,7 +53,7 @@ run_profile() {
   echo "============================================"
 
   # Clean slate
-  docker compose $compose_profiles down -v --remove-orphans 2>/dev/null || true
+  docker compose $compose_files $compose_profiles down -v --remove-orphans 2>/dev/null || true
 
   # Build test runner image
   echo "Building test runner..."
@@ -61,13 +66,13 @@ run_profile() {
     # Build only ancillary services (mock-rss, postgres), not rpodder itself
     echo "Building ancillary services..."
     RPODDER_IMAGE="$RPODDER_IMAGE" \
-      docker compose $compose_profiles build --quiet mock-rss 2>/dev/null || true
+      docker compose $compose_files $compose_profiles build --quiet mock-rss 2>/dev/null || true
     echo "Starting rpodder ($profile) + mock-rss..."
     RPODDER_IMAGE="$RPODDER_IMAGE" \
-      docker compose $compose_profiles up -d --no-build --quiet-pull 2>&1 | grep -v "^#" || true
+      docker compose $compose_files $compose_profiles up -d --no-build --quiet-pull 2>&1 | grep -v "^#" || true
   else
     echo "Starting rpodder ($profile) + mock-rss..."
-    docker compose $compose_profiles up -d --build --quiet-pull 2>&1 | grep -v "^#" || true
+    docker compose $compose_files $compose_profiles up -d --build --quiet-pull 2>&1 | grep -v "^#" || true
   fi
 
   # Wait for mock-rss healthy
@@ -90,20 +95,20 @@ run_profile() {
     fi
     if [ "$i" -eq 60 ]; then
       echo " TIMEOUT"
-      docker compose $compose_profiles logs 2>&1 | tail -20
-      docker compose $compose_profiles down -v 2>/dev/null || true
+      docker compose $compose_files $compose_profiles logs 2>&1 | tail -20
+      docker compose $compose_files $compose_profiles down -v 2>/dev/null || true
       return 1
     fi
     sleep 1
   done
 
   # Create test user as admin (needed for feed update trigger)
-  docker compose $compose_profiles exec -T "$service" \
+  docker compose $compose_files $compose_profiles exec -T "$service" \
     rpodder user create testuser testpass --admin 2>/dev/null || true
 
   # Get docker network name for test container to join
   local network
-  network=$(docker compose $compose_profiles ps --format json | head -1 | jq -r '.Networks' 2>/dev/null || echo "")
+  network=$(docker compose $compose_files $compose_profiles ps --format json | head -1 | jq -r '.Networks' 2>/dev/null || echo "")
   local network_flag=""
   if [ -n "$network" ]; then
     network_flag="--network=$network"
@@ -116,11 +121,22 @@ run_profile() {
     -e RPODDER_URL=http://host.docker.internal:3005 \
     -e MOCK_URL=http://mock-rss:8888 \
     -e MOCK_FEED_HOST=http://mock-rss:8888 \
+    -e PROVIDERS_E2E=1 \
     rpodder-tests:latest
   local rc=$?
 
+  # Provider startup guard: the same database under another base must refuse to start.
+  guard_rc=0
+  guard_out=$(perl -e 'alarm 60; exec @ARGV' docker compose $compose_files $compose_profiles exec -T \
+    -e RPODDER_BASE_URL=http://other.test:3005 -e RPODDER_PORT=3999 "$service" rpodder serve 2>&1) || guard_rc=$?
+  if [ "$guard_rc" -eq 0 ] || [ "$guard_rc" -eq 142 ] || ! grep -q "rpodder providers rebase" <<<"$guard_out"; then
+    echo "FAIL: provider startup guard (exit $guard_rc)"; rc=1
+  else
+    echo "PASS: provider startup guard"
+  fi
+
   # Cleanup
-  docker compose $compose_profiles down -v --remove-orphans 2>/dev/null || true
+  docker compose $compose_files $compose_profiles down -v --remove-orphans 2>/dev/null || true
 
   return $rc
 }

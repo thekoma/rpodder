@@ -1,0 +1,16 @@
+# Provider plugins need the public URL their feed links use.
+# Installed plugins live in /app/data/providers. The data volume (on by
+# default) holds them, so they survive a restart. With the data volume off
+# (PostgreSQL), turn on persistence.plugins instead:
+#   persistence:
+#     plugins:
+#       enabled: true
+#       size: 1Gi
+# Leave it off while the data volume is on: it would mount an empty volume
+# over the plugins already installed there.
+controllers:
+  rpodder:
+    containers:
+      main:
+        env:
+          RPODDER_BASE_URL: https://podcasts.example.com

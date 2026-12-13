@@ -59,8 +59,11 @@ GitHub release). There is no separate "publish" step.
 
 The workflow uses a `paths-ignore` filter so changes that never affect the built
 image don't run anything — no build, no release, the calendar counter does not
-advance. Ignored: `**.md`, `docs/**`, `deploy/**` (Helm/TrueCharts values),
-`config/**`, `.github/**`, `LICENSE`. Any other change (crates, web, migrations,
+advance. Ignored: `**.md`, `docs/**`, `mkdocs.yml`, the Helm chart
+(`deploy/helm/rpodder/templates/**`, `deploy/helm/rpodder/*.yaml`,
+`values.schema.json`, `deploy/helm/fail-cases/**`), `config/**`, `.github/**`,
+`LICENSE`. `deploy/compose/` and `deploy/helm/rpodder/ci/` are not ignored: the
+Status recipes compile them in. Any other change (crates, web, migrations,
 `Cargo.*`, `Dockerfile`, …) runs the full pipeline.
 
 Note: this is all-or-nothing per push — a push touching only ignored paths skips
@@ -84,3 +87,19 @@ git tag disagree.
 
 If two releases land in the same month, only the `N` increments
 (`2026.5.4` → `2026.5.5`). At a month boundary, `N` resets to `0`.
+
+## Release candidates
+
+A pushed tag with a dash (`2026.12.1-rc.1`) runs the same pipeline as a
+release and is published as a **pre-release**: the image gets only its own
+tag, never `latest`, and GitHub keeps the last release as Latest.
+
+1. Set every location in the table above to the RC string (`2026.12.1-rc.1`
+   is valid SemVer for Cargo and npm), the Helm values, `appVersion` and the
+   compose image included (`chart.yml` checks them), and name the CHANGELOG
+   section after it.
+2. Push the branch (not `main`), then push the tag on that commit.
+
+The calendar counter counts only `YYYY.M.N` tags with a numeric `N`, so the
+release on `main` after `2026.12.1-rc.1` is still `2026.12.1`: set the
+version files to it before that push.

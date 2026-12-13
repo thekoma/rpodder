@@ -9,6 +9,7 @@
   import { player } from '#lib/player.svelte.js';
   import { isSafeMediaUrl } from '#lib/playerLogic.js';
   import { formatClock } from '#lib/format.js';
+  import { episodeLink } from '#lib/episodeLink.js';
   import { segmentsApply, statusLabel, statusLed } from '#lib/segments.js';
   import { cacheErrorText, progressPercent, progressText } from '#lib/cacheLogic.js';
   import { spaceToggles } from '#lib/seekBar.js';
@@ -138,6 +139,7 @@
 
 {#if auth.loggedIn && player.episode}
   {@const ep = player.episode}
+  {@const epHref = episodeLink(ep.podcastUrl, ep.url)}
 
   <!-- Announces the manual skip button when it appears. -->
   <div role="status" aria-live="polite" class="sr-only">{offer ? `${offerLabel} available` : ''}</div>
@@ -176,7 +178,12 @@
       <div class="hidden md:flex items-center gap-3 min-w-0 flex-1">
         <Cover src={ep.imageUrl} title={ep.podcastTitle} size="sm" />
         <div class="min-w-0">
-          <p class="text-sm font-semibold truncate" title={ep.title}>{ep.title}</p>
+          {#if epHref}
+            <a href={epHref} title={ep.title}
+              class="block text-sm font-semibold truncate hover:underline underline-offset-[3px]">{ep.title}</a>
+          {:else}
+            <p class="text-sm font-semibold truncate" title={ep.title}>{ep.title}</p>
+          {/if}
           {#if player.preparing}
             <p class="text-xs text-ink-2 truncate" aria-hidden="true">{prepText}</p>
           {:else if player.cacheError}
@@ -290,7 +297,10 @@
       <div class="px-6 py-6 flex flex-col items-center gap-6">
         <Cover src={ep.imageUrl} title={ep.podcastTitle} size="fill" class="max-w-[18rem] shadow-[var(--shadow-lift)]" />
         <div class="w-full text-center">
-          <h2 class="text-lg font-bold leading-snug">{ep.title}</h2>
+          <h2 class="text-lg font-bold leading-snug">
+            {#if epHref}<a href={epHref} onclick={() => { expanded = false; }}
+              class="hover:underline underline-offset-[3px]">{ep.title}</a>{:else}{ep.title}{/if}
+          </h2>
           <a href="/discover/podcast?url={encodeURIComponent(ep.podcastUrl)}" onclick={() => { expanded = false; }}
             class="inline-block mt-1 text-sm text-ink-2 underline">{ep.podcastTitle}</a>
         </div>
@@ -389,7 +399,7 @@
       </div>
       <div id="sheet-upnext" role="tabpanel" aria-labelledby="sheet-tab-upnext" hidden={nowPlaying.tab !== 'upnext'}>
         {#if nowPlaying.tab === 'upnext' && auth.username}
-          <UpNextList username={auth.username} idPrefix="sheet" />
+          <UpNextList username={auth.username} idPrefix="sheet" onOpen={() => { expanded = false; }} />
         {/if}
       </div>
       </div>

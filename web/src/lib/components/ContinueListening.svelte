@@ -7,6 +7,7 @@
   import { getWebSettingsCached } from '#lib/webDevice.js';
   import { shownProgress } from '#lib/progress.svelte.js';
   import { episodeFallbackTitle, feedFallbackTitle, minutesLeft } from '#lib/format.js';
+  import { episodeLink } from '#lib/episodeLink.js';
   import PlayButton from './PlayButton.svelte';
   import Cover from './Cover.svelte';
 
@@ -55,10 +56,16 @@
     <h2 id="continue-heading" class="text-base font-bold">Continue listening</h2>
     <ul class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
       {#each rows as r (r.item.episode_url)}
+        {@const href = episodeLink(r.item.podcast_url, r.item.episode_url)}
         <li class="panel p-3 flex items-center gap-3 min-w-0">
           <Cover src={r.item.podcast_logo_url} title={r.podcast} size="sm" />
           <div class="min-w-0 flex-1">
-            <p class="text-sm font-semibold leading-snug line-clamp-1" title={r.title}>{r.title}</p>
+            {#if href}
+              <a {href} title={r.title}
+                class="block text-sm font-semibold leading-snug line-clamp-1 hover:underline underline-offset-[3px]">{r.title}</a>
+            {:else}
+              <p class="text-sm font-semibold leading-snug line-clamp-1" title={r.title}>{r.title}</p>
+            {/if}
             <a href="/discover/podcast?url={encodeURIComponent(r.item.podcast_url)}"
               class="block text-xs text-ink-2 hover:text-ink hover:underline truncate">{r.podcast}</a>
             {#if r.total > 0}
