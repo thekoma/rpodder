@@ -12,6 +12,7 @@ mod features;
 mod feed_refresh;
 mod holdings;
 mod listening;
+mod nextcloud_login;
 mod opml_export;
 mod settings_scope;
 mod skips;

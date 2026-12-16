@@ -526,7 +526,7 @@ async fn visible_segment_counts(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if private {
-        let Some(user) = crate::middleware::auth::authenticate(state, headers).await else {
+        let Some((user, _)) = crate::middleware::auth::authenticate(state, headers).await else {
             return Ok(Default::default());
         };
         let subscribed = with_repo!(state, |repo| {

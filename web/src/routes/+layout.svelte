@@ -36,7 +36,8 @@
   ];
 
   let path = $derived(page.url.pathname);
-  let authPage = $derived(['/login', '/register', '/reset-password'].includes(path));
+  let authPage = $derived(['/login', '/login/flow', '/register', '/reset-password'].includes(path));
+  let showNav = $derived(auth.loggedIn && !authPage);
   let hasPlayer = $derived(auth.loggedIn && !!player.episode);
 
   // Bring back the episode of the last session after a page reload (paused; once per page load).
@@ -128,6 +129,7 @@
       </a>
 
       {#if auth.loggedIn}
+        {#if showNav}
         <nav aria-label="Main" class="hidden md:flex items-stretch h-full gap-1">
           {#each nav as item (item.href)}
             {@const active = item.match(path)}
@@ -150,6 +152,7 @@
             </a>
           {/if}
         </nav>
+        {/if}
 
         <div class="ml-auto self-stretch flex items-center gap-1">
           {#if auth.isAdmin}
@@ -214,7 +217,7 @@
   <!-- The docked Now playing panel (from 1024 px) pushes the page content instead of covering it. -->
   <div class="flex-1 flex flex-col {nowPlaying.open && player.episode ? 'lg:pr-[25rem]' : ''}">
     <main class="flex-1 w-full max-w-6xl mx-auto px-4 pt-6 sm:pt-8
-      {auth.loggedIn ? (hasPlayer ? 'pb-44 md:pb-28' : 'pb-24 md:pb-10') : 'pb-10'}">
+      {showNav ? (hasPlayer ? 'pb-44 md:pb-28' : 'pb-24 md:pb-10') : 'pb-10'}">
       {@render children()}
 
       {#if buildInfo}
@@ -233,7 +236,7 @@
   <SkipToast />
 
   <!-- Phone tab bar -->
-  {#if auth.loggedIn}
+  {#if showNav}
     <nav aria-label="Main" class="md:hidden fixed inset-x-0 bottom-0 z-40 bg-panel border-t border-rule pb-[env(safe-area-inset-bottom)]">
       <div class="grid grid-cols-4 h-14">
         {#each nav as item (item.href)}
