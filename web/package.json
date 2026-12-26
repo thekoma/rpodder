@@ -10,8 +10,8 @@
     "test": "node --test src/lib/playerLogic.test.ts src/lib/format.test.ts src/lib/segments.test.ts src/lib/skipScheduler.test.ts src/lib/skipPrefsLogic.test.ts src/lib/analysisState.test.ts src/lib/seekBar.test.ts src/lib/skipReport.test.ts src/lib/cacheLogic.test.ts src/lib/listening.test.ts src/lib/podcastCuts.test.ts src/lib/upNextLogic.test.ts src/lib/features.test.ts"
   },
   "devDependencies": {
-    "@fontsource-variable/atkinson-hyperlegible-mono": "^5.3.0",
-    "@fontsource-variable/atkinson-hyperlegible-next": "^5.3.0",
+    "@fontsource-variable/atkinson-hyperlegible-mono": "^6.0.0",
+    "@fontsource-variable/atkinson-hyperlegible-next": "^6.0.0",
     "@lucide/svelte": "^1.55.0",
     "@sveltejs/adapter-static": "^4.0.0",
     "@sveltejs/kit": "^3.0.0",
